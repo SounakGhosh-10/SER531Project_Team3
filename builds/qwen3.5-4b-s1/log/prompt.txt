@@ -1,0 +1,1431 @@
+=== system ===
+You are an ontology engineer.
+
+=== user ===
+Your builder id is qwen3.5-4b-s1.
+
+### build_pack/README.md
+
+````
+# Build task: add the EPA Treatability Database to SAWGraph
+
+## Goal
+
+SAWGraph is a knowledge graph of PFAS contamination data. For Maine it holds sample observations: which PFAS compound was measured, in which sample, at which sample point (for example a private drinking-water well), and the result. It is modelled with the ContaminOSO ontology (prefix `coso:`).
+
+The EPA Drinking Water Treatability Database (TDB) records studies of treatment processes. Each row reports how much of one PFAS compound one treatment process removed in one study, at bench, pilot or full scale.
+
+Your task is to extend ContaminOSO so that the TDB's PFAS rows can be loaded as a graph that joins SAWGraph. The combined graph must be able to answer the six questions in `competency_questions.md`.
+
+## What you receive
+
+| File | What it is |
+|---|---|
+| `competency_questions.md` | The six questions the combined graph must answer, with the definitions they rely on |
+| `tdb_schema.md` | The TDB columns, their meanings and their values |
+| `tdb_sample_rows.csv` | 20 of the 3,783 TDB PFAS rows |
+| `substance_crosswalk.csv` | Each TDB compound name, its CAS number, and the SAWGraph substance IRIs it corresponds to |
+| `sawgraph_example.ttl` | Real SAWGraph triples for one PFOS observation at a Maine private well: the observation, its result, sample, sample point and substance |
+| `../ontologies/contaminoso__v1__contaminoso_core.ttl` | ContaminOSO core, the ontology you extend |
+| `../ontologies/contaminoso__v1__contaminoso_dsstox_ext.ttl` | ContaminOSO extension for DSSTox substances |
+| `../ontologies/contaminoso__v1__contaminoso_materialSample_ext.ttl` | ContaminOSO extension for sample material types |
+| `mapping_format.md`, `mapping_template.json` | The format of the mapping file |
+
+## What you hand in
+
+Two files, in `builds/qwen3.5-4b-s1/`:
+
+1. **`extension.ttl`**: an OWL ontology in Turtle.
+   - Ontology IRI: `http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1`
+   - New terms go in the namespace `http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#` (prefix `ext:`).
+   - You may reuse ContaminOSO terms. The three ContaminOSO files are always loaded alongside your extension.
+2. **`mapping.json`**: which TDB columns become which classes, properties and links, in the format of `mapping_format.md`.
+   - A shared loader turns all 3,783 TDB rows into RDF using your mapping.
+   - Do not write instance data yourself.
+
+## Rules
+
+- Don't edit the ContaminOSO files. Put everything new in `extension.ttl`.
+- Declare every class and property that `mapping.json` uses, in `extension.ttl` or in the ContaminOSO files:
+  - classes as `owl:Class`
+  - properties that point to another node as `owl:ObjectProperty`
+  - properties that hold a value as `owl:DatatypeProperty`
+- SAWGraph's existing data stays as it is. Your graph is loaded next to it.
+- The scope is the TDB PFAS rows. You don't need to model SAWGraph's observations, facilities or hydrology: they already exist.
+
+## Checking your work
+
+The loader checks both files and reports every problem it finds:
+
+```
+python loader/load_tdb.py builds/qwen3.5-4b-s1 --check   # check only
+python loader/load_tdb.py builds/qwen3.5-4b-s1           # check, then write builds/qwen3.5-4b-s1/tdb_data.ttl
+```
+````
+
+### build_pack/competency_questions.md
+
+````
+# Competency questions
+
+The combined graph is SAWGraph's Maine data plus your extension and the TDB rows loaded with your mapping. It must be able to answer these six questions.
+
+| ID | Question | Needs |
+|---|---|---|
+| S1 | Which private drinking-water wells in Cumberland County had a PFOS result above the federal limit? | SAWGraph |
+| T1 | Which treatment processes have reported removal results for PFOS? | TDB |
+| T2 | What is the highest percent removal reported for PFOA by ion exchange at full scale, and which study reported it? | TDB |
+| T3 | Which PFAS have full-scale granular activated carbon studies on groundwater? | TDB |
+| B1 | For private drinking-water wells in Cumberland County with a PFOS result above the federal limit, which treatment processes have a full-scale study reporting at least 90% PFOS removal? | Both |
+| B2 | Which PFAS detected in Maine groundwater samples have no treatability study in the TDB? | Both |
+
+S1 uses only SAWGraph data that already exists. It is listed so the set covers the whole graph.
+
+## Definitions
+
+**SAWGraph side** (see `sawgraph_example.ttl` for how these look in the data):
+
+- **Federal limit:** EPA's maximum contaminant level for PFOS, 4.0 ng/L. Results carry their unit in `coso:measurementUnit`. Most are `unit:NanoGM-PER-L`.
+- **Private drinking-water well:** a sample point whose feature type is `me_egad:featureType.PWSW` ("PRIVATE WATER SUPPLY WELL").
+- **In Cumberland County:** the sample point is `kwg-ont:sfWithin` a town whose Data Commons geoId starts with `23005`. 23 is Maine's FIPS code and 005 is Cumberland County's.
+- **Maine groundwater sample:** a sample with `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`.
+- **Detected:** the result's `coso:measurementValue` is a number. The other values are the strings "non-detect" and "non-quantified".
+- **PFOS / PFOA in SAWGraph:** the substances `dsstox:DTXSID3031864` and `dsstox:DTXSID8031865`, linked from observations by `coso:ofDSSToxSubstance`.
+
+**TDB side** (see `tdb_schema.md`):
+
+- **Reported removal result:** a TDB row for that compound and process with a non-empty `removal_raw`.
+- **Full scale:** `scale` is "Full".
+- **Groundwater (TDB):** `water` is "Ground Water".
+- **At least 90% removal:** `removal_value` is 90 or more and `removal_type` is "Percent Removal". A `>` in `removal_qualifier` means the true value is higher than `removal_value`.
+- **Study:** a TDB reference, identified by `reference_number`, with `author` and `year`.
+- **Treatability study for a SAWGraph substance:** any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`.
+````
+
+### build_pack/tdb_schema.md
+
+````
+# TDB PFAS rows: columns
+
+Source: EPA Drinking Water Treatability Database (https://tdb.epa.gov/tdb), contaminant "Per- and Polyfluoroalkyl Substances", pulled November 2026.
+
+There are 3,783 rows. Each row reports one removal result: one compound, one treatment process, one study and one removal value. The loader reads all rows. `tdb_sample_rows.csv` shows 20 of them.
+
+| Column | Meaning | Values |
+|---|---|---|
+| `row_id` | Row identifier, added for loading | `r0001` … `r3783`, unique |
+| `treatmentProcess` | Treatment process studied | 23 values (listed below) |
+| `form_of_contaminant` | The PFAS compound, as the TDB writes it | 79 names, mostly acronyms (`PFOS`, `PFOA`, `GenX`, `FtS 6:2`), some isomers (`PFOS (branched)`). Blank in 14 rows. See `substance_crosswalk.csv`. |
+| `removal_raw` | Removal exactly as the TDB shows it | A number (`93`), a number with a qualifier (`>99`), a range (`89 to 99#`), any of these with a trailing `#`, or blank (501 rows) |
+| `removal_qualifier` | `>` or `<` when `removal_raw` starts with one | `>` 480, `<` 13, blank 3,290 |
+| `removal_value` | The number in `removal_raw` when it is a single number, without qualifier or `#` | Decimal, can be negative. Blank in 767 rows (ranges and blanks). |
+| `removal_type` | What `removal_value` measures | `Percent Removal` 3,473, blank 310 |
+| `scale` | Scale of the study | `Bench` 2,193; `Full` 802; `Pilot` 499; `Other: Described in the Comments Field` 90; blank 199 |
+| `water` | Type of water treated | `Ground Water` 1,061; `Lab Water` 1,025; `Modified Water: Described in the Comments Field` 669; `Surface Water` 649; `Other: Described in the Comments Field` 256; `Ground Water under the influence of a Surface Water` 3; blank 120 |
+| `reference_number` | TDB identifier of the study (publication) | 176 distinct |
+| `author` | Authors of the study | Free text |
+| `year` | Publication year | 2004 to 2022 |
+
+## Treatment processes (rows)
+
+Granular Activated Carbon 1,079 · Adsorptive Media 732 · Ion Exchange 542 · Membrane Separation 312 · Conventional Treatment 212 · GAC Isotherm 189 · Ozone 149 · Powdered Activated Carbon 117 · Ultraviolet Irradiation 112 · Ozone and Hydrogen Peroxide 110 · Membrane Filtration 59 · Other Treatment 42 · Chlorine 40 · Biological Filtration 17 · Biological Treatment 16 · Ultraviolet Irradiation and Hydrogen Peroxide 16 · Permanganate 11 · Aeration and Air Stripping 10 · Chlorine Dioxide 8 · Slow Sand Filtration 5 · Chemical Treatment 3 · Chloramine 1 · Hydrogen Peroxide 1
+
+## Notes
+
+- `removal_type` was written three ways in the TDB ("Percent Removal", "Percent", "percent"). All three appear here as "Percent Removal".
+- One study usually has many rows (several compounds, processes or runs).
+- In `substance_crosswalk.csv`, `sawgraph_substances` can list two IRIs for one TDB compound: SAWGraph records the acid and its anion as separate substances. It is blank for compounds that SAWGraph's Maine data doesn't contain.
+````
+
+### build_pack/tdb_sample_rows.csv
+
+````
+row_id,treatmentProcess,form_of_contaminant,removal_raw,removal_qualifier,removal_value,removal_type,scale,water,reference_number,author,year
+r0300,Adsorptive Media,GenX,0#,,0,Percent Removal,Bench,Lab Water,2657,"Jin, T., Peydayesh, M., Joerss, H., Zhou, J., Bolisetty, S., and Mezzenga, R.",2021
+r0379,Adsorptive Media,6:2 Cl-PFESA,50.25#,,50.25,Percent Removal,Bench,Lab Water,2657,"Jin, T., Peydayesh, M., Joerss, H., Zhou, J., Bolisetty, S., and Mezzenga, R.",2021
+r0647,Adsorptive Media,PFOA,10#,,10,Percent Removal,Bench,Ground Water,2669,"Vo, H. N. P., Nguyen, T. M. H., Ngo, H. H., Guo, W., and Shukla, P.",2022
+r0834,Conventional Treatment,PFOS,,,,Percent Removal,Full,Surface Water,2164,"Oscar, Q. and Snyder S",2009
+r0880,Conventional Treatment,PFOS,,,,Percent Removal,Full,Other: Described in the Comments Field,2175,"Thompson, J., Eaglesham, G., Reungoat, J., Poussade, Y., Bartkowf, M., Lawrence, M. and Mueller, J.F.",2011
+r1012,Conventional Treatment,FtS 6:2,,,,Percent Removal,Full,Surface Water,2645,"Borrull, J., Colom, A., Fabregas, J., Borrull, F. and Pocurull, E.",2021
+r1148,GAC Isotherm,PFOA,,,,,,Lab Water,2537,"Siriwardena, D. P.",2017
+r1325,Granular Activated Carbon,PFOA,93 to >98#,,,Percent Removal,Other: Described in the Comments Field,Modified Water: Described in the Comments Field,2430,"Olsen, Philip C. and David J. Paulson",2008
+r1755,Granular Activated Carbon,PFOS (branched),>99#,>,99,Percent Removal,Full,Ground Water,2609,"Belkouteb, N., Franke, V., McCleaf, P., Kohler, S., and Ahrens, L.",2020
+r2070,Granular Activated Carbon,PFBA,53.4#,,53.4,Percent Removal,Pilot,Ground Water,2652,"Gonzalez, D., Thompson, K., Quiñones, O., Dickenson, E., Bott, C.",2021
+r2210,Granular Activated Carbon,PFHxA,45#,,45,Percent Removal,Pilot,Surface Water,2672,"Aung, M. T., Shimabuku, K. K., Soares-Quinete, N., and Kearns, J. P.",2022
+r2318,Ion Exchange,PFOS,>99,>,99,Percent Removal,Bench,Modified Water: Described in the Comments Field,2426,"Chularueangaksorn, Pattarawan, Shuhei Tanaka, Shigeo Fujii, Chinagarn Kunacheva",2014
+r2450,Ion Exchange,PFOA,90#,,90,Percent Removal,Pilot,,2534,"Lombardo, J., Berretta, C., Redding, A., Swanson, C., and Mallmann, T.",2018
+r2524,Ion Exchange,PFOA,99.3#,,99.3,Percent Removal,Bench,Modified Water: Described in the Comments Field,2563,"Mohseni, M., Dixit, F., Barbeau, B.",2019
+r2632,Ion Exchange,PFOA,75#,,75,Percent Removal,Bench,Modified Water: Described in the Comments Field,2620,"Kothawala, D.N., Kohler, S.J., Ostlund, A., Wiberg, K., and Ahrens, L.",2017
+r2737,Ion Exchange,FtS 6:2,93,,93,Percent Removal,Bench,Ground Water,2641,"Yan, B., Munoz, G., Sauvé, S., and Liu, J.",2020
+r2909,Membrane Filtration,PFOS,52.1,,52.1,Percent Removal,Bench,Lab Water,2666,"Olimattel, K., Zhai, L., Anwar Sadmania, A.H.M.",2021
+r3042,Membrane Separation,PFOS,99,,99,Percent Removal,Full,Surface Water,2509,"Flores, C., Ventura, F., Martin-Alonso, J., and Caixach, J.",2013
+r3137,Membrane Separation,PFOA,,,,,Pilot,Modified Water: Described in the Comments Field,2567,"Patterson, C., Burkhardt, J., Schupp, D., Krishnan, R., Dyment, S., Merritt, S., Zintek, L., Kleinmaier, D.",2018
+r3595,Powdered Activated Carbon,PFBA,<10#,<,10,Percent Removal,Bench,Lab Water,2542,"Dudley, L., Lindstrom, A., Strynar, M., McMillan, L., and Knappe, D.R.U.",2012
+````
+
+### build_pack/substance_crosswalk.csv
+
+````
+tdb_form,name,cas,sawgraph_substances,sawgraph_labels
+10:2 FTAB,10:2 Fluorotelomer sulfonamidopropyl betaine,34455-35-1,,
+11:1:2 FTB,11:1:2 Fluorotelomer betaine,171184-05-7,,
+11:3 FTB,11:3 Fluorotelomer betaine,171184-17-1,,
+4:2 FTOH,4:2 Fluorotelomer alcohol,2043-47-2,,
+5:1:2 FTB,5:1:2 Fluorotelomer betaine,171184-02-4,,
+5:3 FTB,5:3 Fluorotelomer betaine,171184-14-8,,
+6:2 Cl-PFESA,6:2 Chlorinated perfluoroether sulfonic acid,73606-19-6,http://w3id.org/DSSTox/v1/DTXSID80892506 http://w3id.org/DSSTox/v1/DTXSID101348698,Perfluoro(2-((6-chlorohexyl)oxy)ethanesulfonic acid) | Perfluoro(2-((6-chlorohexyl)oxy)ethanesulfonate)
+6:2 FTAB,6:2 Fluorotelomer sulfonamidopropyl betaine,34455-29-3,,
+6:2 FTI,"1,1,1,2,2,3,3,4,4,5,5,6,6-Tridecafluoro-8-iodooctane",2043-57-4,,
+6:2 FTO,(Perfluorohexyl)ethylene,25291-17-2,,
+6:2 FTOH,6:2 Fluorotelomer alcohol,647-42-7,,
+6:2 FtS,,,,
+6:6 PFPiA,6:6 Perfluorophosphinic acid,40143-77-9,,
+6:8 PFPiA,6:8 Perfluorophosphinic acid,610800-34-5,,
+7:1:2 FTB,7:1:2 Fluorotelomer betaine,171184-03-5,,
+7:3 FTB,7:3 Fluorotelomer betaine,171184-15-9,,
+8:2 Cl-PFESA,8:2 Chlorinated perfluoroether sulfonic acid,83329-89-9,http://w3id.org/DSSTox/v1/DTXSID40892507,11-Chloroperfluoro-3-oxaundecanesulfonic acid
+8:2 FTAB,8:2 Fluorotelomer sulfonamidopropyl betaine,34455-21-5,,
+8:2 FTAC,"3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,10-Heptadecafluordecylacrylate",27905-45-9,,
+8:2 FTOH,8:2 Fluorotelomer alcohol,678-39-7,,
+9:1:2 FTB,9:1:2 Fluorotelomer betaine,171184-04-6,,
+9:3 FTB,9:3 Fluorotelomer betaine,171184-16-0,,
+ADONA,"Ammonium 4,8-dioxa-3H-perfluorononanoate",958445-44-8,http://w3id.org/DSSTox/v1/DTXSID40881350 http://w3id.org/DSSTox/v1/DTXSID80893154,"4,8-Dioxa-3H-perfluorononanoic acid | 2,2,3-Trifluoro-3-[1,1,2,2,3,3-hexafluoro-3-(trifluoromethoxy)propoxy]propanoate"
+F-53B,,,,
+FtS 4:2,Fluorotelomer sulfonate 4:2,414911-30-1,http://w3id.org/DSSTox/v1/DTXSID30891564 http://w3id.org/DSSTox/v1/DTXSID90891565,4:2 Fluorotelomer sulfonic acid | 4:2 Fluorotelomer sulfonate
+FtS 6:2,Fluorotelomer sulfonate 6:2,27619-97-2,http://w3id.org/DSSTox/v1/DTXSID6067331,6:2 Fluorotelomer sulfonic acid
+FtS 8:2,Fluorotelomer sulfonate 8:2,39108-34-4,http://w3id.org/DSSTox/v1/DTXSID00192353,8:2 Fluorotelomer sulfonic acid
+GenX,,,http://w3id.org/DSSTox/v1/DTXSID70880215,Perfluoro-2-methyl-3-oxahexanoic acid
+HFPO-TA,Hexafluoropropylene oxide trimer acid,13252-14-7,,
+HFPO-TeA,Hexafluoropropylene oxide tetramer acid,27639-98-1,,
+N-EtFOSAA,2-(N-Ethyl-perfluorooctanesulfonamido)acetate,2991-50-6,http://w3id.org/DSSTox/v1/DTXSID5062760,2-(N-Ethylperfluorooctanesulfonamido)acetic acid
+N-MeFOSAA,2-(N-Methylperfluorooctanesulfonamido)acetate,909405-48-7,http://w3id.org/DSSTox/v1/DTXSID10624392,2-(N-Methylperfluorooctanesulfonamido)acetic acid
+Nafion BP2,,,,
+PEPA,Perfluoro-2-ethoxypropanoate,267239-61-2,,
+PFBA,Perfluorobutanoic acid,375-22-4,http://w3id.org/DSSTox/v1/DTXSID4059916 http://w3id.org/DSSTox/v1/DTXSID80892480,Perfluorobutanoic acid | Perfluorobutanoate
+PFBS,Perfluorobutyl sulfonate,375-73-5,http://w3id.org/DSSTox/v1/DTXSID5030030 http://w3id.org/DSSTox/v1/DTXSID60873015,Perfluorobutanesulfonic acid | Perfluorobutanesulfonate
+PFBSA,Perfluorobutylsulfonamide,30334-69-1,http://w3id.org/DSSTox/v1/DTXSID30880251,Perfluorobutanesulfonamide
+PFDA,Perfluorodecanoic acid,335-76-2,http://w3id.org/DSSTox/v1/DTXSID3031860 http://w3id.org/DSSTox/v1/DTXSID40892481,Perfluorodecanoic acid | Perfluorodecanoate
+PFDS,Perfluorodecyl sulfonate,335-77-3,http://w3id.org/DSSTox/v1/DTXSID3040148,Perfluorodecanesulfonic acid
+PFDoA,Perfluorododecanoic acid,307-55-1,http://w3id.org/DSSTox/v1/DTXSID8031861 http://w3id.org/DSSTox/v1/DTXSID00892482,Perfluorododecanoic acid | Perfluorododecanoate
+PFECHS,Perfluoro-4-(perfluoroethyl)cyclohexylsulfonate,80988-54-1,,
+PFEtS,,,,
+PFHoA,,,,
+PFHpA,Perfluoroheptanoic acid,375-85-9,http://w3id.org/DSSTox/v1/DTXSID1037303 http://w3id.org/DSSTox/v1/DTXSID60892483,Perfluoroheptanoic acid | Perfluoroheptanoate
+PFHpS,Perfluoroheptyl sulfonate,375-92-8,http://w3id.org/DSSTox/v1/DTXSID8059920 http://w3id.org/DSSTox/v1/DTXSID20892505,Perfluoroheptanesulfonic acid | Perfluoroheptanesulfonate
+PFHsX,,,,
+PFHxA,Perfluorohexanoic acid,307-24-4,http://w3id.org/DSSTox/v1/DTXSID3031862 http://w3id.org/DSSTox/v1/DTXSID20892484,Perfluorohexanoic acid | Perfluorohexanoate
+PFHxI,Perfluorohexyl iodide,355-43-1,,
+PFHxS,Perfluorohexyl sulfonate,355-46-4,http://w3id.org/DSSTox/v1/DTXSID7040150 http://w3id.org/DSSTox/v1/DTXSID80873012,Perfluorohexanesulfonic acid | Perfluorohexanesulfonate
+PFHxS (branched),,,,
+PFHxS (linear),,,,
+PFHxSA,Perfluorohexanesulfonamide,41997-13-1,http://w3id.org/DSSTox/v1/DTXSID50469320,Perfluorohexanesulfonamide
+PFHxSA (branched),,,,
+PFHxSA (linear),,,,
+PFMOAA,"Difluoro(perfluoromethoxy)acetic acid, also known as perfluoro-2-methoxyacetic acid",674-13-5,,
+PFMOBA,Perfluoro-4-methoxybutanoic acid,863090-89-5,http://w3id.org/DSSTox/v1/DTXSID60500450,Perfluoro(4-methoxybutanoic acid)
+PFMOPrA,Perfluoro-3-methoxypropanoic acid,377-73-1,http://w3id.org/DSSTox/v1/DTXSID70191136,Perfluoro-3-methoxypropanoic acid
+PFNA,Perfluorononanoic acid,375-95-1,http://w3id.org/DSSTox/v1/DTXSID8031863 http://w3id.org/DSSTox/v1/DTXSID80892485,Perfluorononanoic acid | Perfluorononanoate
+PFNS,Perfluorononane sulfonate,68259-12-1,http://w3id.org/DSSTox/v1/DTXSID60873010 http://w3id.org/DSSTox/v1/DTXSID8071356,Perfluorononanesulfonate | Perfluorononanesulfonic acid
+PFO2HxA,"Perfluoro-3,5-dioxahexanoic acid",39492-88-1,,
+PFO3OA,"Perfluoro-3,5,7-trioxaoctanoic acid",39492-89-2,,
+PFO4DA,"Perfluoro-3,5,7,9-butaoxadecanoic acid",39492-90-5,,
+PFOA,Perfluorooctanoic acid,335-67-1,http://w3id.org/DSSTox/v1/DTXSID8031865 http://w3id.org/DSSTox/v1/DTXSID40892486,Perfluorooctanoic acid | Perfluorooctanoate
+PFOA (branched),,,,
+PFOA (linear),,,,
+PFOS,Perfluorooctanesulfonic acid,1763-23-1,http://w3id.org/DSSTox/v1/DTXSID3031864 http://w3id.org/DSSTox/v1/DTXSID80108992,Perfluorooctanesulfonic acid | Perfluorooctanesulfonate
+PFOS (branched),,,,
+PFOS (isomer),,,,
+PFOS (linear),,,,
+PFOSA,Perfluorooctanesulfonamide,754-91-6,http://w3id.org/DSSTox/v1/DTXSID3038939,Perfluorooctanesulfonamide
+PFPeA,Perfluoropentanoic acid,2706-90-3,http://w3id.org/DSSTox/v1/DTXSID6062599 http://w3id.org/DSSTox/v1/DTXSID00892487,Perfluoropentanoic acid | Perfluoropentanoate
+PFPeS,Perfluoroethane sulfonate,108410-37-3,http://w3id.org/DSSTox/v1/DTXSID8062600 http://w3id.org/DSSTox/v1/DTXSID70892479,Perfluoropentanesulfonic acid | Perfluoropentanesulfonate
+PFPrA,Perfluoropropanoic acid,422-64-0,,
+PFPrS,Perfluoropropane sulfonate,110676-15-8,,
+PFTetA,,,http://w3id.org/DSSTox/v1/DTXSID3059921 http://w3id.org/DSSTox/v1/DTXSID60892488,Perfluorotetradecanoic acid | Perfluorotetradecanoate
+PFTriA,Perfluorotridecanoic acid,72629-94-8,http://w3id.org/DSSTox/v1/DTXSID90868151 http://w3id.org/DSSTox/v1/DTXSID20892489,Perfluorotridecanoic acid | Perfluorotridecanoate
+PFUnA,Perfluoroundecanoic acid,2058-94-8,http://w3id.org/DSSTox/v1/DTXSID8047553 http://w3id.org/DSSTox/v1/DTXSID30892475,Perfluoroundecanoic acid | Perfluoroundecanoate
+PMPA,Perfluoro-2-methoxypropanoate,13140-29-9,,
+TIFE,"3,3,4,4,5,5,6,6,7,7,8,8,8-Tridecafluoro-1-iodooct-1-ene",150223-14-6,,
+````
+
+### build_pack/sawgraph_example.ttl
+
+````
+# Real SAWGraph triples (https://apps.okn.us/sawgraph/sparql) for one PFOS observation
+# at a private well in Maine, plus its result, sample, sample point and substance.
+# The endpoint also stores inferred super-property triples; they are kept here as served,
+# except owl:sameAs self-links, owl:Thing types, rdfs:isDefinedBy and rdfs:seeAlso.
+
+@prefix coso: <http://w3id.org/coso/v1/contaminoso#> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix dsstox: <http://w3id.org/DSSTox/v1/> .
+@prefix edam: <http://edamontology.org/> .
+@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+@prefix kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/> .
+@prefix me_egad: <http://w3id.org/sawgraph/v1/me-egad#> .
+@prefix me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix prov: <http://www.w3.org/ns/prov#> .
+@prefix qudt: <http://qudt.org/schema/qudt/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix sosa: <http://www.w3.org/ns/sosa/> .
+@prefix spatial: <http://purl.org/spatialai/spatial/spatial-full#> .
+@prefix stad: <http://purl.org/spatialai/stad/v2/core/> .
+@prefix unit: <http://qudt.org/vocab/unit/> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+me_egad_data:d.egad.observation.102942.L205648502.AAWHAAWH-WG1450158.20201216.1763231 a coso:ContaminantObservation,
+        coso:ContaminantSampleObservation,
+        me_egad:EGAD-PFAS-Observation,
+        sosa:Observation ;
+    rdfs:label "EGAD PFAS observation for sample CURTIS" ;
+    coso:analyzedSample me_egad_data:d.egad.sample.102942.L205648502.AAWH.20201216 ;
+    coso:hasAnyFeatureOfInterest me_egad_data:d.egad.sample.102942.L205648502.AAWH.20201216,
+        me_egad_data:d.egad.samplePoint.102942,
+        me_egad_data:d.egad.sampledFeature.102942 ;
+    coso:hasFeatureOfInterest me_egad_data:d.egad.sampledFeature.102942 ;
+    coso:hasResult me_egad_data:d.egad.result.102942.L205648502.AAWHAAWH-WG1450158.20201216.1763231 ;
+    coso:observationAnnotation me_egad:resultType.TRG ;
+    coso:observedAtPoint me_egad_data:d.egad.samplePoint.102942 ;
+    coso:observedAtSamplePoint me_egad_data:d.egad.samplePoint.102942 ;
+    coso:observedProperty coso:SingleContaminantConcentrationQuantityKind ;
+    coso:observedTime "2020-12-16T10:55:00"^^xsd:dateTime ;
+    coso:ofDSSToxSubstance dsstox:DTXSID3031864 ;
+    coso:ofDatasetSubstance me_egad:parameter.PFOS_A ;
+    coso:ofSubstance dsstox:DTXSID3031864,
+        me_egad:parameter.PFOS_A ;
+    coso:usedAnalysisMethod me_egad:testMethod.E537M ;
+    me_egad:resultType me_egad:resultType.TRG ;
+    prov:wasAttributedTo me_egad:organization.lab.AAWH ;
+    sosa:hasResult me_egad_data:d.egad.result.102942.L205648502.AAWHAAWH-WG1450158.20201216.1763231 ;
+    sosa:observedProperty coso:SingleContaminantConcentrationQuantityKind ;
+    sosa:resultTime "2021-01-03T13:24:00"^^xsd:dateTime ;
+    sosa:usedProcedure me_egad:testMethod.E537M .
+
+dsstox:DTXSID3031864 a dsstox:ChemicalEntity,
+        dsstox:PFAS,
+        coso:Substance,
+        <http://w3id.org/pfas/v1/PFAAs>,
+        <http://w3id.org/pfas/v1/PFSA>,
+        <http://w3id.org/pfas/v1/PerFAs>,
+        owl:NamedIndividual ;
+    rdfs:label "Perfluorooctanesulfonic acid" ;
+    edam:data_1172 "74483" ;
+    edam:data_2639 "74483" ;
+    dcterms:identifier "3031864",
+        "74483" ;
+    dsstox:PhyschemProperty -3.43,
+        -3.272,
+        -1.64,
+        -1.53,
+        1.8e-11,
+        2.48e-06,
+        0.000817049,
+        4.74771,
+        5.60926,
+        185.167,
+        218.522 ;
+    dsstox:ToxicologicalProperty -3.43,
+        -3.272,
+        -1.64,
+        -1.53,
+        1.8e-11,
+        2.48e-06,
+        0.000817049,
+        4.74771,
+        5.60926,
+        185.167,
+        218.522 ;
+    dsstox:atmosphericHydroxylationRate 2.01e-15 ;
+    dsstox:bioconcentrationFactor 5.90952 ;
+    dsstox:biodegradationHalfLife 4.92469 ;
+    dsstox:boilingPoint 218.522 ;
+    dsstox:environmentalFateAndTransportData 0,
+        2.01e-15,
+        2.66175,
+        4.92469,
+        5.90952,
+        354.431 ;
+    dsstox:environmentalFateData 2.01e-15,
+        4.92469,
+        5.90952 ;
+    dsstox:fishBiotransformationHalfLifeKm 2.66175 ;
+    dsstox:hasAverageMass 500.13 ;
+    dsstox:hasCASRN "1763-23-1" ;
+    dsstox:hasCarbonChainLength 8 ;
+    dsstox:hasDTXSID "3031864" ;
+    dsstox:hasFunctionalGroup "Sulfonic acid (-SO_H)" ;
+    dsstox:hasInChIKey "YFSUTJLHUFNCNZ-UHFFFAOYSA-N" ;
+    dsstox:hasNumberOfC-Cbonds 7 ;
+    dsstox:hasNumberOfC-Fbonds 17 ;
+    dsstox:hasNumberOfCarbonAtoms 8 ;
+    dsstox:hasSMILES "OS(=O)(=O)C(F)(F)C(F)(F)C(F)(F)C(F)(F)C(F)(F)C(F)(F)C(F)(F)C(F)(F)F" ;
+    dsstox:henrysLawConstant 1.8e-11 ;
+    dsstox:logD5_5 -1.53 ;
+    dsstox:logD7_4 -3.43 ;
+    dsstox:logKoa 4.74771 ;
+    dsstox:logP 5.60926 ;
+    dsstox:meltingPoint 185.167 ;
+    dsstox:pKaAcidic -1.64 ;
+    dsstox:pKaBasic -3.272 ;
+    dsstox:readyBiodegradability 0 ;
+    dsstox:soilAdsorptionCoefficientKoc 354.431 ;
+    dsstox:vaporPressure 2.48e-06 ;
+    dsstox:waterSolubility 0.000817049 ;
+    skos:altLabel "PFOS" .
+
+me_egad_data:d.egad.result.102942.L205648502.AAWHAAWH-WG1450158.20201216.1763231 a stad:Datapoint,
+        stad:Quantity,
+        stad:SingleData,
+        qudt:Concept,
+        qudt:Quantifiable,
+        qudt:Quantity,
+        coso:ContaminantMeasurement,
+        coso:ContaminantRelativeMeasurement,
+        coso:SingleContaminantMeasurement,
+        me_egad:EGAD-SinglePFAS-Concentration,
+        sosa:Result ;
+    rdfs:label "EGAD PFAS PFOS_A measurements for sample CURTIS" ;
+    stad:hasQualityKind coso:SingleContaminantConcentrationQuantityKind ;
+    qudt:hasQuantityKind coso:SingleContaminantConcentrationQuantityKind ;
+    qudt:quantityValue me_egad_data:d.egad.quantityValue.102942.L205648502.AAWHAAWH-WG1450158.20201216.1763231 ;
+    coso:hasResultQualifier me_egad:concentrationQualifier.J,
+        me_egad_data:mdl.0.458.NanoGM-PER-L,
+        me_egad_data:rl.1.82.NanoGM-PER-L ;
+    coso:measurementUnit unit:NanoGM-PER-L ;
+    coso:measurementValue 11.4 ;
+    coso:resultAnnotation me_egad:concentrationQualifier.J,
+        me_egad_data:mdl.0.458.NanoGM-PER-L,
+        me_egad_data:rl.1.82.NanoGM-PER-L,
+        me_egad_data:validationLevel.DEP ;
+    me_egad:methodDetectionLimit me_egad_data:mdl.0.458.NanoGM-PER-L ;
+    me_egad:reportingLimit me_egad_data:rl.1.82.NanoGM-PER-L ;
+    me_egad:validationLevel me_egad_data:validationLevel.DEP ;
+    me_egad:validationQualifier me_egad:concentrationQualifier.J .
+
+me_egad_data:d.egad.sample.102942.L205648502.AAWH.20201216 a coso:GroundWaterSample,
+        coso:MaterialSample,
+        coso:RawWaterSample,
+        coso:WaterSample,
+        coso:WaterSampleBySource,
+        coso:WaterSampleByTreatment,
+        me_egad:DefEGADGroundWaterSample,
+        me_egad:DefEGADRawWaterSample,
+        me_egad:EGAD-Sample,
+        sosa:FeatureOfInterest,
+        sosa:Sample ;
+    rdfs:label "EGAD sample CURTIS" ;
+    dcterms:identifier "CURTIS" ;
+    coso:fromSamplePoint me_egad_data:d.egad.samplePoint.102942 ;
+    coso:isSampleOf me_egad_data:d.egad.sampledFeature.102942 ;
+    coso:sampleAnnotation me_egad:sampleLocation.BE,
+        me_egad:samplingMethod.PST,
+        me_egad:treatmentStatus.N ;
+    coso:sampleFeatureType me_egad:featureType.PWSW ;
+    coso:sampleOfMaterialType me_egad:sampleMaterialType.GW ;
+    me_egad:sampleCollectionLocation me_egad:sampleLocation.BE ;
+    me_egad:sampleCollectionMethod me_egad:samplingMethod.PST ;
+    me_egad:sampleTreatmentStatus me_egad:treatmentStatus.N ;
+    prov:wasAttributedTo me_egad_data:RANSOMCONSULTING ;
+    sosa:isSampleOf me_egad_data:d.egad.sampledFeature.102942 .
+
+me_egad_data:d.egad.samplePoint.102942 a coso:Point,
+        coso:SamplePoint,
+        me_egad:EGAD-SamplePoint,
+        geo:Feature,
+        geo:SpatialObject,
+        sosa:FeatureOfInterest ;
+    rdfs:label "EGAD sample point 102942" ;
+    dcterms:identifier "102942" ;
+    spatial:connectedTo <http://stko-kwg.geog.ucsb.edu/lod/resource/s2.level13.5526640376053497856>,
+        <https://datacommons.org/browser/geoId/2300528240> ;
+    kwg-ont:sfWithin <http://stko-kwg.geog.ucsb.edu/lod/resource/s2.level13.5526640376053497856>,
+        <https://datacommons.org/browser/geoId/2300528240> ;
+    coso:ofFeatureType me_egad:featureType.PWSW ;
+    coso:pointFromFeature me_egad_data:d.egad.sampledFeature.102942 ;
+    me_egad:associatedSite me_egad_data:d.egad.site.28743 ;
+    me_egad:samplePointNumber "102942" ;
+    me_egad:samplePointType me_egad:featureType.PWSW ;
+    me_egad:samplePointWebName "DW-4" ;
+    geo:hasDefaultGeometry me_egad_data:d.egad.samplePoint.geometry.102942 ;
+    geo:hasGeometry me_egad_data:d.egad.samplePoint.geometry.102942 ;
+    skos:altLabel "DW-4" .
+````
+
+### ontologies/contaminoso__v1__contaminoso_core.ttl
+
+````
+@prefix : <workspace:///v1/contaminoso_core.ttl#> .
+@prefix coso: <http://w3id.org/coso/v1/contaminoso#> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix qudt: <http://qudt.org/schema/qudt/> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix sosa: <http://www.w3.org/ns/sosa/> .
+@prefix vann: <http://purl.org/vocab/vann/> .
+@prefix xml: <http://www.w3.org/XML/1998/namespace> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+@base <http://w3id.org/coso/contaminoso#> .
+
+<http://w3id.org/coso/v1/contaminoso> rdf:type owl:Ontology ;
+                                              owl:versionIRI coso: ;
+                                              dcterms:created "2025-03-30"@en-us ;
+                                              dcterms:creator <http://orcid.org/0000-0002-5331-5052> ,
+                                                              <http://orcid.org/0000-0003-3547-8058> ,
+                                                              <https://orcid.org/0000-0003-3271-6700> ;
+                                              dcterms:description "the Contaminant Observation and Samples Ontology (ContaminOSO) developed as part of the AIKnowsPFAS and SAWGraph projects."@en-us ;
+                                              dcterms:abstract "";
+                                              dcterms:issued "2025-03-30"^^xsd:date ;
+                                              dcterms:modified "2026-04-20"^^xsd:date ;
+                                              dcterms:publisher <http://spatialai.org> ;
+                                              dcterms:source "https://raw.githubusercontent.com/SAWGraph/kg-construction/master/ontologies/v1/contaminoso.ttl"^^<xsd:anyURI> ;
+                                              dcterms:title "Contaminant Observation and Samples Ontology"@en-us ;
+                                              rdfs:label "ContaminOSO"@en-us ;
+                                              vann:preferredNamespaceUri <http://w3id.org/coso/contaminoso#>;
+                                              vann:preferredNamespacePrefix "coso:";
+                                              owl:versionInfo "1"@en-us .
+
+#################################################################
+#    Annotation properties
+#################################################################
+
+dcterms:created rdf:type owl:AnnotationProperty .
+
+dcterms:creator rdf:type owl:AnnotationProperty .
+
+dcterms:description rdf:type owl:AnnotationProperty .
+
+dcterms:issued rdf:type owl:AnnotationProperty .
+
+dcterms:modified rdf:type owl:AnnotationProperty .
+
+dcterms:publisher rdf:type owl:AnnotationProperty .
+
+dcterms:source rdf:type owl:AnnotationProperty .
+
+dcterms:title rdf:type owl:AnnotationProperty .
+
+
+#################################################################
+#    Datatypes
+#################################################################
+
+###  http://www.w3.org/2001/XMLSchema#date
+xsd:date rdf:type rdfs:Datatype .
+
+
+###  xsd:anyURI
+<xsd:anyURI> rdf:type rdfs:Datatype .
+
+
+#################################################################
+#    Classes
+#################################################################
+
+coso:ContaminantObservation rdf:type owl:Class ;
+    rdfs:label "Contaminant Observation" ;
+    dcterms:description "An observation of a contaminant." ;
+    rdfs:subClassOf sosa:Observation;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso>.
+
+coso:ContaminantReleaseObservation rdf:type owl:Class ;
+    rdfs:label "Contaminant Release Observation" ;
+    dcterms:description "An observation of a contaminant that was released into the environment.";
+    rdfs:subClassOf coso:ContaminantObservation ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:ContaminantSampleObservation rdf:type owl:Class ;
+    rdfs:label "Contaminant Sample Observation" ;
+    dcterms:description "An observation of a contaminant that was sampled from the environment. ";
+    rdfs:subClassOf coso:ContaminantObservation ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:Feature rdf:type owl:Class ;
+    rdfs:label "Feature" ;
+    dcterms:description "The discrete spatial phenomenon that is the target of the observation. " ;
+    rdfs:subClassOf geo:Feature ,
+                    sosa:FeatureOfInterest ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso>.
+
+coso:FeatureType rdf:type owl:Class ;
+    rdfs:label "Feature Type" ;
+    dcterms:description "A category applied to differentiate discrete spatial phenomenon. ";
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso>. 
+
+coso:SampledFeature rdf:type owl:Class ;
+    rdfs:label "Sampled Feature" ;
+    dcterms:description "The discrete spatial phenomenon that is the target of a sample observation. ";
+    rdfs:subClassOf coso:Feature ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso>.
+
+coso:ReleaseFeature rdf:type owl:Class ;
+    rdfs:label "Release Feature" ;
+    dcterms:description "The discrete spatial phenomenon that may be the target of a release observation. ";
+    rdfs:subClassOf coso:Feature ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso>.
+
+coso:MonitoredFeature rdf:type owl:Class ;
+    rdfs:label "Monitored Feature" ;
+    dcterms:description "The discrete spatial phenomenon that is the target of a release observation due to environmental monitoring. ";
+    rdfs:subClassOf coso:ReleaseFeature ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso>.
+
+coso:Point rdf:type owl:Class ;
+    rdfs:label "Point" ;
+    dcterms:description "The point location at which an observation occurred.";
+    rdfs:subClassOf geo:Feature ,
+                    sosa:FeatureOfInterest ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso>.
+
+coso:SamplePoint rdf:type owl:Class ;
+    rdfs:label "Sample Point" ;
+    dcterms:description "The point location at which a sample observation occurred.";
+    rdfs:subClassOf coso:Point ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso>.
+
+coso:ReleasePoint rdf:type owl:Class ;
+    rdfs:label "Release Point" ;
+    dcterms:description "The point location at which a release observation occurred.";
+    rdfs:subClassOf coso:Point ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso>.
+
+coso:MaterialSample rdf:type owl:Class ;
+    rdfs:label "Material Sample" ;
+    dcterms:description "A physical, tangible sample." ;
+    rdfs:subClassOf sosa:Sample;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:SampleMaterialType rdf:type owl:Class ;
+    rdfs:label "Sample Material Type" ;
+    dcterms:description "The type of material that was sampled";
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:AnalysisMethod rdf:type owl:Class ;
+    rdfs:label "Analysis Method" ;
+    dcterms:description "The analysis method used to identify the contaminant."; 
+    rdfs:subClassOf sosa:Procedure ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:ContaminationProperty rdf:type owl:Class ;
+    rdfs:label "Contamination Property" ;
+    dcterms:description "An observable quality of a feature related to its contamination. "; 
+    rdfs:subClassOf sosa:Property ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:ContaminantAbsoluteQuantityKind rdf:type owl:Class ;
+    rdfs:label "Contaminant Absolute Quantity Kind" ;
+    dcterms:description "A type of contaminant quantity that is an absolute amount, such as a mass or volume.";
+    rdfs:subClassOf coso:ContaminationProperty;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:ContaminantRelativeQuantityKind rdf:type owl:Class ;
+    rdfs:label "Contaminant Relative Quantity Kind" ;
+     dcterms:description "A type of contaminant quantity that is a relative amount, such as a concentration.";
+    rdfs:subClassOf coso:ContaminationProperty ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:ContaminantMassQuantityKind rdf:type owl:Class ;
+    rdfs:label "Contaminant Quantity Kind" ;
+    dcterms:description "The type of quantity that is measured for the contaminant.";
+    rdfs:subClassOf coso:ContaminantAbsoluteQuantityKind ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:ContaminantVolumeQuantityKind rdf:type owl:Class ;
+    rdfs:label "Contaminant Volume Quantity Kind" ;
+    dcterms:description "A type of contaminant quantity that is a volume measurement.";
+    rdfs:subClassOf coso:ContaminantAbsoluteQuantityKind ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:ContaminantConcentrationQuantityKind rdf:type owl:Class ;
+    rdfs:label "Contaminant Concentration Quantity Kind" ;
+    dcterms:description "A type of contaminant quantity that is a concentration measurement.";
+    rdfs:subClassOf coso:ContaminantRelativeQuantityKind ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:ContaminantMeasurement rdf:type owl:Class ;
+    rdfs:label "Contaminant Measurement" ;
+    dcterms:description "The result of an observation about a contaminant or contaminants." ;
+    rdfs:subClassOf sosa:Result ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:ContaminantAbsoluteMeasurement rdf:type owl:Class ;
+    rdfs:label "Contaminant Absolute Measurement" ;
+    dcterms:description "The result of an observation about a contaminant that is an absolute measurement." ;
+    rdfs:subClassOf coso:ContaminantMeasurement ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:ContaminantRelativeMeasurement rdf:type owl:Class ;
+    rdfs:label "Contaminant Relative Measurement" ;
+    dcterms:description "The result of an observation about a contaminant that is a relative measurement." ;
+    rdfs:subClassOf coso:ContaminantMeasurement ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:AggregateContaminantMeasurement rdf:type owl:Class ;
+    rdfs:label "Aggregate Contaminant Measurement";
+    dcterms:description "The result of an observation about contaminant(s) that is an aggregate measurement. This can be a spatial, temporal or contaminant aggregate." ;
+    rdfs:subClassOf coso:ContaminantMeasurement ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:SingleContaminantMeasurement rdf:type owl:Class ;
+    rdfs:label "Single Contaminant Measurement" ;
+    dcterms:description "The result of an observation about a contaminant that is a single measurement, i.e. a single contaminant at one location from one sample." ;
+    rdfs:subClassOf coso:ContaminantMeasurement ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:QuantityValue rdf:type owl:Class;
+    dcterms:description "A Quantity Value expresses the magnitude and kind of a quantity as a product of a numerical value or enumerated value and a unit of measure." ;
+    rdfs:label "Quantity Value" .
+
+coso:DetectQuantityValue rdf:type owl:Class ;
+    rdfs:label "Quantified Detect Quantity Value" ;
+    dcterms:description "A Quantity Value that represents a quantified detection of the contaminant.";
+    rdfs:subClassOf coso:QuantityValue ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:NonQuantifiedQuantityValue rdf:type owl:Class ;
+    rdfs:label "Non-Quantified Quantity Value" ;
+    dcterms:description "A Quantity Value that represents a non-detection or a non-quantified detection of the contaminant. No numeric value is specified.";
+    rdfs:subClassOf coso:QuantityValue ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:NonDetectQuantityValue rdf:type owl:Class ;
+    rdfs:label "Non-Detect Quantity Value" ;
+    dcterms:description "A Quantity Value that represents a non-detection of the contaminant. No numeric value is specified.";
+    rdfs:subClassOf coso:NonQuantifiedQuantityValue ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:ResultQualifier rdf:type owl:Class ;
+    rdfs:label "Result Qualifier"; 
+    dcterms:description "Something that qualifies the result, such as quality control assessment, limitation on the precision or minimum detectable amount. ";
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:DetectionLimit rdf:type owl:Class ;
+    rdfs:label "Detection Limit" ;
+    dcterms:description "The lowest concentration of a substance that can be reliably detected as present with a reasonable degree of confidence.";
+    rdfs:subClassOf coso:ResultQualifier ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:QuantitationLimit rdf:type owl:Class ;
+    rdfs:label "Quantitation Limit" ;
+    dcterms:description "The lowest concentration of a substance that can be reliably measured with acceptable precision and accuracy.";
+    rdfs:subClassOf coso:ResultQualifier ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:ObservationAnnotation rdf:type owl:Class ;
+    rdfs:label "Observation Annotation";
+    dcterms:description "Metadata that qualifies an observation";
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:SampleAnnotation rdf:type owl:Class ;
+    rdfs:label "Sample Annotation"; 
+    dcterms:description "Metadata that qualifies a sample";
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:Substance rdf:type owl:Class ;
+    rdfs:label "Substance";
+    dcterms:description "Any organic or inorganic substance of a particular molecular identity, including any combination of these substances occurring in whole or in part as a result of a chemical reaction or occurring in nature, and any element or uncombined radical.";
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:SubstanceCollection rdf:type owl:Class ;
+    rdfs:label "Substance Collection" ;
+    dcterms:description "A collection of more than one substances.";
+    rdfs:subClassOf [ rdf:type owl:Restriction ;
+                        owl:onProperty rdfs:member ;
+                        owl:allValuesFrom coso:Substance
+                    ] ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+## Reused Classes
+sosa:Observation rdf:type owl:Class. 
+
+geo:Feature rdf:type owl:Class.
+
+sosa:FeatureOfInterest rdf:type owl:Class. 
+
+sosa:Sample rdf:type owl:Class. 
+
+sosa:Procedure rdf:type owl:Class. 
+
+sosa:Property rdf:type owl:Class. 
+
+sosa:Result rdf:type owl:Class. 
+
+#################################################################
+#    Object Properties
+#################################################################
+
+coso:hasAnyFeatureOfInterest rdf:type owl:ObjectProperty ;
+    rdfs:label "has any feature of interest";
+    dcterms:description "A relation between an observation of a contaminant and a feature it is the subject of. There are no specific scale or cardinality constraints that limit the feature."; 
+    rdfs:domain coso:ContaminantObservation ;
+    rdfs:range sosa:FeatureOfInterest ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:analyzedSample rdf:type owl:ObjectProperty ;
+    rdfs:label "analyzed sample";
+    dcterms:description "A relation between an observation of a contaminant and the sample that was analyzed."; 
+    rdfs:subPropertyOf coso:hasAnyFeatureOfInterest ;
+    rdfs:domain coso:ContaminantSampleObservation ;
+    rdfs:range coso:MaterialSample ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:hasFeatureOfInterest rdf:type owl:ObjectProperty ;
+    rdfs:label "has feature of interest";
+    dcterms:description "A relation between an observation of a contaminant and a feature it is the subject of.";
+    rdfs:subPropertyOf coso:hasAnyFeatureOfInterest ;
+    rdfs:range coso:Feature ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:sampledFeature rdf:type owl:ObjectProperty ;
+    rdfs:label "sampled feature";
+    dcterms:description "A relation between an observation of a contaminant from a sample and the feature that was sampled.";
+    rdfs:subPropertyOf coso:hasFeatureOfInterest ;
+    rdfs:domain coso:ContaminantSampleObservation ;
+    rdfs:range coso:SampledFeature ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:releaseFeature rdf:type owl:ObjectProperty ;
+    rdfs:label "release feature";
+    rdfs:subPropertyOf coso:hasFeatureOfInterest ;
+    dcterms:description "A relation between an observation of a contaminant that was released and the feature where it was released.";
+    rdfs:domain coso:ContaminantReleaseObservation ;
+    rdfs:range coso:ReleaseFeature ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:observedAtPoint rdf:type owl:ObjectProperty ;
+    rdfs:label "observed at point";
+    rdfs:subPropertyOf coso:hasAnyFeatureOfInterest ;
+    dcterms:description "A relation between an observation of a contaminant and the point that the observation applies to.";
+    rdfs:domain coso:ContaminantObservation ;
+    rdfs:range coso:Point ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:observedAtReleasePoint rdf:type owl:ObjectProperty ;
+    rdfs:label "observed at release point";
+    dcterms:description "A relation between an observation of a contaminant that was released and the point where the observation was made and where the release occurred.";
+    rdfs:subPropertyOf coso:observedAtPoint ;
+    rdfs:domain coso:ContaminantReleaseObservation ;
+    rdfs:range coso:ReleasePoint ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:observedAtSamplePoint rdf:type owl:ObjectProperty ;
+    rdfs:label "observed at sample point";
+    dcterms:description "A relation between an observation of a contaminant from a material sample and the point where the sample was taken.";
+    rdfs:subPropertyOf coso:observedAtPoint ;
+    rdfs:domain coso:ContaminantSampleObservation ;
+    rdfs:range coso:SamplePoint ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:fromSamplePoint rdf:type owl:ObjectProperty ;
+    rdfs:label "from sample point";
+    dcterms:description "A relation between a physical material sample and the location where the sample was taken.";
+    rdfs:domain coso:MaterialSample ;
+    rdfs:range coso:SamplePoint ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:isSampleOf rdf:type owl:ObjectProperty ;
+    rdfs:label "is sample of";
+    dcterms:description "A relation between a physcial material sample and the geographic feature the sample was taken from.";
+    rdfs:subPropertyOf sosa:isSampleOf ;
+    rdfs:domain coso:MaterialSample ;
+    rdfs:range coso:SampledFeature ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:hasResult rdf:type owl:ObjectProperty ;
+    rdfs:label "has result";
+    dcterms:description "A relation between an observation of a contaminant and the measurement that is the result of the observation.";
+    rdfs:subPropertyOf sosa:hasResult;
+    rdfs:domain coso:ContaminantObservation;
+    rdfs:range coso:ContaminantMeasurement;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:hasResultQualifier rdf:type owl:ObjectProperty ;
+    rdfs:subPropertyOf coso:resultAnnotation ;
+    rdfs:label "has result qualifier";
+    dcterms:description "A relation between measured result and metadata that qualifies the result.";
+    rdfs:domain coso:ContaminantMeasurement;
+    rdfs:range coso:ResultQualifier ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:pointFromFeature rdf:type owl:ObjectProperty ;
+    rdfs:label "point from feature";
+    dcterms:description "A relation between a point location and the larger geospatial feature it is a part of.";
+    rdfs:domain coso:Point ;
+    rdfs:range coso:Feature ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:observationAnnotation rdf:type owl:ObjectProperty ;
+    rdfs:label "observation annotation";
+    dcterms:description "A relation between an observation of a contaminant and additional metadata about the observation.";
+    rdfs:domain coso:ContaminantObservation;
+    rdfs:range coso:ObservationAnnotation;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:observedProperty rdf:type owl:ObjectProperty ;
+    rdfs:label "observed property";
+    dcterms:description "A relation between an observation and the type of contamination property being observed. ";
+    rdfs:subPropertyOf sosa:observedProperty ;
+    rdfs:domain coso:ContaminantObservation ;
+    rdfs:range coso:ContaminationProperty ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:ofSubstance rdf:type owl:ObjectProperty ;
+    rdfs:label "of substance";
+    dcterms:description "A relation between an observation of a contaminant and the substance or substances being observed.";
+    rdfs:domain coso:ContaminantObservation ;
+    rdfs:range [ rdf:type owl:Class ;
+                 owl:unionOf ( coso:Substance
+                               coso:SubstanceCollection
+                              )
+                ];
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:ofFeatureType rdf:type owl:ObjectProperty ;
+    rdfs:label "of feature type";
+    dcterms:description "A relation between a feature and a controlled vocabulary term that describes the type of feature";
+    rdfs:range coso:FeatureType ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> . 
+
+coso:resultAnnotation rdf:type owl:ObjectProperty ;
+    rdfs:label "result annotation"; 
+    dcterms:description "A relation between a result and additional metadata about the result.";
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:sampleAnnotation rdf:type owl:ObjectProperty ;
+    rdfs:label "sample annotation";
+    dcterms:description "A relation between a material sample and additional metadata about the sample.";
+    rdfs:domain coso:MaterialSample;
+    rdfs:range coso:SampleAnnotation;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> . 
+
+coso:sampleOfMaterialType rdf:type owl:ObjectProperty ;
+    rdfs:label "sample of material type";
+    dcterms:description "A relation between a material sample and the type of material.";
+    rdfs:domain coso:MaterialSample ;
+    rdfs:range coso:SampleMaterialType ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:usedAnalysisMethod rdf:type owl:ObjectProperty ;
+    rdfs:label "used analysis method";
+    dcterms:description "A relation between an observation of a contaminant and the analysis method that was used to perform the observation.";
+    rdfs:subPropertyOf sosa:usedProcedure ;
+    rdfs:domain coso:ContaminantObservation ;
+    rdfs:range coso:AnalysisMethod ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+###  Reused Object Properties
+
+sosa:hasFeatureOfInterest rdf:type owl:ObjectProperty. 
+
+sosa:isSampleOf rdf:type owl:ObjectProperty. 
+
+sosa:hasResult rdf:type owl:ObjectProperty. 
+
+sosa:observedProperty rdf:type owl:ObjectProperty. 
+
+sosa:usedProcedure rdf:type owl:ObjectProperty. 
+#################################################################
+#    Data properties
+#################################################################
+
+coso:substanceID rdf:type owl:DatatypeProperty;
+    rdfs:label "substance identifier" ;
+    dcterms:description "The unique identifier for the substance.";
+    rdfs:subPropertyOf dcterms:identifier; 
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:casNumber rdf:type owl:DatatypeProperty ;
+    rdfs:subPropertyOf coso:substanceID ;
+    dcterms:description "The cas number of the substance.";
+    rdfs:label "cas number" ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:measurementUnit rdf:type owl:DatatypeProperty ;
+    rdfs:label "measurement unit" ;
+    dcterms:description "The unit of measurement the describes the result.";
+    rdfs:domain coso:ContaminantMeasurement ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:measurementValue rdf:type owl:DatatypeProperty ;
+    rdfs:label "measurement value" ;
+    dcterms:description "The numeric value or enumerated value that quantifies or qualifies the result.";
+    rdfs:domain coso:ContaminantMeasurement ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:observedTime rdf:type owl:DatatypeProperty ;
+    rdfs:label "observed time" ;
+    dcterms:description "The time at which the contaminant was observed in the environment.";
+    rdfs:domain coso:ContaminantObservation ;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+#################################################################
+#    Individuals
+#################################################################
+
+coso:MaximumContaminantConcentrationQuantityKind rdf:type owl:NamedIndividual ,
+                                                      coso:ContaminantConcentrationQuantityKind ;
+                                        rdfs:label "Maximum Contaminant Concentration Quantity" ;
+                                        rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+
+coso:SingleContaminantConcentrationQuantityKind rdf:type owl:NamedIndividual ,
+                                                     coso:ContaminantConcentrationQuantityKind ;
+                                        rdfs:label "Single Contaminant Concentration Quantity" ;
+                                        rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:AggregateContaminationConcentrationQuantityKind rdf:type owl:NamedIndividual ,
+                                                     coso:ContaminantConcentrationQuantityKind ;
+                                        rdfs:label "Aggregate Contaminant Concentration Quantity" ;
+                                        rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:SingleContaminantVolumeQuantityKind rdf:type owl:NamedIndividual ,
+                                              coso:ContaminantVolumeQuantityKind ;
+                                        rdfs:label "Single Contaminant Volume Quantity" ;
+                                        rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:SummedContaminantVolumeQuantityKind rdf:type owl:NamedIndividual ,
+                                              coso:ContaminantVolumeQuantityKind ;
+                                        rdfs:label "Summed Contaminant Volume Quantity" ;
+                                        rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+
+coso:AggregateContaminantMassQuantityKind rdf:type owl:NamedIndividual, coso:ContaminantMassQuantityKind;
+                                        rdfs:label "Aggregate Contaminant Mass over time Quantity";
+                                        rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso> .
+````
+
+### ontologies/contaminoso__v1__contaminoso_dsstox_ext.ttl
+
+````
+@prefix coso: <http://w3id.org/coso/v1/contaminoso#> .
+@prefix dsstox: <http://w3id.org/DSSTox/v1/>.
+@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix qudt: <http://qudt.org/schema/qudt/> .
+@prefix sosa: <http://www.w3.org/ns/sosa/> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix vann: <http://purl.org/vocab/vann/> .
+@base <http://w3id.org/coso/dsstox_ext#> .
+
+<http://w3id.org/coso/dsstox_ext> rdf:type owl:Ontology ;
+                                              owl:versionIRI <http://w3id.org/coso/v1/dsstox_ext#> ;
+                                              dcterms:created "2025-03-30"@en-us ;
+                                              dcterms:creator <http://orcid.org/0000-0002-5331-5052> ,
+                                                              <http://orcid.org/0000-0003-3547-8058> ,
+                                                              <https://orcid.org/0000-0003-3271-6700> ;
+                                              dcterms:description "the Contaminant Observation and Samples Ontology (ContaminOSO) extension to support DSSTox substance."@en-us ;
+                                              dcterms:abstract "";
+                                              dcterms:issued "2025-03-30"^^xsd:date ;
+                                              dcterms:modified "2026-04-20"^^xsd:date ;
+                                              dcterms:publisher <http://spatialai.org> ;
+                                              dcterms:source "https://raw.githubusercontent.com/SAWGraph/kg-construction/master/ontologies/v1/contaminoso_dsstox_ext.ttl"^^<xsd:anyURI> ;
+                                              dcterms:title "Contaminant Observation and Samples Ontology"@en-us ;
+                                              rdfs:label "ContaminOSO"@en-us ;
+                                              vann:preferredNamespaceUri <http://w3id.org/coso/v1/dsstox_ext#>;
+                                              vann:preferredNamespacePrefix "coso_dsstox:";
+                                              owl:versionInfo "1"@en-us .
+
+coso:ofDSSToxSubstance a owl:ObjectProperty;
+        rdfs:label "of DSSTox Substance";
+        dcterms:description "A relation between an entity and a chemical substance as identified by DSSTox";
+        rdfs:subPropertyOf coso:ofSubstance;
+        rdfs:range dsstox:ChemicalEntity;
+        owl:propertyChainAxiom (coso:ofDatasetSubstance dsstox:sameAsDSSToxSubstance);
+        rdfs:isDefinedBy <http://w3id.org/coso/v1/dsstox_ext> .
+
+coso:ofDatasetSubstance a owl:ObjectProperty;
+        rdfs:label "of Dataset Substance";
+        dcterms:description "A relation between an entity and a chemical substance as identified in a dataset specific controlled vocabulary";
+        rdfs:subPropertyOf coso:ofSubstance;
+        rdfs:isDefinedBy <http://w3id.org/coso/v1/dsstox_ext> .
+        #range is disjoint with dsstox:ChemicalEntity.   
+
+dsstox:sameAsDSSToxSubstance a owl:ObjectProperty;
+    rdfs:label "same as DSSTox substance";
+    dcterms:description "A relation between an dataset specific substance and the same substance as identified in dsstox.";
+    rdfs:range dsstox:ChemicalEntity;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/dsstox_ext> .
+
+dsstox:ChemicalEntity rdf:type owl:Class;
+    rdfs:subClassOf coso:Substance;
+    rdfs:isDefinedBy <http://w3id.org/coso/v1/dsstox_ext> .
+````
+
+### ontologies/contaminoso__v1__contaminoso_materialSample_ext.ttl
+
+````
+@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix xml: <http://www.w3.org/XML/1998/namespace> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix coso: <http://w3id.org/coso/v1/contaminoso#> .
+@prefix qudt: <http://qudt.org/schema/qudt/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix sosa: <http://www.w3.org/ns/sosa/> .
+@prefix stad: <http://purl.org/spatialai/stad/v2/core/> .
+@prefix time: <http://www.w3.org/2006/time#> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix obo: <http://purl.obolibrary.org/obo/> .
+@base <http://w3id.org/coso/v1/contaminoso-materialsample-ext#> .
+
+<http://w3id.org/coso/v1/contaminoso-materialsample-ext> rdf:type owl:Ontology ;
+                                                   owl:versionIRI <http://w3id.org/coso/v1/contaminoso-materialsample-ext#>;
+                                                   owl:imports coso: ;
+                                                   dcterms:created "2025-03-30"@en-us ;
+                                                   dcterms:creator <http://orcid.org/0000-0002-5331-5052> ,
+                                                                   <http://orcid.org/0000-0003-3547-8058> ,
+                                                                   <https://orcid.org/0000-0003-3271-6700> ;
+                                                   dcterms:description "the Contaminant Observation and Samples Ontology (ContaminOSO) developed as part of the AIKnowsPFAS and SAWGraph projects."@en-us ;
+                                                   dcterms:issued "2025-03-30"^^xsd:date ;
+                                                   dcterms:modified "2026-04-20"^^xsd:date ;
+                                                   dcterms:publisher <http://spatialai.org> ;
+                                                   dcterms:source "https://raw.githubusercontent.com/SAWGraph/kg-construction/master/ontologies/v1/contaminoso_materialsample_ext.ttl" ;
+                                                   dcterms:title "Contaminant Observation and Samples Ontology (ContaminOSO) Material Sample Extension"@en-us ;
+                                                   rdfs:label "Contaminant Observation and Samples Ontology (ContaminOSO) Material Sample Extension"@en-us ;
+                                                   owl:versionInfo "1"@en-us .
+
+
+
+#################################################################
+#   Classes
+#################################################################
+
+coso:BiotaSample rdf:type owl:Class;
+  rdfs:label "Biota Sample";
+  rdfs:subClassOf coso:MaterialSample;
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>.
+
+coso:WaterSample rdf:type owl:Class;
+  rdfs:label "Water Sample";
+  rdfs:subClassOf coso:MaterialSample; 
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+
+coso:SolidMaterialSample rdf:type owl:Class;
+  rdfs:label "Solid Material Sample";
+  rdfs:subClassOf coso:MaterialSample; 
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+
+coso:PlantMaterialSample rdf:type owl:Class;
+  rdfs:label "Plant Material Sample";
+  rdfs:subClassOf coso:BiotaSample; 
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+
+coso:PlantAbovegroundSample rdf:type owl:Class;
+  rdfs:label "Plant Aboveground Sample";
+  rdfs:subClassOf coso:PlantMaterialSample; 
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+
+coso:PlantUndergroundSample rdf:type owl:Class;
+  rdfs:label "Plant underground Sample";
+  rdfs:subClassOf coso:PlantMaterialSample; 
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+
+coso:AnimalMaterialSample rdf:type owl:Class;
+  rdfs:label "Animal Material Sample";
+  rdfs:subClassOf coso:BiotaSample; 
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+
+coso:AnimalTissueSample rdf:type owl:Class;
+  rdfs:label "Animal Tissue Sample";
+  rdfs:subClassOf coso:AnimalMaterialSample; 
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+
+coso:AnimalBloodSample rdf:type owl:Class;
+  rdfs:label "Animal Blood Sample";
+  rdfs:subClassOf coso:AnimalMaterialSample; 
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+
+coso:AnimalOrganSample rdf:type owl:Class;
+  rdfs:label "Animal Organ Sample";
+  rdfs:subClassOf coso:AnimalMaterialSample; 
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+
+coso:AnimalMilkSample rdf:type owl:Class;
+  rdfs:label "Animal Milk Sample";
+  rdfs:subClassOf coso:AnimalMaterialSample; 
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+
+coso:WaterSampleByTreatment rdf:type owl:Class;
+  rdfs:label "Water Sample by Treatment";
+  rdfs:subClassOf coso:WaterSample; 
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+
+coso:FilteredWaterSample rdf:type owl:Class;
+  rdfs:label "Filtered Water Sample";
+  rdfs:subClassOf coso:WaterSampleByTreatment; 
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+
+coso:TreatedWaterSample rdf:type owl:Class;
+  rdfs:label "Treated Water Sample";
+  rdfs:subClassOf coso:WaterSampleByTreatment; 
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+
+coso:RawWaterSample rdf:type owl:Class;
+  rdfs:label "Raw Water Sample";
+  rdfs:subClassOf coso:WaterSampleByTreatment;
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+ 
+ coso:WaterSampleBySource rdf:type owl:Class;
+  rdfs:label "Water Sample by Source";
+  rdfs:subClassOf coso:WaterSample; 
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+
+coso:GroundWaterSample rdf:type owl:Class;
+  rdfs:label "Ground Water Sample";
+  rdfs:subClassOf coso:WaterSampleBySource;
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+
+coso:SurfaceWaterSample rdf:type owl:Class;
+  rdfs:label "Surface Water Sample";
+  rdfs:subClassOf coso:WaterSampleBySource; 
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+
+coso:DrinkingWaterSample rdf:type owl:Class;
+  rdfs:label "Drinking Water Sample";
+  rdfs:subClassOf coso:WaterSampleBySource; 
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+
+coso:WasteWaterSample rdf:type owl:Class;
+  rdfs:label "Waste Water Sample";
+  rdfs:subClassOf coso:WaterSampleBySource; 
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+
+coso:SoilSample rdf:type owl:Class;
+  rdfs:label "Soil Sample";
+  rdfs:subClassOf coso:SolidMaterialSample; 
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+
+coso:SedimentSample rdf:type owl:Class;
+  rdfs:label "Sediment Sample";
+  rdfs:subClassOf coso:SolidMaterialSample; 
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+
+coso:SolidWasteSample rdf:type owl:Class;
+  rdfs:label "Solid Waste Sample";
+  rdfs:subClassOf coso:SolidMaterialSample; 
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+
+coso:AirSample rdf:type owl:Class;
+  rdfs:label "Air Sample";
+  rdfs:subClassOf coso:MaterialSample; 
+  rdfs:isDefinedBy <http://w3id.org/coso/v1/contaminoso-materialsample-ext>. 
+#############################################################
+# FOODON alignment
+#############################################################
+
+coso:AnimalMaterialSample owl:equivalentClass [ owl:unionOf (
+            [rdf:type owl:Restriction;
+            owl:onProperty coso:sampleOfMaterialType;
+            owl:someValuesFrom obo:FOODON_03420164]  # some animal material
+            [rdf:type owl:Restriction;
+            owl:onProperty coso:sampleOfMaterialType;
+            owl:someValuesFrom obo:FOODON_00003004] # or some animal 
+            ) ].  
+
+coso:AnimalBloodSample owl:equivalentClass [rdf:type owl:Restriction;
+            owl:onProperty coso:sampleOfMaterialType;
+            owl:someValuesFrom obo:FOODON_02010015] .# some animal blood
+
+coso:AnimalTissueSample owl:equivalentClass [ owl:unionOf (
+          [rdf:type owl:Restriction; 
+            owl:onProperty coso:sampleOfMaterialType;
+            owl:someValuesFrom obo:FOODON_02010032] #some animal muscle
+          [rdf:type owl:Restriction; 
+            owl:onProperty coso:sampleOfMaterialType;
+            owl:someValuesFrom obo:FOODON_02010029] #skinless piece
+          [rdf:type owl:Restriction; 
+            owl:onProperty coso:sampleOfMaterialType;
+            owl:someValuesFrom obo:FOODON_02010028] #piece with skin
+          [rdf:type owl:Restriction; 
+            owl:onProperty coso:sampleOfMaterialType; #meat piece
+            owl:someValuesFrom obo:FOODON_02010107])  ] . 
+
+coso:AnimalOrganSample owl:equivalentClass [rdf:type owl:Restriction;
+            owl:onProperty coso:sampleOfMaterialType;
+            owl:someValuesFrom obo:FOODON_00004436]. #some animal organ
+
+coso:AnimalMilkSample owl:equivalentClass [rdf:type owl:Restriction;
+            owl:onProperty coso:sampleOfMaterialType;
+            owl:someValuesFrom obo:FOODON_02010012] . #some animal milk
+
+coso:PlantMaterialSample owl:equivalentClass [owl:unionOf (
+          [rdf:type owl:Restriction;
+            owl:onProperty coso:sampleOfMaterialType;
+            owl:someValuesFrom obo:FOODON_00004331 ] # some plant material
+          [rdf:type owl:Restriction;
+            owl:onProperty coso:sampleOfMaterialType;
+            owl:someValuesFrom obo:PO_0000003] # some whole plant
+          [rdf:type owl:Restriction;
+            owl:onProperty coso:sampleOfMaterialType;
+            owl:someValuesFrom obo:FOODON_00001015 ] # or some plant food product
+)].   
+
+coso:PlantAbovegroundSample owl:equivalentClass [owl:unionOf (
+      [rdf:type owl:Restriction;
+      owl:onProperty coso:sampleOfMaterialType;
+      owl:someValuesFrom obo:FOODON_03420144] #plant above surface, excluding fruit and seed
+      [rdf:type owl:Restriction;
+      owl:onProperty coso:sampleOfMaterialType;
+      owl:someValuesFrom obo:FOODON_00004460] #piece of vegetable
+      [rdf:type owl:Restriction;
+      owl:onProperty coso:sampleOfMaterialType;
+      owl:someValuesFrom obo:FOODON_00001261]  #vegetable food product
+      [rdf:type owl:Restriction;
+      owl:onProperty coso:sampleOfMaterialType;
+      owl:someValuesFrom obo:FOODON_00001262] #botanical fruit food product
+      [rdf:type owl:Restriction;
+      owl:onProperty coso:sampleOfMaterialType;
+      owl:someValuesFrom obo:FOODON_03460177] #plant seed or nut food product
+      [rdf:type owl:Restriction;
+      owl:onProperty coso:sampleOfMaterialType;
+      owl:someValuesFrom obo:FOODON_00001175] #plant stem food product
+      [rdf:type owl:Restriction;
+      owl:onProperty coso:sampleOfMaterialType;
+      owl:someValuesFrom obo:FOODON_00001057] #plant fruit food product
+      )]. 
+
+coso:PlantUndergroundSample owl:equivalentClass [ owl:unionOf ( [rdf:type owl:Restriction;
+      owl:onProperty coso:sampleOfMaterialType;
+      owl:someValuesFrom obo:FOODON_03420238] #root, tuber or bulb
+      [rdf:type owl:Restriction;
+      owl:onProperty coso:sampleOfMaterialType;
+      owl:someValuesFrom obo:FOODON_00002150] #plant root vegetable food product
+      )].
+
+########################
+# Property Chain 
+########################
+
+coso:sampleFeatureType owl:propertyChainAxiom( coso:isSampleOf coso:ofFeatureType ).
+````
+
+### build_pack/mapping_format.md
+
+````
+# Mapping file format (`mapping.json`)
+
+The mapping tells the shared loader how to turn each TDB row into RDF. It is a JSON object with three keys:
+
+```json
+{
+  "builder": "qwen3.5-4b-s1",
+  "prefixes": { "ext": "http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#" },
+  "nodes": [ ... ]
+}
+```
+
+- **`builder`:** your builder id, the same as your folder name in `builds/`.
+- **`prefixes`:** every prefix you use, mapped to its namespace IRI. `rdf`, `rdfs`, `owl`, `xsd`, `skos` and `dcterms` are predefined. Add `coso` (`http://w3id.org/coso/v1/contaminoso#`) and any other prefix yourself.
+- **`nodes`:** the kinds of node to create, described below.
+
+## Nodes
+
+Each entry in `nodes` describes one kind of node:
+
+```json
+{
+  "id": "x",
+  "class": "ext:SomeClass",
+  "one_per": "row",
+  "label": "{columnA} / {columnB}",
+  "values": [ { "column": "columnC", "property": "ext:someValue", "datatype": "xsd:decimal" } ],
+  "links":  [ { "property": "ext:someLink", "node": "y" } ]
+}
+```
+
+| Key | Required | Meaning |
+|---|---|---|
+| `id` | yes | A short name for this kind of node, used by `links`. Letters, digits and `_`; starts with a letter. |
+| `class` | yes | The class (or a list of classes) every node of this kind gets as `rdf:type`. |
+| `one_per` | yes | How many nodes to create. See the next table. |
+| `label` | no | A template for `rdfs:label`. `{column}` is replaced by that column's value in the row. |
+| `values` | no | Columns whose value becomes a literal on the node, through a datatype property. |
+| `links` | no | Object properties from this node to other nodes. |
+
+### `one_per`
+
+| Value | Nodes created |
+|---|---|
+| `"row"` | One node per TDB row |
+| a column name, e.g. `"columnA"` | One node per distinct value of that column, shared by every row with that value. Rows where the column is blank get no node. |
+| a list of columns, e.g. `["columnA", "columnB"]` | One node per distinct combination of those columns |
+| `"substance"` | The compound in `form_of_contaminant`. If `substance_crosswalk.csv` lists SAWGraph substance IRIs for it, those existing IRIs are used (all of them, when there are two). Otherwise one new node is created per compound name. |
+
+The loader creates the node IRIs. You don't choose them.
+
+### `values`
+
+```json
+{ "column": "columnC", "property": "ext:someValue", "datatype": "xsd:decimal" }
+```
+
+- `datatype` is one of `xsd:string` (the default), `xsd:decimal`, `xsd:integer` or `xsd:gYear`.
+- Blank cells are skipped. Cells that don't fit the datatype are skipped and counted in the load report.
+- `property` must be declared as `owl:DatatypeProperty`. The exceptions are `rdfs:label`, `rdfs:comment`, `skos:prefLabel`, `skos:altLabel`, `skos:notation`, `dcterms:identifier`, `dcterms:title`, `dcterms:creator`, `dcterms:date` and `dcterms:source`, which can be used without declaring them.
+
+### `links`
+
+A link takes one of two forms:
+
+```json
+{ "property": "ext:someLink", "node": "y" }
+```
+
+Links this node to the node of kind `y` made from the same row.
+
+```json
+{ "property": "ext:someLink", "column": "columnD", "map": { "value 1": "ext:IndividualOne", "value 2": "ext:IndividualTwo" } }
+```
+
+Links this node to a fixed individual chosen by the cell value. Each individual must be declared in `extension.ttl`, for example `ext:IndividualOne a ext:SomeClass .` Cell values missing from `map` are skipped and counted in the load report.
+
+`property` must be declared as `owl:ObjectProperty` in both forms.
+
+## What the loader does with a row
+
+1. It creates (or reuses) one node for each entry in `nodes`, following `one_per`.
+2. It adds each node's `class`, `label` and `values`.
+3. It adds each node's `links`.
+
+`mapping_template.json` is an empty skeleton to start from.
+````
+
+### build_pack/mapping_template.json
+
+````
+{
+  "builder": "qwen3.5-4b-s1",
+  "prefixes": {
+    "ext": "http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#",
+    "coso": "http://w3id.org/coso/v1/contaminoso#"
+  },
+  "nodes": [
+    {
+      "id": "x",
+      "class": "ext:ClassName",
+      "one_per": "row",
+      "label": "{columnName}",
+      "values": [
+        { "column": "columnName", "property": "ext:datatypePropertyName", "datatype": "xsd:string" }
+      ],
+      "links": [
+        { "property": "ext:objectPropertyName", "node": "y" }
+      ]
+    },
+    {
+      "id": "y",
+      "class": "ext:OtherClassName",
+      "one_per": "columnName"
+    }
+  ]
+}
+````
+
+Return exactly two fenced code blocks: first a ```turtle block containing the complete extension.ttl, then a ```json block containing the complete mapping.json.

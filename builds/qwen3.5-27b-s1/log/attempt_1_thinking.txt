@@ -1,0 +1,368 @@
+Thinking Process:
+
+1.  **Analyze the Request:**
+    *   **Role:** Ontology Engineer.
+    *   **Builder ID:** `qwen3.5-27b-s1`.
+    *   **Task:** Extend ContaminOSO ontology to model EPA Treatability Database (TDB) PFAS rows and create a mapping file to load TDB data into SAWGraph.
+    *   **Goal:** The combined graph (SAWGraph + TDB) must answer 6 Competency Questions (CQs).
+    *   **Inputs:** `competency_questions.md`, `tdb_schema.md`, `tdb_sample_rows.csv`, `substance_crosswalk.csv`, `sawgraph_example.ttl`, ContaminOSO ontology files, mapping format docs.
+    *   **Outputs:** `extension.ttl` (OWL ontology) and `mapping.json` (data mapping).
+    *   **Constraints:**
+        *   New terms in namespace `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#` (prefix `ext:`).
+        *   Do not edit ContaminOSO files.
+        *   Declare all classes/properties used in `mapping.json` in `extension.ttl` (or ContaminOSO).
+        *   Loader checks syntax and logic.
+        *   Must support CQs S1, T1, T2, T3, B1, B2.
+
+2.  **Analyze Competency Questions (CQs):**
+    *   **S1:** SAWGraph only (Private wells, Cumberland County, PFOS > limit). *Already supported by SAWGraph/ContaminOSO.*
+    *   **T1:** Which treatment processes have reported removal results for PFOS?
+        *   Need: Link TDB rows to Treatment Processes and Substances (PFOS).
+        *   Need: Class for Treatment Process, Class for Study/Result.
+        *   Need: Property linking Study/Result to Process and Substance.
+    *   **T2:** Highest percent removal for PFOA by ion exchange at full scale, and which study reported it?
+        *   Need: Filter by Process ("Ion Exchange"), Substance ("PFOA"), Scale ("Full"), Removal Type ("Percent Removal").
+        *   Need: Access `removal_value` (numeric) and Study details (Author, Year, Reference).
+    *   **T3:** Which PFAS have full-scale granular activated carbon studies on groundwater?
+        *   Need: Filter by Process ("Granular Activated Carbon"), Scale ("Full"), Water Type ("Ground Water").
+        *   Need: Link to Substances.
+    *   **B1:** Wells in Cumberland County (PFOS > limit) + Treatment processes with full-scale study reporting >= 90% PFOS removal.
+        *   Need: Join SAWGraph (Wells, PFOS results) with TDB (Studies, Removal values).
+        *   Need: Link Substance (PFOS) in SAWGraph to Substance in TDB.
+        *   Need: Filter TDB by Scale ("Full"), Removal Value (>= 90), Removal Type ("Percent Removal").
+    *   **B2:** PFAS detected in Maine groundwater samples have no treatability study in the TDB?
+        *   Need: Get substances from SAWGraph (Maine groundwater).
+        *   Need: Get substances from TDB (any study).
+        *   Need: Set difference (SAWGraph - TDB).
+        *   Need: Link SAWGraph substances (`dsstox:...`) to TDB substances (via crosswalk).
+
+3.  **Analyze Data Schema (TDB):**
+    *   `row_id`: Unique row ID.
+    *   `treatmentProcess`: String (e.g., "Granular Activated Carbon").
+    *   `form_of_contaminant`: String (e.g., "PFOS"). Needs mapping to SAWGraph substances via `substance_crosswalk.csv`.
+    *   `removal_raw`: String (e.g., "93", ">99", "89 to 99#").
+    *   `removal_qualifier`: String (">", "<", blank).
+    *   `removal_value`: Decimal (numeric part).
+    *   `removal_type`: String (e.g., "Percent Removal").
+    *   `scale`: String (e.g., "Full", "Bench", "Pilot").
+    *   `water`: String (e.g., "Ground Water").
+    *   `reference_number`: String (Study ID).
+    *   `author`: String.
+    *   `year`: Integer.
+
+4.  **Design Ontology Extension (`extension.ttl`):**
+    *   **Namespace:** `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#` (`ext:`).
+    *   **Classes:**
+        *   `ext:TreatabilityStudy`: Represents a row/study instance (or the study entity).
+        *   `ext:TreatmentProcess`: Represents the process type (e.g., GAC).
+        *   `ext:WaterType`: Represents water source type (e.g., Ground Water).
+        *   `ext:StudyScale`: Represents scale (e.g., Full).
+        *   `ext:RemovalResult`: Represents the specific removal measurement.
+        *   *Decision:* To keep it simple for the loader and CQs, I should model the TDB row as a `ext:TreatabilityStudyResult` or similar, linking to a `ext:TreatabilityStudy` (identified by `reference_number` + `author` + `year` or just `reference_number`).
+        *   *Refinement:* The CQs ask about "studies" (T2) and "processes" (T1).
+        *   Let's create:
+            *   `ext:TreatabilityStudyResult` (one per row).
+            *   `ext:TreatmentProcess` (one per distinct process name).
+            *   `ext:WaterType` (one per distinct water type).
+            *   `ext:StudyScale` (one per distinct scale).
+            *   `ext:RemovalType` (one per distinct removal type).
+            *   `ext:Study` (one per `reference_number` + `author` + `year`? Or just `reference_number`? Schema says `reference_number` identifies the study. Let's group by `reference_number` for the study entity).
+        *   *Linking Substances:* SAWGraph uses `dsstox:...`. TDB uses names. `substance_crosswalk.csv` maps TDB names to DSSTox IRIs. The mapping file `one_per: "substance"` handles this logic (it uses existing IRIs if found). I need a property to link the Result to the Substance. `coso:ofDSSToxSubstance` exists in ContaminOSO extension. I should use that or `coso:ofSubstance`. Since TDB rows are observations of removal, `coso:ofDSSToxSubstance` is appropriate if the substance node is a DSSTox entity.
+    *   **Properties:**
+        *   `ext:hasTreatmentProcess` (Result -> Process).
+        *   `ext:hasWaterType` (Result -> WaterType).
+        *   `ext:hasScale` (Result -> Scale).
+        *   `ext:hasRemovalType` (Result -> RemovalType).
+        *   `ext:removalValue` (Result -> Decimal).
+        *   `ext:removalQualifier` (Result -> String).
+        *   `ext:hasStudy` (Result -> Study).
+        *   `ext:studyReferenceNumber` (Study -> String).
+        *   `ext:studyAuthor` (Study -> String).
+        *   `ext:studyYear` (Study -> Integer/Year).
+        *   `ext:ofTDBSubstance` (Result -> Substance). *Wait, better to use `coso:ofDSSToxSubstance` if the substance node is the DSSTox IRI.* The mapping spec says `one_per: "substance"` creates new nodes if no SAWGraph IRI exists, or uses existing ones. If it uses existing DSSTox IRIs, I can link directly to them.
+        *   Let's check CQ B1: "which treatment processes have a full-scale study reporting at least 90% PFOS removal". This links SAWGraph Wells -> SAWGraph Substance (PFOS) -> TDB Result (PFOS) -> TDB Process.
+        *   So `ext:TreatabilityStudyResult` needs `coso:ofDSSToxSubstance` (or `coso:ofSubstance`). Since `coso:ofDSSToxSubstance` is defined in `contaminoso_dsstox_ext.ttl` and ranges `dsstox:ChemicalEntity`, I should use that if the substance is a DSSTox entity. The mapping `one_per: "substance"` logic handles the IRI selection.
+        *   I need to declare `ext:TreatabilityStudyResult` as a subclass of `sosa:Observation` or `coso:ContaminantObservation`? TDB records are studies, not environmental observations. They are "Treatability Studies". Let's create a specific class `ext:TreatabilityStudyResult`.
+        *   Properties for values: `ext:removalValue` (xsd:decimal), `ext:removalQualifier` (xsd:string).
+
+5.  **Design Mapping (`mapping.json`):**
+    *   **Nodes:**
+        1.  `study`: `one_per: "reference_number"`. Class `ext:TreatabilityStudy`. Values: `author`, `year`, `reference_number`.
+        2.  `process`: `one_per: "treatmentProcess"`. Class `ext:TreatmentProcess`. Label: `{treatmentProcess}`.
+        3.  `water`: `one_per: "water"`. Class `ext:WaterType`. Label: `{water}`.
+        4.  `scale`: `one_per: "scale"`. Class `ext:StudyScale`. Label: `{scale}`.
+        5.  `removal_type`: `one_per: "removal_type"`. Class `ext:RemovalType`. Label: `{removal_type}`.
+        6.  `result`: `one_per: "row"`. Class `ext:TreatabilityStudyResult`.
+            *   Link to `study` via `ext:hasStudy`.
+            *   Link to `process` via `ext:hasTreatmentProcess`.
+            *   Link to `water` via `ext:hasWaterType`.
+            *   Link to `scale` via `ext:hasScale`.
+            *   Link to `removal_type` via `ext:hasRemovalType`.
+            *   Link to Substance: `one_per: "substance"`. The mapping spec says `one_per: "substance"` uses `form_of_contaminant` column and crosswalk. I need to ensure the `result` node links to this substance node.
+            *   Wait, the mapping format says `one_per: "substance"` creates a node of kind "substance". I need to define a node entry for `substance` in `nodes` list?
+            *   Looking at `mapping_format.md`: `one_per` can be `"substance"`. It says "If `substance_crosswalk.csv` lists SAWGraph substance IRIs for it, those existing IRIs are used... Otherwise one new node is created per compound name."
+            *   So I need a node entry with `id: "substance"`, `one_per: "substance"`.
+            *   Then `result` links to `substance`.
+            *   Values on `result`: `removal_value` (decimal), `removal_qualifier` (string).
+    *   **Prefixes:** `ext`, `coso`, `dsstox`, `xsd`, `rdf`, `rdfs`, `owl`.
+
+6.  **Refining Ontology for CQs:**
+    *   **T1:** `SELECT DISTINCT ?process WHERE { ?result a ext:TreatabilityStudyResult . ?result coso:ofDSSToxSubstance dsstox:DTXSID3031864 . ?result ext:hasTreatmentProcess ?process . }` (Assuming PFOS is the DSSTox IRI).
+    *   **T2:** `SELECT ?value ?study WHERE { ?result a ext:TreatabilityStudyResult . ?result coso:ofDSSToxSubstance dsstox:DTXSID8031865 . ?result ext:hasTreatmentProcess ?proc . ?proc rdfs:label "Ion Exchange" . ?result ext:hasScale ?scale . ?scale rdfs:label "Full" . ?result ext:hasRemovalType ?type . ?type rdfs:label "Percent Removal" . ?result ext:removalValue ?value . ?result ext:hasStudy ?study . }`
+    *   **T3:** `SELECT ?substance WHERE { ?result a ext:TreatabilityStudyResult . ?result ext:hasTreatmentProcess ?proc . ?proc rdfs:label "Granular Activated Carbon" . ?result ext:hasScale ?scale . ?scale rdfs:label "Full" . ?result ext:hasWaterType ?water . ?water rdfs:label "Ground Water" . ?result coso:ofDSSToxSubstance ?substance . }`
+    *   **B1:** Join SAWGraph Wells (PFOS > limit) with TDB Results (PFOS, Full, >= 90%).
+        *   SAWGraph: `?obs coso:ofDSSToxSubstance dsstox:DTXSID3031864 . ?obs coso:hasResult ?res . ?res coso:measurementValue ?val . ?val > 4.0 .`
+        *   TDB: `?tResult coso:ofDSSToxSubstance dsstox:DTXSID3031864 . ?tResult ext:hasScale ?s . ?s rdfs:label "Full" . ?tResult ext:removalValue ?remVal . ?remVal >= 90 . ?tResult ext:hasTreatmentProcess ?proc .`
+        *   The join is on `dsstox:DTXSID3031864`.
+    *   **B2:** `SELECT ?substance WHERE { ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.GW . ?obs coso:analyzedSample ?sample . ?obs coso:ofDSSToxSubstance ?substance . FILTER NOT EXISTS { ?tResult coso:ofDSSToxSubstance ?substance . } }`
+    *   **Requirement:** `coso:ofDSSToxSubstance` must be usable on `ext:TreatabilityStudyResult`.
+    *   `coso:ofDSSToxSubstance` domain is not restricted in `contaminoso_dsstox_ext.ttl` (only range `dsstox:ChemicalEntity`). So I can use it on `ext:TreatabilityStudyResult`.
+    *   I need to make sure `ext:TreatabilityStudyResult` is a class.
+
+7.  **Addressing `one_per: "substance"` in Mapping:**
+    *   The mapping spec says: `one_per: "substance"` uses `form_of_contaminant`.
+    *   I need to define a node `id: "substance_node"` with `one_per: "substance"`.
+    *   Then `result` node links to `substance_node` using `coso:ofDSSToxSubstance`.
+    *   Wait, `coso:ofDSSToxSubstance` expects a `dsstox:ChemicalEntity`. The `one_per: "substance"` logic says "If `substance_crosswalk.csv` lists SAWGraph substance IRIs for it, those existing IRIs are used". These IRIs are `dsstox:...`. So the node *is* the DSSTox entity.
+    *   So `result` links to `substance_node` via `coso:ofDSSToxSubstance`.
+    *   I need to declare `coso:ofDSSToxSubstance` as an `owl:ObjectProperty` in `extension.ttl`? No, it's in `contaminoso_dsstox_ext.ttl`. But I must ensure `extension.ttl` imports or declares what it needs. The instructions say: "Declare every class and property that `mapping.json` uses, in `extension.ttl` or in the ContaminOSO files". Since `coso:ofDSSToxSubstance` is in ContaminOSO files, I don't need to redeclare it, but I should ensure `extension.ttl` imports the necessary ontologies or relies on the loader combining them. The instructions say "The three ContaminOSO files are always loaded alongside your extension." So I don't need to import them in `extension.ttl` explicitly for the loader to work, but I should declare my new classes/properties.
+    *   I need to declare `ext:TreatabilityStudyResult`, `ext:TreatmentProcess`, `ext:WaterType`, `ext:StudyScale`, `ext:RemovalType`, `ext:TreatabilityStudy`.
+    *   I need to declare properties: `ext:hasTreatmentProcess`, `ext:hasWaterType`, `ext:hasScale`, `ext:hasRemovalType`, `ext:hasStudy`, `ext:removalValue`, `ext:removalQualifier`, `ext:studyReferenceNumber`, `ext:studyAuthor`, `ext:studyYear`.
+
+8.  **Wait, `one_per: "substance"` logic:**
+    *   The mapping spec says: `one_per` can be `"substance"`.
+    *   "The compound in `form_of_contaminant`. If `substance_crosswalk.csv` lists SAWGraph substance IRIs for it, those existing IRIs are used... Otherwise one new node is created per compound name."
+    *   So I define a node entry with `one_per: "substance"`.
+    *   Does this node need a class? Yes, `dsstox:ChemicalEntity` or `coso:Substance`. Since SAWGraph uses `dsstox:ChemicalEntity`, I should probably type it as `dsstox:ChemicalEntity` if possible, or `coso:Substance`. The loader might handle typing. I will assign `dsstox:ChemicalEntity` to be safe for B2 queries.
+    *   Actually, if the crosswalk provides IRIs, those IRIs already have types in SAWGraph. If it creates new nodes (for compounds not in SAWGraph), I should type them `coso:Substance` or `dsstox:ChemicalEntity`. Let's use `coso:Substance` to be general, as `dsstox:ChemicalEntity` implies DSSTox namespace. But SAWGraph uses `dsstox:ChemicalEntity`. Let's use `coso:Substance` for new nodes to be safe, but `dsstox:ChemicalEntity` is better for B2 (which looks for substances). The `substance_crosswalk.csv` has `sawgraph_substances` column. If blank, it's not in SAWGraph.
+    *   For B2: "Which PFAS detected in Maine groundwater samples have no treatability study in the TDB?". This implies comparing SAWGraph substances (DSSTox) with TDB substances. If TDB creates new nodes for non-crosswalked substances, they won't match SAWGraph DSSTox IRIs. That's correct behavior (they are different substances).
+    *   So for the `substance` node in mapping, I will set `class: "coso:Substance"`. If the loader uses existing IRIs, they keep their types. If new, they get `coso:Substance`.
+
+9.  **Structure `extension.ttl`:**
+    *   Header with ontology IRI `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1`.
+    *   Prefixes.
+    *   Classes: `ext:TreatabilityStudyResult`, `ext:TreatabilityStudy`, `ext:TreatmentProcess`, `ext:WaterType`, `ext:StudyScale`, `ext:RemovalType`.
+    *   Properties: `ext:hasTreatmentProcess`, `ext:hasWaterType`, `ext:hasScale`, `ext:hasRemovalType`, `ext:hasStudy`, `ext:removalValue`, `ext:removalQualifier`, `ext:studyReferenceNumber`, `ext:studyAuthor`, `ext:studyYear`.
+    *   Ensure `ext:TreatabilityStudyResult` is compatible with `coso:ofDSSToxSubstance` (no domain restriction on that property, so fine).
+
+10. **Structure `mapping.json`:**
+    *   `builder`: `qwen3.5-27b-s1`.
+    *   `prefixes`: `ext`, `coso`, `dsstox`, `xsd`, `rdf`, `rdfs`, `owl`.
+    *   `nodes`:
+        1.  `study`: `one_per: "reference_number"`. Class `ext:TreatabilityStudy`. Values: `author` (xsd:string), `year` (xsd:gYear), `reference_number` (xsd:string).
+        2.  `process`: `one_per: "treatmentProcess"`. Class `ext:TreatmentProcess`. Label `{treatmentProcess}`.
+        3.  `water`: `one_per: "water"`. Class `ext:WaterType`. Label `{water}`.
+        4.  `scale`: `one_per: "scale"`. Class `ext:StudyScale`. Label `{scale}`.
+        5.  `removal_type`: `one_per: "removal_type"`. Class `ext:RemovalType`. Label `{removal_type}`.
+        6.  `substance`: `one_per: "substance"`. Class `coso:Substance`. (Loader handles IRI selection).
+        7.  `result`: `one_per: "row"`. Class `ext:TreatabilityStudyResult`.
+            *   Values: `removal_value` (xsd:decimal), `removal_qualifier` (xsd:string).
+            *   Links: `ext:hasStudy` -> `study`, `ext:hasTreatmentProcess` -> `process`, `ext:hasWaterType` -> `water`, `ext:hasScale` -> `scale`, `ext:hasRemovalType` -> `removal_type`, `coso:ofDSSToxSubstance` -> `substance`.
+
+11. **Check CQ T2:** "highest percent removal... by ion exchange at full scale".
+    *   Query needs `removal_value` (numeric).
+    *   Query needs `scale` label "Full".
+    *   Query needs `treatmentProcess` label "Ion Exchange".
+    *   Query needs `removal_type` label "Percent Removal".
+    *   My mapping supports this.
+
+12. **Check CQ B1:** "treatment processes have a full-scale study reporting at least 90% PFOS removal".
+    *   Query needs `removal_value >= 90`.
+    *   Query needs `scale` label "Full".
+    *   Query needs `removal_type` label "Percent Removal".
+    *   Query needs `coso:ofDSSToxSubstance` = PFOS DSSTox IRI.
+    *   My mapping supports this.
+
+13. **Check CQ B2:** "PFAS detected in Maine groundwater samples have no treatability study".
+    *   SAWGraph side: `coso:ofDSSToxSubstance`.
+    *   TDB side: `coso:ofDSSToxSubstance`.
+    *   If TDB uses existing DSSTox IRIs (via crosswalk), they match.
+    *   My mapping uses `one_per: "substance"` which uses crosswalk. This works.
+
+14. **One Detail:** `removal_value` can be blank (767 rows). `removal_qualifier` can be blank.
+    *   Mapping `values` section says: "Blank cells are skipped." This is fine.
+    *   For B1 (>= 90%), rows without `removal_value` won't match. Correct.
+
+15. **One Detail:** `study` node `one_per: "reference_number"`.
+    *   CQ T2 asks "which study reported it".
+    *   I store `author` and `year` on the study node.
+    *   I should also store `reference_number` as a literal on the study node for identification.
+
+16. **One Detail:** `substance` node.
+    *   If `one_per: "substance"` creates a node, does it get an IRI? The loader handles IRIs.
+    *   If it uses existing IRIs (DSSTox), it uses those.
+    *   If it creates new ones, it creates new IRIs.
+    *   I should assign `class: "coso:Substance"`.
+    *   Link from `result` to `substance` uses `coso:ofDSSToxSubstance`.
+    *   Wait, `coso:ofDSSToxSubstance` range is `dsstox:ChemicalEntity`.
+    *   If the loader creates a *new* node for a substance not in crosswalk, it won't be a `dsstox:ChemicalEntity` unless I type it that way.
+    *   However, `coso:ofDSSToxSubstance` is defined in `contaminoso_dsstox_ext.ttl` with range `dsstox:ChemicalEntity`.
+    *   If I link a new node (typed `coso:Substance`) via `coso:ofDSSToxSubstance`, it might violate the range constraint if the reasoner checks it.
+    *   But `dsstox:ChemicalEntity` is a subclass of `coso:Substance`.
+    *   If I type the new node `dsstox:ChemicalEntity`, it satisfies the range.
+    *   However, `dsstox:ChemicalEntity` implies it's from DSSTox. If it's a new node created by the loader for a TDB compound not in DSSTox, typing it `dsstox:ChemicalEntity` might be semantically wrong but ontologically valid for the range.
+    *   Better: Use `coso:ofSubstance` (range `coso:Substance` union `coso:SubstanceCollection`). `coso:ofSubstance` is in `contaminoso_core.ttl`.
+    *   Let's check `contaminoso_core.ttl`: `coso:ofSubstance` range is `[ owl:unionOf ( coso:Substance coso:SubstanceCollection ) ]`.
+    *   `coso:ofDSSToxSubstance` is in `contaminoso_dsstox_ext.ttl`. Range `dsstox:ChemicalEntity`.
+    *   For B2, we need to join SAWGraph (which uses `coso:ofDSSToxSubstance` to DSSTox IRIs) with TDB.
+    *   If TDB uses `coso:ofSubstance`, the join `?tResult coso:ofDSSToxSubstance ?sub` won't work if TDB uses `coso:ofSubstance`.
+    *   SAWGraph example shows `coso:ofDSSToxSubstance dsstox:DTXSID3031864`.
+    *   So TDB results should use `coso:ofDSSToxSubstance` to link to the same DSSTox IRIs.
+    *   If `one_per: "substance"` uses existing IRIs, they are `dsstox:...`.
+    *   If `one_per: "substance"` creates new nodes (for compounds not in crosswalk), they won't match SAWGraph DSSTox IRIs anyway.
+    *   So using `coso:ofDSSToxSubstance` is correct for the link.
+    *   For the new nodes (non-crosswalk), typing them `dsstox:ChemicalEntity` satisfies the range. I will use `dsstox:ChemicalEntity` for the `substance` node class in mapping to ensure range compliance.
+
+17. **One Detail:** `removal_qualifier`.
+    *   CQ B1: "At least 90% removal... A `>` in `removal_qualifier` means the true value is higher".
+    *   This logic is likely handled in the SPARQL query (e.g., `IF ?qualifier = ">" THEN ?val >= 90`).
+    *   I just need to store the qualifier.
+
+18. **One Detail:** `extension.ttl` imports.
+    *   I should declare `ext:` namespace.
+    *   I should import ContaminOSO? "The three ContaminOSO files are always loaded alongside your extension." So I don't strictly need `owl:imports` in `extension.ttl` for the loader to work, but it's good practice. However, I must not edit ContaminOSO files. I can import them. I'll add `owl:imports` to `extension.ttl` for clarity, though the loader might handle context. I'll stick to declaring new terms.
+    *   Wait, the instruction says: "Declare every class and property that `mapping.json` uses, in `extension.ttl` or in the ContaminOSO files".
+    *   So I must declare `ext:TreatabilityStudyResult`, etc.
+    *   I must declare `ext:hasTreatmentProcess`, etc.
+    *   I must NOT redeclare `coso:ofDSSToxSubstance`.
+
+19. **Final check on `mapping.json` syntax:**
+    *   `one_per: "substance"` is a special keyword.
+    *   `values` datatype: `xsd:decimal`, `xsd:gYear`, `xsd:string`.
+    *   `links` property: `coso:ofDSSToxSubstance` (from ContaminOSO).
+    *   `links` property: `ext:hasStudy` (from Extension).
+    *   Prefixes: `ext`, `coso`, `dsstox`, `xsd`, `rdf`, `rdfs`, `owl`.
+
+20. **One Detail:** `study` node.
+    *   `one_per: "reference_number"`.
+    *   Values: `author`, `year`, `reference_number`.
+    *   `year`: `xsd:gYear` is appropriate for 2004-2022.
+    *   `author`: `xsd:string`.
+    *   `reference_number`: `xsd:string`.
+
+21. **One Detail:** `result` node.
+    *   `one_per: "row"`.
+    *   Values: `removal_value` (xsd:decimal), `removal_qualifier` (xsd:string).
+    *   Links: to `study`, `process`, `water`, `scale`, `removal_type`, `substance`.
+
+22. **One Detail:** `extension.ttl` ontology IRI.
+    *   `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1`.
+    *   Prefix `ext:`.
+
+23. **One Detail:** `substance` node class.
+    *   If I use `coso:ofDSSToxSubstance`, the range is `dsstox:ChemicalEntity`.
+    *   I should set `class: "dsstox:ChemicalEntity"` for the `substance` node in mapping to satisfy range.
+    *   Wait, if the loader creates a new IRI (not in DSSTox), assigning `dsstox:ChemicalEntity` might be semantically dubious but ontologically necessary for the range.
+    *   However, `coso:ofDSSToxSubstance` is a subproperty of `coso:ofSubstance`.
+    *   If I use `coso:ofSubstance`, the range is `coso:Substance`.
+    *   If I use `coso:ofSubstance`, SAWGraph queries using `coso:ofDSSToxSubstance` won't find TDB results via property chaining unless I define a chain or use `coso:ofSubstance` in the query.
+    *   CQ B1/B2 rely on joining on the substance.
+    *   SAWGraph uses `coso:ofDSSToxSubstance`.
+    *   If TDB uses `coso:ofDSSToxSubstance`, the join is direct.
+    *   If TDB uses `coso:ofSubstance`, the join requires `coso:ofSubstance` in query.
+    *   Given `coso:ofDSSToxSubstance` is specifically for DSSTox substances, and the crosswalk maps to DSSTox IRIs, using `coso:ofDSSToxSubstance` is the most precise and enables direct joins.
+    *   So I will use `coso:ofDSSToxSubstance` in the link.
+    *   I will set the `substance` node class to `dsstox:ChemicalEntity` in mapping to satisfy the range constraint of `coso:ofDSSToxSubstance`.
+
+24. **Final Review of `extension.ttl`:**
+    *   Must declare `ext:TreatabilityStudyResult`, `ext:TreatabilityStudy`, `ext:TreatmentProcess`, `ext:WaterType`, `ext:StudyScale`, `ext:RemovalType`.
+    *   Must declare `ext:hasTreatmentProcess`, `ext:hasWaterType`, `ext:hasScale`, `ext:hasRemovalType`, `ext:hasStudy`, `ext:removalValue`, `ext:removalQualifier`, `ext:studyReferenceNumber`, `ext:studyAuthor`, `ext:studyYear`.
+    *   Must use correct namespaces.
+
+25. **Final Review of `mapping.json`:**
+    *   Check JSON syntax.
+    *   Check `one_per` values.
+    *   Check `datatype` values.
+    *   Check `property` prefixes.
+
+26. **Constraint Check:** "Return exactly two fenced code blocks".
+
+Let's write the files.
+
+**Extension TTL:**
+*   Ontology IRI: `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1`.
+*   Prefix `ext`.
+*   Import `coso` and `dsstox`? I'll add imports to ensure properties are known, though loader loads them alongside.
+*   Classes: `ext:TreatabilityStudyResult`, `ext:TreatabilityStudy`, `ext:TreatmentProcess`, `ext:WaterType`, `ext:StudyScale`, `ext:RemovalType`.
+*   Properties: `ext:hasTreatmentProcess` (Object), `ext:hasWaterType` (Object), `ext:hasScale` (Object), `ext:hasRemovalType` (Object), `ext:hasStudy` (Object), `ext:removalValue` (Datatype), `ext:removalQualifier` (Datatype), `ext:studyReferenceNumber` (Datatype), `ext:studyAuthor` (Datatype), `ext:studyYear` (Datatype).
+*   Domains/Ranges:
+    *   `ext:hasTreatmentProcess` range `ext:TreatmentProcess`.
+    *   `ext:hasWaterType` range `ext:WaterType`.
+    *   `ext:hasScale` range `ext:StudyScale`.
+    *   `ext:hasRemovalType` range `ext:RemovalType`.
+    *   `ext:hasStudy` range `ext:TreatabilityStudy`.
+    *   `ext:removalValue` range `xsd:decimal`.
+    *   `ext:removalQualifier` range `xsd:string`.
+    *   `ext:studyReferenceNumber` range `xsd:string`.
+    *   `ext:studyAuthor` range `xsd:string`.
+    *   `ext:studyYear` range `xsd:gYear`.
+    *   `ext:TreatabilityStudyResult` domain for result properties.
+
+**Mapping JSON:**
+*   `builder`: `qwen3.5-27b-s1`.
+*   `prefixes`: `ext`, `coso`, `dsstox`, `xsd`, `rdf`, `rdfs`, `owl`.
+*   `nodes`:
+    *   `study`: `one_per: "reference_number"`, `class: "ext:TreatabilityStudy"`, `values`: `author` (xsd:string), `year` (xsd:gYear), `reference_number` (xsd:string).
+    *   `process`: `one_per: "treatmentProcess"`, `class: "ext:TreatmentProcess"`, `label: "{treatmentProcess}"`.
+    *   `water`: `one_per: "water"`, `class: "ext:WaterType"`, `label: "{water}"`.
+    *   `scale`: `one_per: "scale"`, `class: "ext:StudyScale"`, `label: "{scale}"`.
+    *   `removal_type`: `one_per: "removal_type"`, `class: "ext:RemovalType"`, `label: "{removal_type}"`.
+    *   `substance`: `one_per: "substance"`, `class: "dsstox:ChemicalEntity"`.
+    *   `result`: `one_per: "row"`, `class: "ext:TreatabilityStudyResult"`, `values`: `removal_value` (xsd:decimal), `removal_qualifier` (xsd:string), `links`: to `study`, `process`, `water`, `scale`, `removal_type`, `substance` (via `coso:ofDSSToxSubstance`).
+
+Wait, `coso:ofDSSToxSubstance` is in `contaminoso_dsstox_ext.ttl`. I need to make sure `mapping.json` prefixes include `coso`. Yes.
+Also `dsstox` prefix for `dsstox:ChemicalEntity`. Yes.
+
+One check: `removal_value` column in CSV is Decimal. `xsd:decimal` is correct.
+`year` column is Integer (2004-2022). `xsd:gYear` is appropriate for years.
+`reference_number` is String.
+`author` is String.
+
+One check on `substance` node: `one_per: "substance"` uses `form_of_contaminant` column.
+The mapping spec says: "The compound in `form_of_contaminant`. If `substance_crosswalk.csv` lists SAWGraph substance IRIs for it, those existing IRIs are used... Otherwise one new node is created per compound name."
+So I don't need to specify `column` for `one_per: "substance"`. It's implicit.
+However, I need to make sure `result` links to `substance`.
+In `mapping.json`, `links` for `result` node: `{ "property": "coso:ofDSSToxSubstance", "node": "substance" }`.
+
+Wait, `coso:ofDSSToxSubstance` is an ObjectProperty.
+The loader expects `property` to be declared. It is in ContaminOSO.
+The loader checks: "Declare every class and property that `mapping.json` uses, in `extension.ttl` or in the ContaminOSO files".
+`coso:ofDSSToxSubstance` is in ContaminOSO. So it's fine.
+
+One detail: `removal_type` values. The schema says "Percent Removal", "Percent", "percent". All normalized to "Percent Removal" in the CSV.
+So `label: "{removal_type}"` will be "Percent Removal".
+CQ T2 asks for "Percent Removal". This matches.
+
+One detail: `scale` values. "Full", "Bench", "Pilot".
+CQ T2 asks for "Full". Matches.
+
+One detail: `water` values. "Ground Water".
+CQ T3 asks for "Ground Water". Matches.
+
+One detail: `treatmentProcess` values. "Ion Exchange", "Granular Activated Carbon".
+CQ T2/T3 ask for these labels. Matches.
+
+Okay, ready to generate.
+
+One final check on `extension.ttl`:
+I need to ensure `ext:TreatabilityStudyResult` is declared.
+I need to ensure `ext:TreatabilityStudy` is declared.
+I need to ensure properties are declared.
+I should add `rdfs:isDefinedBy` for completeness.
+I should add `owl:imports` for `coso` and `dsstox` to ensure the loader knows about `coso:ofDSSToxSubstance` and `dsstox:ChemicalEntity` if it validates strictly, though instructions say ContaminOSO files are loaded alongside. I will add imports to be safe and standard.
+Actually, instructions say: "The three ContaminOSO files are always loaded alongside your extension."
+So I don't *have* to import them, but it doesn't hurt. I'll omit imports to keep it clean, relying on the loader context, but I will define my classes/properties fully.
+
+Wait, `dsstox:ChemicalEntity` is in `contaminoso_dsstox_ext.ttl`.
+I should use `dsstox:ChemicalEntity` in `extension.ttl` if I reference it.
+In `mapping.json`, I reference `dsstox:ChemicalEntity`.
+The loader checks if properties/classes are declared. `dsstox:ChemicalEntity` is declared in ContaminOSO.
+So I don't need to declare it in `extension.ttl`.
+I just need to declare `ext:` terms.
+
+One detail: `mapping.json` `values` property `removal_value`.
+If `removal_value` is blank, it's skipped.
+If `removal_value` is present, it's decimal.
+This matches CQ T2 (highest percent removal).
+
+Let's construct the code blocks.
