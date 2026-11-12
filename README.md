@@ -1,3 +1,38 @@
+# SER 531 project data
+
+Data for *Human-Engineered versus LLM-Generated Ontologies as LLM Context over the Open Knowledge Network* (SER 531, ASU). There are two sources:
+
+- **SAWGraph** (four PFAS-related graphs on the Open Knowledge Network), Maine extract → `sawgraph_dump/`, ontologies → `ontologies/`
+- **EPA Drinking Water Treatability Database (TDB)** → `tdb_dump/`
+
+[KNOWLEDGE_GRAPHS.md](KNOWLEDGE_GRAPHS.md) checks the graphs named in the proposal against the live OKN. Read it before writing gold queries: it covers public water systems vs private wells, the CAS ↔ DTXSID crosswalk, and missing spatial links.
+
+# SAWGraph (OKN) pull
+
+`sawgraph_pull.py` sends one SPARQL query per table to the public OKN endpoints (`https://apps.okn.us/<graph>/sparql`). Each query is limited to Maine. No account or key is needed.
+
+Pulled November 2026: 835,598 PFAS observations, 10,395 sample points, 6,402 public water systems, 12,271 facilities, 32,243 flow paths.
+
+```
+pip install requests
+python sawgraph_pull.py                          # pull everything (skips tables already saved)
+python sawgraph_pull.py --only facilities naics  # just these tables
+python sawgraph_pull.py --force                  # pull again even if saved
+```
+
+The full run takes about 10 minutes. Responses are gzip-compressed, and the big tables are saved as `.csv.gz`. The last step builds `tdb_substance_crosswalk.csv` from `sawgraph_dump/` and `tdb_dump/`.
+
+| Graph | Endpoint | Tables |
+|---|---|---|
+| SAWGraph PFAS KG | `sawgraph` | `observations`, `samples`, `sample_points`, `sites`, `substances`, `dataset_substances` |
+| SAWGraph Hydrology KG | `hydrologykg` | `public_water_systems`, `flowpaths`, `flowpath_s2` |
+| SAWGraph FRS KG | `fiokg` | `facilities`, `naics` |
+| SAWGraph Spatial KG | `spatialkg` | `admin_regions` |
+
+Column details and caveats are in [KNOWLEDGE_GRAPHS.md](KNOWLEDGE_GRAPHS.md) §5. `sawgraph_pull_run.log` is the console output of the pull.
+
+`ontologies/` holds the ContaminOSO and FIO Turtle files from github.com/SAWGraph, saved as `<repo>__<path>`. These are the files the proposal extends and gives to the LLM builders.
+
 # EPA Drinking Water Treatability Database (TDB) pull
 
 Data pulled from the EPA TDB (https://tdb.epa.gov/tdb) for SER 531 at ASU.
@@ -6,7 +41,7 @@ It is public data and needs no account or API key.
 
 Pulled November 2026: 69 contaminants, 515 treatment processes, 12,948 data rows.
 
-## Running it
+## Running the TDB pull
 
 ```
 pip install requests
@@ -17,7 +52,7 @@ python tdb_pull.py --only 11020    # only these contaminant ids
 The script waits 0.5 s before each request and retries with backoff when one fails.
 It can be resumed: anything already saved in `raw/` is skipped, and the CSVs are rebuilt from `raw/` at the end of every run.
 
-## Output (`tdb_dump/`)
+## TDB output (`tdb_dump/`)
 
 | File | What it is |
 |---|---|
@@ -29,7 +64,7 @@ It can be resumed: anything already saved in `raw/` is skipped, and the CSVs are
 | `pfas_compounds.csv` | PFAS member compounds and CAS numbers, parsed from the PFAS overview text |
 | `failed.csv` | Anything that errored in the last run (empty for this pull) |
 
-## Notes on the data
+## Notes on the TDB data
 
 - HTML tooltip cells are replaced by their title text. Other HTML is stripped.
 - REMOVAL ranges such as `>93 to >98#` and blank cells get no `removal_value`.
