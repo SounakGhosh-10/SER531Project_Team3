@@ -7,6 +7,20 @@ Data for *Human-Engineered versus LLM-Generated Ontologies as LLM Context over t
 
 [KNOWLEDGE_GRAPHS.md](KNOWLEDGE_GRAPHS.md) checks the graphs named in the proposal against the live OKN. Read it before writing gold queries: it covers public water systems vs private wells, the CAS ↔ DTXSID crosswalk, and missing spatial links.
 
+# Build experiment (November 13 deliverable)
+
+The human team and four Qwen3.5 models (2B, 4B, 9B and 27B) do the same task: extend ContaminOSO so the TDB's PFAS rows join SAWGraph.
+
+| Path | What it is |
+|---|---|
+| `build_pack/` | The task and its inputs, identical for every builder. It covers six competency questions, the TDB schema with 20 sample rows, the substance crosswalk, real SAWGraph triples and the mapping format. |
+| `build_pack/HUMAN_ARM.md` | Step-by-step instructions for the human build |
+| `loader/load_tdb.py` | Shared loader and validator. It turns a builder's `extension.ttl` + `mapping.json` into RDF for all 3,783 rows (`loader/tdb_pfas.csv`). Needs `pip install rdflib`. |
+| `prompts/sol_slm_builds.md` | The Claude Code prompt that runs the Qwen builds and the evaluation on Sol (account `grp_bshettah`) |
+| `make_build_pack.py` | Regenerates the data files in `build_pack/` and `loader/` from `tdb_dump/` and `sawgraph_dump/` |
+
+Each build goes in `builds/<builder>/`. The human build goes on the `human-build` branch and the Qwen builds on `slm-builds`.
+
 # SAWGraph (OKN) pull
 
 `sawgraph_pull.py` sends one SPARQL query per table to the public OKN endpoints (`https://apps.okn.us/<graph>/sparql`). Each query is limited to Maine. No account or key is needed.

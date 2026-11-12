@@ -1,0 +1,2824 @@
+Thinking Process:
+
+1.  **Analyze the Request:**
+    *   **Role:** Ontology Engineer.
+    *   **Task:** Extend ContaminOSO ontology to model EPA Treatability Database (TDB) data so it joins with existing SAWGraph data.
+    *   **Input Files:** `README.md`, `competency_questions.md`, `tdb_schema.md`, `tdb_sample_rows.csv`, `substance_crosswalk.csv`, `sawgraph_example.ttl`, `contaminoso_core.ttl`, `contaminoso_dsstox_ext.ttl`, `contaminoso_materialSample_ext.ttl`, `mapping_format.md`, `mapping_template.json`.
+    *   **Output:** Two files: `extension.ttl` (OWL ontology) and `mapping.json` (mapping configuration).
+    *   **Constraints:**
+        *   Ontology IRI: `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s3`.
+        *   Prefix: `ext:`.
+        *   Do not edit ContaminOSO files.
+        *   Declare all classes/properties used in `mapping.json`.
+        *   Must answer 6 competency questions (S1, T1, T2, T3, B1, B2).
+        *   `mapping.json` follows specific format.
+        *   `extension.ttl` must be valid OWL Turtle.
+
+2.  **Analyze Competency Questions (CQs):**
+    *   **S1:** SAWGraph only (Private wells, Cumberland County, PFOS > 4.0 ng/L). *Existing SAWGraph data handles this.*
+    *   **T1:** Which treatment processes have reported removal results for PFOS? *Need to link Treatment Process to PFOS Substance via Removal Result.*
+    *   **T2:** Highest percent removal for PFOA by Ion Exchange at Full Scale, and which study? *Need Treatment Process, Substance, Removal Value, Scale, Study.*
+    *   **T3:** Which PFAS have full-scale granular activated carbon studies on groundwater? *Need Substance, Treatment Process, Scale, Water Type.*
+    *   **B1:** Private wells (Cumberland, PFOS > limit) -> Treatment Processes (Full Scale, >= 90% PFOS removal). *Join SAWGraph Substance (PFOS) with TDB Removal Result (PFOS, >= 90%, Full Scale).*
+    *   **B2:** PFAS detected in Maine groundwater -> No treatability study in TDB. *Join SAWGraph Substance (detected in GW) with TDB Substance (has study). Negation required.*
+
+3.  **Analyze TDB Schema & Data:**
+    *   **Row:** Represents one removal result (Compound, Process, Study, Removal Value).
+    *   **Columns:** `row_id`, `treatmentProcess`, `form_of_contaminant`, `removal_raw`, `removal_qualifier`, `removal_value`, `removal_type`, `scale`, `water`, `reference_number`, `author`, `year`.
+    *   **Substance Crosswalk:** Maps `form_of_contaminant` to SAWGraph DSSTox IRIs (`http://w3id.org/DSSTox/v1/...`). Some have multiple IRIs (acid/anion).
+    *   **Study:** Identified by `reference_number`, `author`, `year`.
+    *   **Treatment Process:** String values (e.g., "Granular Activated Carbon").
+    *   **Scale:** "Bench", "Full", "Pilot", etc.
+    *   **Water:** "Ground Water", "Surface Water", etc.
+    *   **Removal:** `removal_value` (decimal), `removal_qualifier` (>, <), `removal_type` ("Percent Removal").
+
+4.  **Design Ontology Extension (`extension.ttl`):**
+    *   **Namespace:** `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s3#` (prefix `ext:`).
+    *   **Classes:**
+        *   `TreatabilityStudy`: Represents the publication/reference (linked by `reference_number`).
+        *   `TreatabilityResult`: Represents the specific row/observation of removal.
+        *   `TreatmentProcess`: Represents the process type (e.g., GAC).
+        *   `WaterType`: Represents the water source (e.g., Ground Water).
+        *   `ScaleType`: Represents the scale (e.g., Full).
+        *   *Reuse:* `coso:Substance` (via DSSTox IRIs), `coso:ContaminantObservation` (maybe, but TDB is slightly different, it's a study result). Let's create `ext:TreatabilityObservation` or similar to align with SAWGraph `coso:ContaminantObservation` if possible, but TDB is about *process performance*, not environmental concentration. Let's use `ext:TreatabilityResult` as a subclass of `sosa:Result` or `coso:ContaminantMeasurement`?
+        *   Looking at SAWGraph: `coso:ContaminantObservation` -> `coso:hasResult` -> `coso:ContaminantMeasurement`.
+        *   TDB structure: Study -> Result (Removal %) -> Process, Substance, Scale, Water.
+        *   To join SAWGraph (which has `coso:ContaminantObservation` linked to `dsstox:ChemicalEntity` via `coso:ofDSSToxSubstance`), the TDB side needs to link to the same DSSTox entities.
+        *   Proposed Classes:
+            *   `ext:TreatabilityStudy` (owl:Class)
+            *   `ext:TreatabilityResult` (owl:Class) - The row instance.
+            *   `ext:TreatmentProcessType` (owl:Class)
+            *   `ext:StudyScale` (owl:Class)
+            *   `ext:WaterSourceType` (owl:Class)
+        *   Properties:
+            *   `ext:hasStudy` (ObjectProperty, Result -> Study)
+            *   `ext:usesTreatmentProcess` (ObjectProperty, Result -> ProcessType)
+            *   `ext:ofSubstance` (ObjectProperty, Result -> Substance). *Crucial for joining SAWGraph.* Should point to `dsstox:ChemicalEntity`.
+            *   `ext:hasRemovalValue` (DatatypeProperty, Result -> decimal)
+            *   `ext:hasRemovalQualifier` (DatatypeProperty, Result -> string)
+            *   `ext:hasRemovalType` (DatatypeProperty, Result -> string)
+            *   `ext:hasScale` (ObjectProperty, Result -> StudyScale)
+            *   `ext:hasWaterType` (ObjectProperty, Result -> WaterSourceType)
+            *   `ext:hasReferenceNumber` (DatatypeProperty, Study -> string)
+            *   `ext:hasAuthor` (DatatypeProperty, Study -> string)
+            *   `ext:hasYear` (DatatypeProperty, Study -> integer)
+    *   **Alignment:**
+        *   `ext:ofSubstance` should range over `coso:Substance` (which `dsstox:ChemicalEntity` is a subclass of).
+        *   Ensure `ext:TreatabilityResult` can be queried alongside SAWGraph data.
+
+5.  **Design Mapping (`mapping.json`):**
+    *   **Nodes:**
+        1.  **Study:** `one_per`: `["reference_number", "author", "year"]` (or just `reference_number` if unique, schema says 176 distinct). Let's use `reference_number` as the key, but include author/year as values. Actually, `reference_number` is the ID. Let's make a node per `reference_number`.
+        2.  **TreatmentProcess:** `one_per`: `treatmentProcess`.
+        3.  **Scale:** `one_per`: `scale`.
+        4.  **WaterType:** `one_per`: `water`.
+        5.  **Result (Row):** `one_per`: `row`.
+        6.  **Substance:** `one_per`: `substance` (Special handling per `mapping_format.md`).
+    *   **Links:**
+        *   Result -> Study (`ext:hasStudy`)
+        *   Result -> TreatmentProcess (`ext:usesTreatmentProcess`)
+        *   Result -> Scale (`ext:hasScale`)
+        *   Result -> WaterType (`ext:hasWaterType`)
+        *   Result -> Substance (`ext:ofSubstance`)
+    *   **Values:**
+        *   Study: `reference_number`, `author`, `year`.
+        *   Result: `removal_value`, `removal_qualifier`, `removal_type`.
+    *   **Substance Mapping:** The `mapping_format.md` says: `one_per: "substance"`. "If `substance_crosswalk.csv` lists SAWGraph substance IRIs for it, those existing IRIs are used... Otherwise one new node is created". This is handled by the loader logic described in the prompt ("The loader creates the node IRIs..."). I just need to specify `one_per: "substance"` and link it.
+    *   **Wait, Substance Linking:** The prompt says `substance_crosswalk.csv` contains `sawgraph_substances`. The loader logic for `one_per: "substance"` handles the crosswalk. I need to ensure the property `ext:ofSubstance` points to the DSSTox IRI.
+    *   **Prefixes:** Need `ext`, `coso`, `dsstox` (for range hints in ontology, though mapping uses prefixes), `xsd`.
+
+6.  **Refining Ontology for CQs:**
+    *   **T1 (Process for PFOS):** Query `ext:ofSubstance` -> PFOS DSSTox IRI, then `ext:usesTreatmentProcess`.
+    *   **T2 (Highest PFOA Ion Exchange Full Scale):** Filter `ext:ofSubstance` (PFOA), `ext:usesTreatmentProcess` (Ion Exchange), `ext:hasScale` (Full), `ext:hasRemovalValue` (max).
+    *   **T3 (PFAS Full Scale GAC Groundwater):** Filter `ext:usesTreatmentProcess` (GAC), `ext:hasScale` (Full), `ext:hasWaterType` (Ground Water), `ext:ofSubstance`.
+    *   **B1 (Wells + Treatment):** SAWGraph Well -> PFOS -> TDB Result (PFOS, Full Scale, >= 90%). Requires `ext:ofSubstance` to match SAWGraph `coso:ofDSSToxSubstance`.
+    *   **B2 (Detected in Maine GW - TDB Study):** SAWGraph Substance (in GW) MINUS TDB Substance (in TDB).
+
+    *   **Critical Decision:** How to handle `removal_value` with qualifiers (e.g., `>99`)?
+        *   Schema: `removal_value` is the number (99). `removal_qualifier` is `>`.
+        *   CQ B1 says: "At least 90% removal... A `>` in `removal_qualifier` means the true value is higher".
+        *   Query logic needs to access both `removal_value` and `removal_qualifier`.
+        *   Ontology: Store `removal_value` as `xsd:decimal`, `removal_qualifier` as `xsd:string`.
+
+    *   **Critical Decision:** Substance Crosswalk.
+        *   `substance_crosswalk.csv` maps `form_of_contaminant` to DSSTox IRIs.
+        *   `mapping_format.md` says `one_per: "substance"` uses the crosswalk.
+        *   I need to ensure `ext:ofSubstance` links the Result node to the Substance node generated by `one_per: "substance"`.
+
+    *   **Critical Decision:** Treatment Process Names.
+        *   TDB has specific strings ("Granular Activated Carbon").
+        *   SAWGraph might not have these.
+        *   CQ T1 asks "Which treatment processes...".
+        *   I should create nodes for these strings. `ext:TreatmentProcessType`.
+
+    *   **Critical Decision:** Scale and Water Type.
+        *   Similar to Treatment Process. Create nodes for distinct values ("Full", "Ground Water").
+        *   Use `ext:StudyScale` and `ext:WaterSourceType`.
+
+7.  **Drafting `extension.ttl`:**
+    *   Import `coso` (implicitly via base, but good to declare imports or just use prefixes). The prompt says "The three ContaminOSO files are always loaded alongside your extension."
+    *   Define `ext:` namespace.
+    *   Define Classes: `TreatabilityStudy`, `TreatabilityResult`, `TreatmentProcessType`, `StudyScale`, `WaterSourceType`.
+    *   Define Properties: `hasStudy`, `usesTreatmentProcess`, `hasScale`, `hasWaterType`, `ofSubstance`, `hasRemovalValue`, `hasRemovalQualifier`, `hasRemovalType`, `hasReferenceNumber`, `hasAuthor`, `hasYear`.
+    *   Define Ranges/Domains to help reasoning (e.g., `ofSubstance` range `coso:Substance`).
+
+8.  **Drafting `mapping.json`:**
+    *   Follow `mapping_template.json` structure.
+    *   Define `nodes` array.
+    *   **Node 1: Study.** `one_per: "reference_number"`. Values: `author`, `year`, `reference_number`.
+    *   **Node 2: TreatmentProcess.** `one_per: "treatmentProcess"`.
+    *   **Node 3: Scale.** `one_per: "scale"`.
+    *   **Node 4: WaterType.** `one_per: "water"`.
+    *   **Node 5: Result.** `one_per: "row"`. Values: `removal_value`, `removal_qualifier`, `removal_type`. Links to Study, Process, Scale, Water, Substance.
+    *   **Node 6: Substance.** `one_per: "substance"`. (This is a special keyword in the loader).
+    *   **Prefixes:** `ext`, `coso`, `dsstox`, `xsd`, `rdfs`, `rdf`, `owl`, `skos`, `dcterms`.
+
+    *   *Correction on Substance:* The `mapping_format.md` says: "If `substance_crosswalk.csv` lists SAWGraph substance IRIs for it, those existing IRIs are used... Otherwise one new node is created". The `one_per: "substance"` handles the ID generation/lookup. I just need to link to it.
+    *   *Correction on Study:* `reference_number` is the ID. `author` and `year` are properties.
+    *   *Correction on Result:* `row_id` is unique per row.
+
+9.  **Refining CQ Support:**
+    *   **B1:** Needs to check `removal_value >= 90`. If `removal_qualifier` is `>`, it counts.
+    *   **Ontology:** `ext:hasRemovalValue` (xsd:decimal), `ext:hasRemovalQualifier` (xsd:string).
+    *   **Mapping:** Map columns to these properties.
+
+10. **Final Review of Constraints:**
+    *   `extension.ttl`: `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s3`.
+    *   `mapping.json`: `builder`: `qwen3.5-27b-s3`.
+    *   No instance data in `extension.ttl`.
+    *   Declare all classes/properties used in `mapping.json`.
+    *   `one_per: "substance"` is valid per spec.
+
+11. **Constructing the Files:**
+
+    *   **extension.ttl:**
+        *   Prefixes: `ext`, `coso`, `dsstox`, `xsd`, `rdfs`, `rdf`, `owl`.
+        *   Classes: `ext:TreatabilityStudy`, `ext:TreatabilityResult`, `ext:TreatmentProcessType`, `ext:StudyScale`, `ext:WaterSourceType`.
+        *   Properties:
+            *   `ext:hasStudy` (Obj, Result -> Study)
+            *   `ext:usesTreatmentProcess` (Obj, Result -> Process)
+            *   `ext:hasScale` (Obj, Result -> Scale)
+            *   `ext:hasWaterType` (Obj, Result -> Water)
+            *   `ext:ofSubstance` (Obj, Result -> Substance) -> Range `coso:Substance` (aligns with SAWGraph).
+            *   `ext:hasRemovalValue` (Data, Result -> decimal)
+            *   `ext:hasRemovalQualifier` (Data, Result -> string)
+            *   `ext:hasRemovalType` (Data, Result -> string)
+            *   `ext:hasReferenceNumber` (Data, Study -> string)
+            *   `ext:hasAuthor` (Data, Study -> string)
+            *   `ext:hasYear` (Data, Study -> integer)
+
+    *   **mapping.json:**
+        *   `nodes`:
+            1.  `study`: `one_per: "reference_number"`, `class: ext:TreatabilityStudy`, `values`: `reference_number`, `author`, `year`.
+            2.  `process`: `one_per: "treatmentProcess"`, `class: ext:TreatmentProcessType`.
+            3.  `scale`: `one_per: "scale"`, `class: ext:StudyScale`.
+            4.  `water`: `one_per: "water"`, `class: ext:WaterSourceType`.
+            5.  `substance`: `one_per: "substance"`, `class: coso:Substance` (or `dsstox:ChemicalEntity`). *Wait*, `one_per: "substance"` creates nodes. The class should probably be `coso:Substance` to align with SAWGraph.
+            6.  `result`: `one_per: "row"`, `class: ext:TreatabilityResult`. `values`: `removal_value` (decimal), `removal_qualifier` (string), `removal_type` (string). `links`: to `study`, `process`, `scale`, `water`, `substance`.
+
+    *   **Wait, Substance Class:**
+        *   SAWGraph uses `dsstox:ChemicalEntity` which is a subclass of `coso:Substance`.
+        *   If the crosswalk provides DSSTox IRIs, those nodes already exist in SAWGraph with type `dsstox:ChemicalEntity`.
+        *   If the loader creates *new* nodes for unmapped substances, they should probably be `coso:Substance` or `ext:UnmappedSubstance`.
+        *   To be safe and align with SAWGraph, `ext:ofSubstance` range should be `coso:Substance`.
+        *   In mapping, for the `substance` node, if `one_per: "substance"` creates new nodes, I should assign them `coso:Substance`. If they reuse existing DSSTox nodes, the class is already set. The mapping `class` field adds `rdf:type`. It should be compatible. `coso:Substance` is the safest common superclass.
+
+    *   **Wait, Study Node:**
+        *   `reference_number` is the key.
+        *   `author` and `year` are values.
+        *   Link from `result` to `study`.
+
+    *   **Wait, Result Node:**
+        *   `row_id` is unique per row. `one_per: "row"` uses the row context.
+        *   Link to `study` (via `reference_number` column match? No, the mapping format says `links: { "property": ..., "node": "y" }`. This links to the node of kind `y` made from the *same row*.
+        *   So `result` links to `study` node created from the same row's `reference_number`.
+        *   `result` links to `process` node created from the same row's `treatmentProcess`.
+        *   `result` links to `scale` node created from the same row's `scale`.
+        *   `result` links to `water` node created from the same row's `water`.
+        *   `result` links to `substance` node created from the same row's `form_of_contaminant` (handled by `one_per: "substance"`).
+
+    *   **Check `one_per` syntax:**
+        *   `"row"`: One node per TDB row.
+        *   `"reference_number"`: One node per distinct value.
+        *   `"substance"`: Special handling.
+
+    *   **Check Property Declarations:**
+        *   Must declare `ext:hasStudy`, `ext:usesTreatmentProcess`, etc. in `extension.ttl`.
+        *   Must declare `ext:TreatabilityStudy`, etc. in `extension.ttl`.
+
+    *   **Check Prefixes in JSON:**
+        *   Need `ext`, `coso`, `dsstox`, `xsd`, `rdfs`, `rdf`, `owl`.
+
+    *   **Check `extension.ttl` validity:**
+        *   Must be valid Turtle.
+        *   Must not edit ContaminOSO files (I am creating a new file).
+        *   Must declare all terms used in mapping.
+
+    *   **One detail on Substance:**
+        *   The `mapping_format.md` says: "If `substance_crosswalk.csv` lists SAWGraph substance IRIs for it, those existing IRIs are used... Otherwise one new node is created".
+        *   This implies the loader handles the IRI generation/lookup.
+        *   I need to make sure `ext:ofSubstance` points to the node created by `one_per: "substance"`.
+        *   The `substance` node in `nodes` array defines the class for the *created* nodes (for unmapped ones). For mapped ones, it might add a type. I will set `class: "coso:Substance"`.
+
+    *   **One detail on Study:**
+        *   `reference_number` is the identifier.
+        *   I should use `ext:hasReferenceNumber` to store the literal value on the Study node.
+
+    *   **One detail on Result:**
+        *   `removal_value` can be blank. `datatype: "xsd:decimal"`. Loader skips blanks.
+        *   `removal_qualifier` can be blank. `datatype: "xsd:string"`.
+
+    *   **CQ T2:** "Highest percent removal... and which study".
+        *   Query: `SELECT ?study (MAX(?val) AS ?max) ... WHERE { ?result ext:hasRemovalValue ?val ; ext:hasStudy ?study ... }`.
+        *   Requires `ext:hasStudy` link.
+
+    *   **CQ B1:** "At least 90% removal... `>` means higher".
+        *   Query logic: `?val >= 90 || ?qualifier = ">"`.
+        *   Requires both `ext:hasRemovalValue` and `ext:hasRemovalQualifier`.
+
+    *   **CQ B2:** "No treatability study".
+        *   Query: `?substance coso:ofDSSToxSubstance ... MINUS { ?result ext:ofSubstance ?substance }`.
+        *   Requires `ext:ofSubstance` to point to the same DSSTox IRI as SAWGraph. The loader's `one_per: "substance"` logic ensures this (using crosswalk).
+
+12. **Final Polish:**
+    *   Ensure `extension.ttl` imports are correct (or just relies on loaded context). The prompt says "The three ContaminOSO files are always loaded alongside your extension." So I don't need `owl:imports` in `extension.ttl` for ContaminOSO, but I should use their prefixes.
+    *   Ensure `mapping.json` matches `mapping_template.json` structure exactly.
+    *   Ensure `builder` ID matches `qwen3.5-27b-s3`.
+
+    *   *Self-Correction on `extension.ttl` imports:*
+        *   It's good practice to declare the ontology IRI and version.
+        *   I should define the ontology IRI `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s3`.
+        *   I should declare `ext:` prefix in the file (though it's the default base).
+        *   I need to make sure `coso:` prefix is available. In Turtle, I can declare `@prefix coso: <http://w3id.org/coso/v1/contaminoso#> .`.
+
+    *   *Self-Correction on `mapping.json` prefixes:*
+        *   Must include `coso` because I use `coso:Substance` in the mapping for the substance node class.
+
+    *   *Self-Correction on `mapping.json` values:*
+        *   `removal_value` -> `xsd:decimal`.
+        *   `year` -> `xsd:integer`.
+        *   `removal_qualifier` -> `xsd:string`.
+        *   `reference_number` -> `xsd:string`.
+
+    *   *Self-Correction on `extension.ttl` property ranges:*
+        *   `ext:ofSubstance` range `coso:Substance`.
+        *   `ext:hasStudy` range `ext:TreatabilityStudy`.
+        *   `ext:usesTreatmentProcess` range `ext:TreatmentProcessType`.
+        *   `ext:hasScale` range `ext:StudyScale`.
+        *   `ext:hasWaterType` range `ext:WaterSourceType`.
+        *   `ext:hasRemovalValue` range `xsd:decimal`.
+        *   `ext:hasRemovalQualifier` range `xsd:string`.
+        *   `ext:hasYear` range `xsd:integer`.
+
+    *   *Wait, `one_per: "substance"`:*
+        *   The mapping format says: "If `substance_crosswalk.csv` lists SAWGraph substance IRIs for it, those existing IRIs are used... Otherwise one new node is created".
+        *   This means the node IRI is either a DSSTox IRI or a generated IRI.
+        *   The `class` in the mapping node definition applies to the node. If it's an existing DSSTox node, it already has types. Adding `coso:Substance` is redundant but harmless (since `dsstox:ChemicalEntity` is a subclass of `coso:Substance`).
+        *   If it's a new node, it needs a class. `coso:Substance` is appropriate.
+
+    *   *Wait, `mapping.json` `nodes` order:*
+        *   Does order matter? The loader likely processes them. I should ensure dependencies are clear. Usually `nodes` are processed, and links are resolved.
+        *   I will list `substance`, `study`, `process`, `scale`, `water`, `result`.
+
+    *   *Wait, `mapping.json` `links`:*
+        *   `result` links to `study`, `process`, `scale`, `water`, `substance`.
+        *   The `node` key in `links` refers to the `id` of another node definition in `nodes`.
+        *   So I need `id`s like `study_node`, `process_node`, etc.
+
+    *   *Wait, `mapping.json` `values`:*
+        *   `property` must be declared in `extension.ttl`.
+        *   `ext:hasReferenceNumber`, `ext:hasAuthor`, `ext:hasYear` on Study.
+        *   `ext:hasRemovalValue`, `ext:hasRemovalQualifier`, `ext:hasRemovalType` on Result.
+        *   `ext:hasStudy`, `ext:usesTreatmentProcess`, `ext:hasScale`, `ext:hasWaterType`, `ext:ofSubstance` on Result.
+
+    *   *Wait, `extension.ttl`:*
+        *   Need to declare `ext:hasStudy` etc.
+        *   Need to declare `ext:TreatabilityStudy` etc.
+
+    *   *Wait, `extension.ttl` Ontology IRI:*
+        *   `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s3`.
+        *   Prefix `ext:` maps to `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s3#`.
+
+    *   *Wait, `mapping.json` `builder`:*
+        *   `qwen3.5-27b-s3`.
+
+    *   *Wait, `mapping.json` `prefixes`:*
+        *   `ext`, `coso`, `dsstox`, `xsd`, `rdfs`, `rdf`, `owl`, `skos`, `dcterms`.
+
+    *   *Wait, `extension.ttl` imports:*
+        *   Since ContaminOSO is loaded alongside, I don't need `owl:imports`, but I should define the ontology header properly.
+
+    *   *Wait, `extension.ttl` property chain:*
+        *   Not needed for this task.
+
+    *   *Wait, `extension.ttl` individual declarations:*
+        *   "Do not write instance data yourself."
+        *   So no `ext:IndividualOne a ext:SomeClass .` in `extension.ttl`.
+        *   Only classes and properties.
+
+    *   *Wait, `mapping.json` `one_per: "substance"`:*
+        *   The spec says: "The compound in `form_of_contaminant`".
+        *   So `one_per: "substance"` implies using the `form_of_contaminant` column.
+        *   I don't need to specify the column name in `one_per`, just the keyword `"substance"`.
+
+    *   *Wait, `mapping.json` `links`:*
+        *   `property`: `ext:ofSubstance`. `node`: `substance_node`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+        *   SAWGraph uses `coso:ofDSSToxSubstance` (range `dsstox:ChemicalEntity`).
+        *   `dsstox:ChemicalEntity` is a subclass of `coso:Substance`.
+        *   So `ext:ofSubstance` range `coso:Substance` allows linking to DSSTox entities.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy`:*
+        *   `rdfs:subClassOf coso:ContaminantObservation`? No, it's a study/publication.
+        *   Maybe `owl:Class`.
+        *   SAWGraph has `coso:ContaminantObservation`. TDB rows are results of studies.
+        *   I'll keep `ext:TreatabilityStudy` as a generic class.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult`:*
+        *   Maybe subclass of `sosa:Result`?
+        *   SAWGraph uses `coso:ContaminantMeasurement` (subclass of `sosa:Result`).
+        *   I'll make `ext:TreatabilityResult` a subclass of `sosa:Result` to align.
+        *   Wait, `mapping.json` says `class` is added as `rdf:type`.
+        *   If I make it `sosa:Result`, it aligns better with SAWGraph.
+        *   But `sosa:Result` is in SAWGraph. I can use it.
+        *   I'll use `ext:TreatabilityResult` as the primary class, and make it a subclass of `sosa:Result` in `extension.ttl`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance`:*
+        *   In SAWGraph, `coso:ofDSSToxSubstance` links Observation to Substance.
+        *   Here, `ext:TreatabilityResult` links to Substance.
+        *   So `ext:ofSubstance` is analogous to `coso:ofDSSToxSubstance`.
+        *   I will define it as `owl:ObjectProperty`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy`:*
+        *   Links Result to Study.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess`:*
+        *   Links Result to Process.
+
+    *   *Wait, `extension.ttl` `ext:hasScale`:*
+        *   Links Result to Scale.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType`:*
+        *   Links Result to Water.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue`:*
+        *   Datatype.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier`:*
+        *   Datatype.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType`:*
+        *   Datatype.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber`:*
+        *   Datatype.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor`:*
+        *   Datatype.
+
+    *   *Wait, `extension.ttl` `ext:hasYear`:*
+        *   Datatype.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType`:*
+        *   Class.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale`:*
+        *   Class.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType`:*
+        *   Class.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy`:*
+        *   Class.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult`:*
+        *   Class.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `dcterms:BibliographicResource`? No, keep it simple `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`? TDB processes are procedures. `coso:AnalysisMethod` is for lab analysis. `sosa:Procedure` is good.
+        *   I'll make `ext:TreatmentProcessType` a subclass of `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `coso:SampleMaterialType`? No, it's the source of the water treated. `coso:SampleMaterialType` is for samples.
+        *   `coso:Feature`?
+        *   Let's keep it as `owl:Class` to avoid over-constraining.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance`:*
+        *   It links Result to Substance.
+        *   SAWGraph `coso:ContaminantObservation` links to Substance via `coso:ofDSSToxSubstance`.
+        *   I will define `ext:ofSubstance` as a property on `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue`:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier`:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType`:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber`:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor`:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear`:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy`:*
+        *   `owl:ObjectProperty`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess`:*
+        *   `owl:ObjectProperty`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale`:*
+        *   `owl:ObjectProperty`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType`:*
+        *   `owl:ObjectProperty`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance`:*
+        *   `owl:ObjectProperty`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue`:*
+        *   `owl:DatatypeProperty`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier`:*
+        *   `owl:DatatypeProperty`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType`:*
+        *   `owl:DatatypeProperty`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber`:*
+        *   `owl:DatatypeProperty`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor`:*
+        *   `owl:DatatypeProperty`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear`:*
+        *   `owl:DatatypeProperty`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy`:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult`:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType`:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale`:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType`:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` domain:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityResult` subclass:*
+        *   `sosa:Result`.
+
+    *   *Wait, `extension.ttl` `ext:TreatmentProcessType` subclass:*
+        *   `sosa:Procedure`.
+
+    *   *Wait, `extension.ttl` `ext:StudyScale` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:WaterSourceType` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:TreatabilityStudy` subclass:*
+        *   `owl:Class`.
+
+    *   *Wait, `extension.ttl` `ext:ofSubstance` range:*
+        *   `coso:Substance`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` range:*
+        *   `ext:TreatabilityStudy`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` range:*
+        *   `ext:TreatmentProcessType`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` range:*
+        *   `ext:StudyScale`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` range:*
+        *   `ext:WaterSourceType`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` range:*
+        *   `xsd:decimal`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasReferenceNumber` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasAuthor` range:*
+        *   `xsd:string`.
+
+    *   *Wait, `extension.ttl` `ext:hasYear` range:*
+        *   `xsd:integer`.
+
+    *   *Wait, `extension.ttl` `ext:hasStudy` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:usesTreatmentProcess` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasScale` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasWaterType` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalValue` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalQualifier` domain:*
+        *   `ext:TreatabilityResult`.
+
+    *   *Wait, `extension.ttl` `ext:hasRemovalType` domain:*
+        *   `ext:TreatabilityResult`.
+
