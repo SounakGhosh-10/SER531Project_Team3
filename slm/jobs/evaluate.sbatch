@@ -24,7 +24,9 @@ if [ "$CODE" != "200" ]; then
   N=$(echo "$TRIED" | tr ',' '\n' | wc -l)
   if [ "$N" -le 8 ]; then
     echo "== OOPS! not reachable here; resubmitting on another node (excluding $TRIED)"
-    sbatch --exclude="$TRIED" --export=ALL,TRIED="$TRIED" slm/jobs/evaluate.sbatch "$@"
+    # TRIED holds commas, and --export splits its value on commas, so pass it through the environment.
+    export TRIED
+    sbatch --exclude="$TRIED" --export=ALL slm/jobs/evaluate.sbatch "$@"
     exit 0
   fi
   echo "== OOPS! not reachable on $N nodes; evaluating without it"
