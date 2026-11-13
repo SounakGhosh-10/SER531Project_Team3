@@ -6,8 +6,9 @@ Running log for the SLM side of the build experiment (`prompts/sol_slm_builds.md
 
 - 12 Nov 2026, ~03:35 MST: "Do not delete, remove or commit anything to github till I say so", and take the recommended option for any further decision.
 - 12 Nov 2026, ~12:50 MST: the user said to go ahead with the commit and push, and to add a to-do for the human team with the six questions (`HUMAN_TODO.md`). **Deleting or removing anything is still not cleared**, and a later commit or push needs its own go-ahead.
+- 13 Nov 2026: "Push to github", said after the offer to commit the human evaluation results. Used for that one commit and push only; the diagram tools and figures were not part of the offer and stay uncommitted. Deleting is still not cleared, and any later commit or push needs a new go-ahead.
 
-## Status (12 Nov 2026, 12:55 MST)
+## Status (12 Nov 2026, 22:15 MST)
 
 **All 12 model builds have run and are scored. `results/RESULTS.md` is complete for the models. The work is committed on `slm-builds` and pushed to `origin/slm-builds`** (no pull request, no merge).
 
@@ -20,14 +21,9 @@ Running log for the SLM side of the build experiment (`prompts/sol_slm_builds.md
 
 Still open:
 
-1. **Human build.** `origin/human-build` did not exist at 12:50 MST on 12 Nov (`git ls-remote`). The team's checklist is `HUMAN_TODO.md`. Once the branch exists:
-   ```
-   cd /scratch/sghos104/SER531Project/SER531Project_Team3
-   git fetch origin human-build
-   git worktree add /scratch/$USER/human-build origin/human-build
-   sbatch slm/jobs/evaluate.sbatch human /scratch/$USER/human-build/builds/human
-   ```
-   The job writes `results/metrics/human.json` and rebuilds `results/RESULTS.md`. Those two files then need a new commit on `slm-builds` (ask the user first).
+1. **Human build: evaluated, committed and pushed.** On 12 Nov 2026 at 22:10 MST the user said to run the evaluation on `human-build`. `origin/human-build` is at `88f3e14` (Jason Penilla, 12 Nov 21:39 MST); the worktree is `/scratch/sghos104/human-build` (detached, nothing written into it). Slurm job 1254168 (node sc024, OOPS! reachable, 2 min 10 s) wrote `results/metrics/human.json` and rebuilt `results/RESULTS.md` with the `human` row. The S1 control matches the model rows (17 of 17 wells, 1 hop). On 13 Nov 2026 the user said "Push to github"; `results/RESULTS.md`, `results/metrics/human.json`, `slm/jobs/logs/evaluate_1254168.log` and this file were committed on `slm-builds` and pushed to `origin/slm-builds` (no pull request, no merge).
+2. **Things found on the remote on 12 Nov, ~22:00 MST** (none done by this session): `slm-builds` was merged into `main` through pull request #2 (`7a5d14e`); `human-build` was branched from that `main`, so it contains `builds/qwen*` and `results/`; a second branch `human-build-sairaj` (`815f76c`, Sairaj Dalvi, one standalone commit) holds a different `builds/human/` and has not been evaluated.
+3. **Diagram tools and figures** (`kg_diagrams.py`, `kg_diagrams_tbox.py`, `style.yaml`, `requirements.txt`, `tests/`, `figures_new/`, `figures_tbox/`, `figures_qwen_tbox/`) are untracked and uncommitted. `figures_new/human_build/` and `figures_new/human_build_sairaj/` hold the figures of the two human `extension.ttl` files.
 
 Not in the commit (`.gitignore`): the base graph file `base/maine_base.nt.gz` (rebuild with `base/build_base.sbatch`), `base/parts/`, `results/work/`, the reasoner input files and the vLLM server logs.
 
@@ -132,5 +128,5 @@ If a build job dies, resubmit it with `sbatch slm/jobs/qwen3.5-<size>.sbatch`: f
 - [x] Step 2 driver (`slm/make_prompt.py`, `slm/run_build.py`, `slm/validate.py`, `slm/config.json`)
 - [x] Step 3 jobs (all 12 builds have a final status)
 - [x] Step 4 evaluation of the 12 model builds (`results/metrics/`, `results/RESULTS.md`)
-- [ ] Step 4 evaluation of `human` (branch not pushed yet; command under Status)
+- [x] Step 4 evaluation of `human` (job 1254168 on `origin/human-build` `88f3e14`, 12 Nov 2026 22:12 MST; committed and pushed 13 Nov 2026)
 - [x] Step 5 hand-off: committed and pushed to `origin/slm-builds` on 12 Nov 2026 after the user's go-ahead (no pull request, no merge)

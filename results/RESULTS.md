@@ -91,18 +91,7 @@ In an undirected graph, class nodes are hubs: two nodes that share an `rdf:type`
 | TDB nodes with label | Share of the nodes in `row_nodes.json` that have an `rdfs:label` or `skos:prefLabel` anywhere in the combined graph |
 | Join | Share of TDB rows whose compound has crosswalk IRIs and whose row nodes include one of those IRIs, linked by a triple to another node of the row (rather than a separate new node for the compound) |
 
-_Generated 2026-11-12 05:29 MST by `slm/make_results.py`. Model builds evaluated: 12 of 12. Human build evaluated: no._
-
-> **The human build has not been evaluated yet.** Once `origin/human-build` contains `builds/human/`, run:
->
-> ```
-> cd /scratch/$USER/SER531Project/SER531Project_Team3
-> git fetch origin human-build
-> git worktree add /scratch/$USER/human-build origin/human-build
-> sbatch slm/jobs/evaluate.sbatch human /scratch/$USER/human-build/builds/human
-> # when that job has finished:
-> /scratch/$USER/venvs/slm/bin/python slm/make_results.py
-> ```
+_Generated 2026-11-12 22:12 MST by `slm/make_results.py`. Model builds evaluated: 12 of 12. Human build evaluated: yes._
 
 ## Summary: one row per builder
 
@@ -112,7 +101,7 @@ Model rows give the median of the three seeds, with the range in brackets when t
 
 | Builder | Parses | Loader errors | Loads | Consistent (HermiT) | OOPS! critical | OOPS! important | OOPS! minor | Attempts used | Passed loop | New classes | New object props | New datatype props | New individuals | ContaminOSO terms reused |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| human | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated |
+| human | yes | 0 | yes | yes | 0 | 2 | 3 | n/a | n/a | 2 | 2 | 6 | 0 | 1 |
 | qwen3.5-2b | 0/3 | 2 | 0/3 | n/a | n/a | n/a | n/a | 5 | 0/3 | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-4b | 3/3 | 0 (0–2) | 2/3 | 2/2 | 0 (0–1) | 2 (1–3) | 2 (1–2) | 5 (3–5) | 2/3 | 5 (4–6) | 7 (6–13) | 9 (7–10) | 28 (22–55) | 6 (3–8) |
 | qwen3.5-9b | 3/3 | 0 | 3/3 | 3/3 | 0 | 0 (0–2) | 0 (0–4) | 2 (1–2) | 3/3 | 5 (4–15) | 7 (6–8) | 11 (10–12) | 23 (0–34) | 4 (1–6) |
@@ -122,7 +111,7 @@ Model rows give the median of the three seeds, with the range in brackets when t
 
 | Builder | Recall overall | Compound | Process | Removal value | Scale | Water | Recall overall (outgoing edges only) | Columns unused | Cells failed datatype | Cells not in map | Properties fed by 2+ columns | Column/property range misfits |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| human | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated |
+| human | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 4 | 0 | 0 | 0 | 0 |
 | qwen3.5-2b | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-4b | 1 [n=2] | 1 [n=2] | 1 [n=2] | 1 [n=2] | 1 [n=2] | 1 [n=2] | 1 [n=2] | 1.5 (0–3) [n=2] | 0 [n=2] | 2429.5 (0–4859) [n=2] | 0 [n=2] | 4 (1–7) [n=2] |
 | qwen3.5-9b | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 0 | 1 (0–1) | 0 |
@@ -132,7 +121,7 @@ Model rows give the median of the three seeds, with the range in brackets when t
 
 | Builder | S1 reached | S1 median hops | T1 reached | T1 median hops | T2 reached | T2 median hops | T3 reached | T3 median hops | B1 reached | B1 median hops | B2 reached | B2 median hops | New terms with label | New terms with comment | TDB nodes with label | Join |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| human | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated |
+| human | 1 | 1 | 1 | 2 | 0.5 | 2 | 1 | 2 | 1 | 4 | 1 | 1 | 0 | 0 | 0.031 | 1 |
 | qwen3.5-2b | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-4b | 1 [n=2] | 1 [n=2] | 1 [n=2] | 2 [n=2] | 1 [n=2] | 2 [n=2] | 1 [n=2] | 2 [n=2] | 1 [n=2] | 3.5 (3–4) [n=2] | 1 [n=2] | 2 (1–3) [n=2] | 1 [n=2] | 0.5 (0–1) [n=2] | 0.999 (0.998–1) [n=2] | 0.5 (0–1) [n=2] |
 | qwen3.5-9b | 1 | 1 | 1 | 2 | 1 | 2 (2–2.5) | 1 | 2 | 1 | 4 (3–4) | 1 | 1 (1–2) | 1 | 0.853 (0.238–1) | 0.989 (0.983–1) | 1 (0–1) |
@@ -142,7 +131,7 @@ Model rows give the median of the three seeds, with the range in brackets when t
 
 | Builder | S1 reached | S1 median hops | T1 reached | T1 median hops | T2 reached | T2 median hops | T3 reached | T3 median hops | B1 reached | B1 median hops | B2 reached | B2 median hops |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| human | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated |
+| human | 1 | 1 | 1 | 2 | 0.5 | 2 | 1 | 2 | 1 | 4 | 1 | 1 |
 | qwen3.5-2b | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-4b | 1 [n=2] | 1 [n=2] | 0.5 (0–1) [n=2] | 2 [n=1] | 0.75 (0.5–1) [n=2] | 1.5 (1–2) [n=2] | 0.5 (0–1) [n=2] | 2 [n=1] | 0.5 (0–1) [n=2] | 4 [n=1] | 1 [n=2] | 2.5 (1–4) [n=2] |
 | qwen3.5-9b | 1 | 1 | 1 | 2 | 1 | 2 (2–2.5) | 1 | 2 | 1 | 5 (4–5) | 1 | 1 (1–4) |
@@ -154,7 +143,7 @@ Model rows give the median of the three seeds, with the range in brackets when t
 
 | Builder | Parses | Loader errors | Loads | Consistent (HermiT) | OOPS! critical | OOPS! important | OOPS! minor | Attempts used | Passed loop | New classes | New object props | New datatype props | New individuals | ContaminOSO terms reused |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| human | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated |
+| human | yes | 0 | yes | yes | 0 | 2 | 3 | n/a | n/a | 2 | 2 | 6 | 0 | 1 |
 | qwen3.5-2b-s1 | no | 2 | no | n/a | n/a | n/a | n/a | 5 | no | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-2b-s2 | no | 2 | no | n/a | n/a | n/a | n/a | 5 | no | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-2b-s3 | no | 2 | no | n/a | n/a | n/a | n/a | 5 | no | n/a | n/a | n/a | n/a | n/a |
@@ -172,7 +161,7 @@ Model rows give the median of the three seeds, with the range in brackets when t
 
 | Builder | Recall overall | Compound | Process | Removal value | Scale | Water | Recall overall (outgoing edges only) | Columns unused | Cells failed datatype | Cells not in map | Properties fed by 2+ columns | Column/property range misfits |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| human | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated |
+| human | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 4 | 0 | 0 | 0 | 0 |
 | qwen3.5-2b-s1 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-2b-s2 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-2b-s3 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
@@ -190,7 +179,7 @@ Model rows give the median of the three seeds, with the range in brackets when t
 
 | Builder | S1 reached | S1 median hops | T1 reached | T1 median hops | T2 reached | T2 median hops | T3 reached | T3 median hops | B1 reached | B1 median hops | B2 reached | B2 median hops | New terms with label | New terms with comment | TDB nodes with label | Join |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| human | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated |
+| human | 1 | 1 | 1 | 2 | 0.5 | 2 | 1 | 2 | 1 | 4 | 1 | 1 | 0 | 0 | 0.031 | 1 |
 | qwen3.5-2b-s1 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-2b-s2 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-2b-s3 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
@@ -208,7 +197,7 @@ Model rows give the median of the three seeds, with the range in brackets when t
 
 | Builder | S1 reached | S1 median hops | T1 reached | T1 median hops | T2 reached | T2 median hops | T3 reached | T3 median hops | B1 reached | B1 median hops | B2 reached | B2 median hops |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| human | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated | not evaluated |
+| human | 1 | 1 | 1 | 2 | 0.5 | 2 | 1 | 2 | 1 | 4 | 1 | 1 |
 | qwen3.5-2b-s1 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-2b-s2 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-2b-s3 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
