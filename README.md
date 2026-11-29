@@ -21,6 +21,8 @@ The human team and four Qwen3.5 models (2B, 4B, 9B and 27B) do the same task: ex
 
 Each build goes in `builds/<builder>/`. The human build goes on the `human-build` branch and the Qwen builds on `slm-builds`.
 
+**Round 2 (Deliverable 3, due 6 December 2026).** The question list is back to twelve (`build_pack/competency_questions.md`; the six-question file is kept as `competency_questions_round1.md`). The human team's tasks, split between Jason, Sairaj and Aarchi, are in `build_pack/HUMAN_ARM_ROUND2.md`, and their build goes on the `human-build-v2` branch. The prompt for the Qwen reruns on Sol is `prompts/sol_slm_builds_round2.md`, and those builds go on `slm-builds-r2`.
+
 # SAWGraph (OKN) pull
 
 `sawgraph_pull.py` sends one SPARQL query per table to the public OKN endpoints (`https://apps.okn.us/<graph>/sparql`). Each query is limited to Maine. No account or key is needed.

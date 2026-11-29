@@ -6,13 +6,13 @@ SAWGraph is a knowledge graph of PFAS contamination data. For Maine it holds sam
 
 The EPA Drinking Water Treatability Database (TDB) records studies of treatment processes. Each row reports how much of one PFAS compound one treatment process removed in one study, at bench, pilot or full scale.
 
-Your task is to extend ContaminOSO so that the TDB's PFAS rows can be loaded as a graph that joins SAWGraph. The combined graph must be able to answer the six questions in `competency_questions.md`.
+Your task is to extend ContaminOSO so that the TDB's PFAS rows can be loaded as a graph that joins SAWGraph. The combined graph must be able to answer the twelve questions in `competency_questions.md`.
 
 ## What you receive
 
 | File | What it is |
 |---|---|
-| `competency_questions.md` | The six questions the combined graph must answer, with the definitions they rely on |
+| `competency_questions.md` | The twelve questions the combined graph must answer, with the definitions they rely on |
 | `tdb_schema.md` | The TDB columns, their meanings and their values |
 | `tdb_sample_rows.csv` | 20 of the 3,783 TDB PFAS rows |
 | `substance_crosswalk.csv` | Each TDB compound name, its CAS number, and the SAWGraph substance IRIs it corresponds to |
