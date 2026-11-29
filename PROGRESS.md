@@ -146,6 +146,52 @@ If a build job dies, resubmit it with `sbatch slm/jobs/qwen3.5-<size>.sbatch`: f
 
 Prompt: `prompts/sol_slm_builds_round2.md` (pasted by the user on 29 Nov 2026, 05:45 MST). Results are needed by Thu 3 Dec 2026; Deliverable 3 is due Sun 6 Dec 2026. A fresh session should read this section and resume from "Round 2 status".
 
+## Next session: start here
+
+Saved on 29 Nov 2026 at 08:25 MST, at the user's request, so the next session can pick up from this point.
+
+**Where things stand.** Round 2 is finished for the models. Branch `slm-builds-r2`, last commit pushed to `origin/slm-builds-r2`; the working tree was clean when this was written. No pull request, no merge. The final report to the user (loop outcomes, summary table, failures, base graph, open points) was given in chat on 29 Nov at about 07:40 MST; all of it can be rebuilt from `results/RESULTS_r2.md` and the sections below.
+
+**First commands of a new session** (the node, the job id and `/tmp` will be different; nothing from this session's `/tmp` survives):
+
+```
+hostname                                   # must not be sol-login*
+cd /scratch/sghos104/SER531Project/SER531Project_Team3
+git status -sb                             # expect: ## slm-builds-r2...origin/slm-builds-r2, nothing modified
+git fetch origin && git branch -r          # is origin/human-build-v2 there now?
+squeue -u $USER                            # no job of this task should be running
+```
+
+**To do, in this order:**
+
+1. **OOPS! pitfall counts** (missing for all 18 files in `results/metrics_r2/` that have a parseable `extension.ttl`). Test the service first. It returned HTTP 503 at every probe from 06:10 to 08:24 MST on 29 Nov. The background probe of that session ends with the session.
+   ```
+   curl -s -m 40 -X POST -H "Content-Type: application/xml" --data-binary @slm/jobs/oops_probe.xml -o /dev/null -w "%{http_code}\n" https://oops.linkeddata.es/rest
+   # when it prints 200:
+   /scratch/sghos104/venvs/slm/bin/python slm/oops_fill.py results/metrics_r2
+   /scratch/sghos104/venvs/slm/bin/python slm/make_results_r2.py
+   git add results/metrics_r2 results/RESULTS_r2.md PROGRESS.md && git commit && git push origin slm-builds-r2:slm-builds-r2
+   ```
+   Both scripts are light (HTTP calls and small files), so they can run on the VS Code compute node. If the service answers from some nodes only, as on 12 Nov, run them inside a job on a node where the probe prints 200.
+   The second round 1 human build (`human-build-sairaj`) is also still without OOPS! counts (round 1 item 9 above); the same outage blocks it.
+2. **Human build, round 2.** When `origin/human-build-v2` contains `builds/human/extension.ttl` and `mapping.json`:
+   ```
+   git fetch origin human-build-v2
+   git worktree add /scratch/$USER/human-build-v2 origin/human-build-v2
+   sbatch slm/jobs/evaluate_r2.sbatch human /scratch/$USER/human-build-v2/builds/human
+   ```
+   The job writes `results/metrics_r2/human.json` and rebuilds `results/RESULTS_r2.md` with a `human` row (about 5 minutes). Add `--export=ALL,NO_OOPS_HOP=1` if OOPS! is still down. Then commit and push as above. Never write into that worktree or branch.
+3. **The human team needs the base graph file** for their S3 and B3 gold queries: `/scratch/sghos104/SER531Project/SER531Project_Team3/base/maine_base_r2.nt.gz` (53,783,283 bytes, sha256 `5a5f560479d8fb67557bba1312ea114fa980842fd7d16936e276bdbc9d781fcc`). It is not in git. The user was told the path; whether it has been passed on is not known.
+
+**Waiting for the user's decision** (asked in the final report, not answered yet):
+
+- **B5** has an empty expected answer, so its columns read `n/a` for every build. Measuring something needs a different target. The human team's gold query for B5 should return nothing.
+- **B3 searched from the facilities** reaches every answer by shortcuts (class hub, shared literal), in every build. It is reported as specified, next to "B3 from substance". Which of the two the paper uses, or whether the measure changes, is the user's call.
+- Smaller choices made without asking, which the user may overturn: R1 to R8 under "Round 2 decisions".
+- Not asked for and not done: re-scoring the two round 1 human builds on twelve questions.
+
+**Rules that still hold:** see "Round 2 standing rules" next. In short: commits and pushes to `origin slm-builds-r2` need no go-ahead; nothing is deleted without asking; round 1 paths, the human branches, `main` and `d3-round2` are not written to; inference and heavy work only in sbatch jobs under `grp_bshettah`.
+
 ## Round 2 standing rules (from the prompt)
 
 - Branch `slm-builds-r2`, created from `origin/d3-round2` (`2dfa677`). **Commit and push to `origin slm-builds-r2` is allowed without asking.** No pull request, no merge.
@@ -153,7 +199,7 @@ Prompt: `prompts/sol_slm_builds_round2.md` (pasted by the user on 29 Nov 2026, 0
 - No writes to `builds/human/` or to the branches `human-build`, `human-build-sairaj`, `human-build-v2`, `main`, `d3-round2`.
 - Same protocol as round 1 (D1 to D15 all kept). The only change for the models is the content of `build_pack/` and the builder id.
 
-## Round 2 status (29 Nov 2026, 07:30 MST)
+## Round 2 status (29 Nov 2026, 08:25 MST)
 
 **All twelve round 2 builds have run and are scored, the twelve round 1 builds are re-scored on twelve questions, and `results/RESULTS_r2.md` is complete for the models.** Everything is committed on `slm-builds-r2` and pushed to `origin/slm-builds-r2` (no pull request, no merge).
 
@@ -171,8 +217,8 @@ Prompt: `prompts/sol_slm_builds_round2.md` (pasted by the user on 29 Nov 2026, 0
 
 Still open:
 
-1. **OOPS! pitfall counts are missing for every build in `results/metrics_r2/`.** The service itself was down all morning (HTTP 503 "maintenance downtime or capacity problems" from `oops.linkeddata.es`, from every node tried, first seen 06:10 MST). When it answers again, run inside a job or on a compute node: `python slm/oops_fill.py results/metrics_r2` and then `python slm/make_results_r2.py`, and commit the changed files. `python slm/oops_fill.py results/metrics_r2 --probe` only tests the service. The round 1 OOPS! results in `results/metrics/` are untouched.
-2. **Human build, round 2.** `origin/human-build-v2` did not exist at 05:47 and 07:30 MST (`git fetch origin`). When it contains `builds/human/extension.ttl` and `mapping.json`: `git fetch origin human-build-v2 && git worktree add /scratch/$USER/human-build-v2 origin/human-build-v2 && sbatch slm/jobs/evaluate_r2.sbatch human /scratch/$USER/human-build-v2/builds/human`. The job writes `results/metrics_r2/human.json` and rebuilds `results/RESULTS_r2.md` with a `human` row. Nothing is written into the worktree.
+1. **OOPS! pitfall counts are missing for every build in `results/metrics_r2/`.** The service itself was down all morning (HTTP 503 "maintenance downtime or capacity problems" from `oops.linkeddata.es`, from every node tried, first seen 06:10 MST, still so at 08:24 MST). When it answers again, run inside a job or on a compute node: `python slm/oops_fill.py results/metrics_r2` and then `python slm/make_results_r2.py`, and commit the changed files. `python slm/oops_fill.py results/metrics_r2 --probe` only tests the service. The round 1 OOPS! results in `results/metrics/` are untouched.
+2. **Human build, round 2.** `origin/human-build-v2` did not exist at 05:47, 07:30 and 08:24 MST (`git fetch origin`). When it contains `builds/human/extension.ttl` and `mapping.json`: `git fetch origin human-build-v2 && git worktree add /scratch/$USER/human-build-v2 origin/human-build-v2 && sbatch slm/jobs/evaluate_r2.sbatch human /scratch/$USER/human-build-v2/builds/human`. The job writes `results/metrics_r2/human.json` and rebuilds `results/RESULTS_r2.md` with a `human` row. Nothing is written into the worktree.
 3. **Not done, not asked:** the two round 1 human builds (`human-build`, `human-build-sairaj`) were not re-scored on twelve questions. Both use the builder id `human`, so each would need its own `--out-dir` and `--work-root`, as the round 1 one-off job did.
 
 ## Round 2 changes to the code
