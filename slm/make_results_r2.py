@@ -254,11 +254,15 @@ def oops_line(metrics, what):
     have = [m for m in metrics.values() if m and get(m, "A_valid", "extension_parses")]
     ok = [m for m in have if get(m, "A_valid", "oops", "status") == "ok"]
     filled = [m for m in ok if get(m, "A_valid", "oops_filled")]
-    line = f"OOPS!, {what}: {len(ok)} of the {len(have)} builds with an `extension.ttl` that parses have a result"
-    if len(ok) < len(have):
-        line += (f"; for the other {len(have) - len(ok)} the service gave no answer "
-                 "(HTTP 503 from `oops.linkeddata.es` itself, from every node tried), so their OOPS! columns read `n/a`. "
-                 "Fill them in with `python slm/oops_fill.py results/metrics_r2` once the service answers")
+    down = ("the service gave no answer (HTTP 503 from `oops.linkeddata.es` itself, from every node tried), so their "
+            "OOPS! columns read `n/a`. Fill them in with `python slm/oops_fill.py results/metrics_r2` once the "
+            "service answers")
+    if not ok:
+        line = f"OOPS!, {what}: none of the {len(have)} builds with an `extension.ttl` that parses has a result: {down}"
+    else:
+        line = f"OOPS!, {what}: {len(ok)} of the {len(have)} builds with an `extension.ttl` that parses have a result"
+        if len(ok) < len(have):
+            line += f"; for the other {len(have) - len(ok)} {down}"
     if filled:
         line += f"; {len(filled)} of the results were added after the evaluation by `slm/oops_fill.py`"
     return line + "."
@@ -287,6 +291,26 @@ def settings_line():
             f"`max_tokens`, context length, attempts, validation settings, tensor parallel, GPU model): identical to "
             f"the round 1 run of the same model and seed for {same} of {n} round 2 runs")
     return line + ("." if not diff else ". Differences: " + "; ".join(diff) + ".")
+
+
+def cut_off_line():
+    """Attempts that the context limit stopped before they had used the full max_tokens."""
+    def cut(by):
+        out = []
+        for s in SIZES:
+            for b in by[s]:
+                run = run_info(b) or {}
+                for a in run.get("attempts", []):
+                    if a.get("finish_reason") == "length" and (a.get("output_tokens") or 0) < run.get("max_tokens", 0):
+                        out.append(f"`{b}` attempt {a['attempt']} ({a.get('output_tokens'):,} output tokens after a "
+                                   f"{a.get('prompt_tokens'):,}-token prompt)")
+        return out
+    c2, c1 = cut(R2), cut(R1)
+    return ("**Attempts that did not get the full `max_tokens`.** When earlier answers of a run are each 32,768 tokens "
+            "long, the history fills the 131,072-token context and vLLM stops the next attempt early. The settings "
+            f"were left as they are (as in round 1). Round 2: {len(c2)} attempt(s)"
+            + (": " + "; ".join(c2) if c2 else "") + f". Round 1: {len(c1)} attempt(s)"
+            + (": " + "; ".join(c1) if c1 else "") + ". Every other attempt of every run had the full 32,768.")
 
 
 def prompt_tokens(builder):
@@ -393,6 +417,7 @@ def main():
           "- **Builder ids.** `qwen3.5-<size>-r2-s<seed>`, so the ontology IRI of a round 2 build is "
           "`http://w3id.org/sawgraph-tdb/qwen3.5-<size>-r2-s<seed>`.",
           "- " + settings_line(),
+          "- " + cut_off_line(),
           "- **Base graph.** `base/maine_base_r2.nt.gz` holds every triple of the round 1 file plus 481,321 triples for "
           "Maine facilities, industry codes, flow paths, the S2 cells of sample points and county labels "
           "(`base/README_r2.md`). All twelve questions are searched on it, for round 2 and round 1 builds alike.",

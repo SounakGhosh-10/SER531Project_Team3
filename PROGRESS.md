@@ -2,6 +2,8 @@
 
 Running log for the SLM side of the build experiment (`prompts/sol_slm_builds.md`). A fresh session should read this file first and resume from "Status".
 
+**Round 2 (twelve questions, 29 Nov 2026) is logged at the end of this file under "Round 2". Resume from "Round 2 status".** The round 2 prompt allows commits and pushes to `origin slm-builds-r2` without asking; the instructions below still hold for every other branch, and nothing is deleted without asking.
+
 ## Standing instructions from the user
 
 - 12 Nov 2026, ~03:35 MST: "Do not delete, remove or commit anything to github till I say so", and take the recommended option for any further decision.
@@ -151,14 +153,27 @@ Prompt: `prompts/sol_slm_builds_round2.md` (pasted by the user on 29 Nov 2026, 0
 - No writes to `builds/human/` or to the branches `human-build`, `human-build-sairaj`, `human-build-v2`, `main`, `d3-round2`.
 - Same protocol as round 1 (D1 to D15 all kept). The only change for the models is the content of `build_pack/` and the builder id.
 
-## Round 2 status (29 Nov 2026, 06:25 MST)
+## Round 2 status (29 Nov 2026, 07:30 MST)
+
+**All twelve round 2 builds have run and are scored, the twelve round 1 builds are re-scored on twelve questions, and `results/RESULTS_r2.md` is complete for the models.** Everything is committed on `slm-builds-r2` and pushed to `origin/slm-builds-r2` (no pull request, no merge).
+
+| Model | Seed 1 | Seed 2 | Seed 3 |
+|---|---|---|---|
+| Qwen3.5-2B | failed after 5 | failed after 5 | failed after 5 |
+| Qwen3.5-4B | passed, attempt 4 | passed, attempt 4 | failed after 5 |
+| Qwen3.5-9B | passed, attempt 3 | failed after 5 | passed, attempt 2 |
+| Qwen3.5-27B | passed, attempt 2 | passed, attempt 2 | passed, attempt 1 |
 
 - Step 0 done: node `sc001` (OOD VS Code job 2682685, 1 CPU, 4 h limit, ends about 09:42 MST), branch created, round 1 files present on the branch, venv tar / model snapshots / Java module all still in place.
-- Step 1: 11 of 12 builds have a final status; `qwen3.5-27b-r2-s2` is still running in job 2682721 (attempt 1 hit `max_tokens`). Outcomes so far are in "Round 2 jobs".
-- Step 2 done: `base/maine_base_r2.nt.gz` (53,783,283 bytes, 10,544,900 triples, sha256 `5a5f5604…1fcc`), job 2682759. Every count matches `sawgraph_dump/`. Details in `base/README_r2.md`. The user was told the path and size at 06:10 MST.
-- Step 3: `slm/evaluate.py --round 2` scores twelve questions; tested on `qwen3.5-9b-r2-s3` (job 2682815, 230 s). Evaluation jobs for the round 2 builds and for the round 1 builds are submitted (see "Round 2 jobs"). **Not chained to `make_results`**: `slm/make_results_r2.py` is still to be written; each evaluation job runs it at its end if the file exists.
-- **OOPS! is down** (HTTP 503 "maintenance downtime or capacity problems" from the service itself, from every node tried, 06:10 MST). The evaluations run without it and record `unreachable`. When it is back: `python slm/oops_fill.py results/metrics_r2` (inside a job), then `python slm/make_results_r2.py`.
-- `origin/human-build-v2` does not exist yet (checked 05:47 MST), so the human build is not evaluated.
+- Step 1 done: builds 05:52 to 06:25 MST. Three 2B attempts were cut short by the context limit (see "Round 2 findings").
+- Step 2 done: `base/maine_base_r2.nt.gz` (53,783,283 bytes, 10,544,900 triples, sha256 `5a5f560479d8fb67557bba1312ea114fa980842fd7d16936e276bdbc9d781fcc`), job 2682759, 06:06 MST. Every count matches `sawgraph_dump/`. Details in `base/README_r2.md`. The user was told the path and size right after it was built.
+- Step 3 done: `slm/evaluate.py --round 2`; `results/metrics_r2/` has 24 files (12 round 2 ids, 12 round 1 ids); `results/RESULTS_r2.md` is built by `slm/make_results_r2.py`.
+
+Still open:
+
+1. **OOPS! pitfall counts are missing for every build in `results/metrics_r2/`.** The service itself was down all morning (HTTP 503 "maintenance downtime or capacity problems" from `oops.linkeddata.es`, from every node tried, first seen 06:10 MST). When it answers again, run inside a job or on a compute node: `python slm/oops_fill.py results/metrics_r2` and then `python slm/make_results_r2.py`, and commit the changed files. `python slm/oops_fill.py results/metrics_r2 --probe` only tests the service. The round 1 OOPS! results in `results/metrics/` are untouched.
+2. **Human build, round 2.** `origin/human-build-v2` did not exist at 05:47 and 07:30 MST (`git fetch origin`). When it contains `builds/human/extension.ttl` and `mapping.json`: `git fetch origin human-build-v2 && git worktree add /scratch/$USER/human-build-v2 origin/human-build-v2 && sbatch slm/jobs/evaluate_r2.sbatch human /scratch/$USER/human-build-v2/builds/human`. The job writes `results/metrics_r2/human.json` and rebuilds `results/RESULTS_r2.md` with a `human` row. Nothing is written into the worktree.
+3. **Not done, not asked:** the two round 1 human builds (`human-build`, `human-build-sairaj`) were not re-scored on twelve questions. Both use the builder id `human`, so each would need its own `--out-dir` and `--work-root`, as the round 1 one-off job did.
 
 ## Round 2 changes to the code
 
@@ -171,6 +186,8 @@ Prompt: `prompts/sol_slm_builds_round2.md` (pasted by the user on 29 Nov 2026, 0
 | `slm/evaluate.py` | New `--round 2` (twelve questions, `base/maine_base_r2.nt.gz`, output `results/metrics_r2/`, work files `results/work_r2/`) and `--work-root`. Without `--round 2` it behaves as in round 1. The first six questions are computed by the same code; `Combined.bfs` gained an optional `max_hops` whose default is the round 1 limit. |
 | `slm/jobs/evaluate_r2.sbatch` | Round 2 copy of `evaluate.sbatch`: calls `evaluate.py --round 2` and `make_results_r2.py`. `NO_OOPS_HOP=1` skips the node hopping when OOPS! itself is down. |
 | `slm/oops_fill.py` | Fills OOPS! into metrics files whose scan got no answer, with the same call the evaluation makes. |
+| `slm/make_results_r2.py`, `results/results_header_r2.md` | Build `results/RESULTS_r2.md`. Round 1's `make_results.py` and `RESULTS.md` are only read. |
+| `slm/trace_path.py`, `slm/jobs/trace_path.sbatch` | Print one shortest path behind each B3 hop count of a build. Reads only. |
 | `base/build_base_r2.py`, `base/build_base_r2.sbatch` | Round 2 base graph (round 1 file plus facility, industry, flow path, S2 cell and county triples). |
 | `.gitignore` | `base/maine_base_r2.nt.gz`, `base/parts_r2/`, `results/work_r2/`. |
 
@@ -191,10 +208,14 @@ Prompt: `prompts/sol_slm_builds_round2.md` (pasted by the user on 29 Nov 2026, 0
 
 ## Round 2 findings to report
 
-- **B5's expected answer is empty.** For both tied wells (24 distinct detected substances, 23 with TDB rows) no process has a Full-scale row at 90 % or more for every one of the 23, so the path search for B5 has nothing to reach and reads `n/a` for every build. The metrics files list, per well, how many substances each process qualifies for.
-- The base-graph computation reproduces the local check: S2 = 30 substances, S3 = 21 facilities (17 with an industry), B4 = PFOA, PFBA, PFPeA, PFHpA, PFHxA.
+- **B5's expected answer is empty.** For both tied wells (EGAD sample points 142901 and 143002, 24 distinct detected substances, 23 with TDB rows) no process has a Full-scale row at 90 % or more for every one of the 23; 11 of the 23 have no such row for any process. The path search for B5 has nothing to reach and reads `n/a` for every build. The metrics files list, per well, how many substances each process qualifies for (Granular Activated Carbon 11, Membrane Separation 7, Ion Exchange 3).
+- **B3 searched from the facilities does not follow B3's route.** Its route is at least 7 hops; the answers are reached in 3 to 5 hops by other paths in every build: through `owl:Thing` (facility, industry code, `owl:Thing`, a crosswalk IRI of the substance), or through a shared literal (facility, industry code, its identifier "22", a TDB result whose `removal_raw` is "22"), or through a sample point in the facility's own cell. Traced with `slm/trace_path.py` (`slm/jobs/logs/trace_path_2683431.log`). The 12-hop variant gives the same hop counts in all 15 builds that load. "B3 from substance" (the B2 search over B3's substances) is reported next to it.
+- The base-graph computation reproduces the local check: S2 = 30 substances, S3 = 21 facilities (17 with an industry), B4 = PFOA, PFBA, PFPeA, PFHpA, PFHxA. S2, B3 (every step of the chain), B4's order and B5's wells and substances were also recomputed from the CSVs in `sawgraph_dump/` and agree. B4's counts differ by a few from the CSVs (PFOA 9,041 in the base graph, 9,044 in the CSV): the base-graph count takes `isNumeric` literals, the CSV extract takes anything that looks like a number. The top five and their order are the same.
 - T4 = Adsorptive Media, Ultraviolet Irradiation.
 - B3: 47 paper facilities (45 with an S2 cell), 87 flow paths cross their cells, 732 flow paths with everything downstream, 351 sample points in the cells those cross, 19 of them with a surface-water detection, 25 substances detected, 24 with TDB rows, 6 with no Full-scale row.
+- Controls S1, S2 and S3 are identical in all 15 builds that load. For all 12 round 1 builds, every A column (other than OOPS!), every B column and every column of the six round 1 questions has the same value in `results/metrics_r2/` as in `results/metrics/`.
+- Three round 2 attempts did not get the full `max_tokens` (context limit): `qwen3.5-2b-r2-s1` attempt 5, `qwen3.5-2b-r2-s2` attempts 4 and 5. Round 1 had two.
+- Run settings in `run.json` are identical to the round 1 run of the same model and seed for 12 of 12 round 2 runs.
 
 ## Round 2 prompt
 
@@ -211,14 +232,14 @@ Room for five attempts in the 131,072-token context: attempt 5 keeps its full 32
 
 | Job id | What | State |
 |---|---|---|
-| 2682718 | Qwen3.5-2B round 2 builds (`slm/jobs/qwen3.5-2b-r2.sbatch`) on `sg003` | completed; s1, s2, s3 all failed after 5 |
-| 2682719 | Qwen3.5-4B round 2 builds on `sg028` | completed; s1 passed (attempt 4), s2 passed (attempt 4), s3 failed after 5 |
-| 2682720 | Qwen3.5-9B round 2 builds on `sg045` | completed 06:02; s1 passed (attempt 3), s2 failed after 5, s3 passed (attempt 2) |
-| 2682721 | Qwen3.5-27B round 2 builds on `sg023` | running at 06:25; s1 passed (attempt 2), s3 passed (attempt 1), s2 on attempt 2 |
-| 2682759 | Round 2 base graph (`base/build_base_r2.sbatch`) on `sc039` | completed 06:06 |
-| 2682803–2682815 | Test evaluation of `qwen3.5-9b-r2-s3`; hopped 9 nodes looking for OOPS! (503 everywhere), then ran on `sc069` | completed 06:15 |
-| 2682896, 2682897, 2682898 | Round 2 evaluation of the 2B, 4B, 9B round 2 builds (`slm/jobs/evaluate_r2.sbatch`, `NO_OOPS_HOP=1`) | submitted 06:21 |
-| 2682899 | Round 2 evaluation of the 27B round 2 builds, starts after 2682721 | submitted 06:21 |
-| 2682900–2682903 | Round 2 evaluation of the round 1 builds (2B, 4B, 9B, 27B) | submitted 06:21 |
+| 2682718 | Qwen3.5-2B round 2 builds (`slm/jobs/qwen3.5-2b-r2.sbatch`) on `sg003` | completed 05:52–06:06; 0 of 3 passed |
+| 2682719 | Qwen3.5-4B round 2 builds on `sg028` | completed 05:52–06:05; 2 of 3 passed |
+| 2682720 | Qwen3.5-9B round 2 builds on `sg045` | completed 05:53–06:02; 2 of 3 passed |
+| 2682721 | Qwen3.5-27B round 2 builds on `sg023` | completed 05:53–06:25; 3 of 3 passed |
+| 2682759 | Round 2 base graph (`base/build_base_r2.sbatch`) on `sc039` | completed 06:02–06:06 |
+| 2682803–2682815 | Test evaluation of `qwen3.5-9b-r2-s3`; hopped 8 nodes looking for OOPS! (HTTP 503 everywhere), then ran on `sc069` | completed 06:15 |
+| 2682896, 2682897, 2682898, 2682899 | Round 2 evaluation of the 2B, 4B, 9B, 27B round 2 builds (`slm/jobs/evaluate_r2.sbatch`, `NO_OOPS_HOP=1`) | completed 06:20–06:36 |
+| 2682900–2682903 | Round 2 evaluation of the round 1 builds (2B, 4B, 9B, 27B) | completed 06:20–06:33 |
+| 2683051, 2683431 | `slm/jobs/trace_path.sbatch` (B3 paths of `qwen3.5-27b-r2-s1` and `qwen3.5-9b-r2-s3`). The first log has a wrong start-node count in its header line (display bug, fixed before the second run). | completed 06:38 and 07:07 |
 
 If a build job dies: `sbatch slm/jobs/qwen3.5-<size>-r2.sbatch` (finished builds are skipped, unfinished ones resume from their logged attempts).
