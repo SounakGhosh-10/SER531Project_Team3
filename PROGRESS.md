@@ -137,3 +137,88 @@ If a build job dies, resubmit it with `sbatch slm/jobs/qwen3.5-<size>.sbatch`: f
 - [x] Step 4 evaluation of the 12 model builds (`results/metrics/`, `results/RESULTS.md`)
 - [x] Step 4 evaluation of `human` (job 1254168 on `origin/human-build` `88f3e14`, 12 Nov 2026 22:12 MST; committed and pushed 13 Nov 2026)
 - [x] Step 5 hand-off: committed and pushed to `origin/slm-builds` on 12 Nov 2026 after the user's go-ahead (no pull request, no merge)
+
+---
+
+# Round 2 (twelve questions, Deliverable 3)
+
+Prompt: `prompts/sol_slm_builds_round2.md` (pasted by the user on 29 Nov 2026, 05:45 MST). Results are needed by Thu 3 Dec 2026; Deliverable 3 is due Sun 6 Dec 2026. A fresh session should read this section and resume from "Round 2 status".
+
+## Round 2 standing rules (from the prompt)
+
+- Branch `slm-builds-r2`, created from `origin/d3-round2` (`2dfa677`). **Commit and push to `origin slm-builds-r2` is allowed without asking.** No pull request, no merge.
+- **Nothing is deleted or removed without asking.** Round 1 paths are not modified: `builds/qwen3.5-*-s[123]/`, `results/metrics/`, `results/metrics_human-build-sairaj/`, `results/RESULTS.md`, `base/maine_base.nt.gz`.
+- No writes to `builds/human/` or to the branches `human-build`, `human-build-sairaj`, `human-build-v2`, `main`, `d3-round2`.
+- Same protocol as round 1 (D1 to D15 all kept). The only change for the models is the content of `build_pack/` and the builder id.
+
+## Round 2 status (29 Nov 2026, 06:25 MST)
+
+- Step 0 done: node `sc001` (OOD VS Code job 2682685, 1 CPU, 4 h limit, ends about 09:42 MST), branch created, round 1 files present on the branch, venv tar / model snapshots / Java module all still in place.
+- Step 1: 11 of 12 builds have a final status; `qwen3.5-27b-r2-s2` is still running in job 2682721 (attempt 1 hit `max_tokens`). Outcomes so far are in "Round 2 jobs".
+- Step 2 done: `base/maine_base_r2.nt.gz` (53,783,283 bytes, 10,544,900 triples, sha256 `5a5f5604…1fcc`), job 2682759. Every count matches `sawgraph_dump/`. Details in `base/README_r2.md`. The user was told the path and size at 06:10 MST.
+- Step 3: `slm/evaluate.py --round 2` scores twelve questions; tested on `qwen3.5-9b-r2-s3` (job 2682815, 230 s). Evaluation jobs for the round 2 builds and for the round 1 builds are submitted (see "Round 2 jobs"). **Not chained to `make_results`**: `slm/make_results_r2.py` is still to be written; each evaluation job runs it at its end if the file exists.
+- **OOPS! is down** (HTTP 503 "maintenance downtime or capacity problems" from the service itself, from every node tried, 06:10 MST). The evaluations run without it and record `unreachable`. When it is back: `python slm/oops_fill.py results/metrics_r2` (inside a job), then `python slm/make_results_r2.py`.
+- `origin/human-build-v2` does not exist yet (checked 05:47 MST), so the human build is not evaluated.
+
+## Round 2 changes to the code
+
+| File | Change |
+|---|---|
+| `slm/common.py` | `BUILDER_RE` also accepts `qwen3.5-<size>-r2-s<seed>`; new `builder_round()` and `all_model_builders_r2()`. Round 1 ids parse as before. |
+| `slm/jobs/run_model_r2.sh` | Copy of `run_model.sh` (read-only, as round 1's). The only differences are the builder id passed to `run_build.py` (`-r2-`) and the log tag. |
+| `slm/jobs/qwen3.5-<size>-r2.sbatch` | Copies of the round 1 job files (same resources and limits) that call `run_model_r2.sh`. |
+
+| `slm/evaluate.py` | New `--round 2` (twelve questions, `base/maine_base_r2.nt.gz`, output `results/metrics_r2/`, work files `results/work_r2/`) and `--work-root`. Without `--round 2` it behaves as in round 1. The first six questions are computed by the same code; `Combined.bfs` gained an optional `max_hops` whose default is the round 1 limit. |
+| `slm/jobs/evaluate_r2.sbatch` | Round 2 copy of `evaluate.sbatch`: calls `evaluate.py --round 2` and `make_results_r2.py`. `NO_OOPS_HOP=1` skips the node hopping when OOPS! itself is down. |
+| `slm/oops_fill.py` | Fills OOPS! into metrics files whose scan got no answer, with the same call the evaluation makes. |
+| `base/build_base_r2.py`, `base/build_base_r2.sbatch` | Round 2 base graph (round 1 file plus facility, industry, flow path, S2 cell and county triples). |
+| `.gitignore` | `base/maine_base_r2.nt.gz`, `base/parts_r2/`, `results/work_r2/`. |
+
+`slm/make_prompt.py`, `slm/run_build.py`, `slm/validate.py`, `slm/config.json`, `slm/models.json`, `slm/make_results.py` and `loader/` are unchanged.
+
+## Round 2 decisions
+
+| # | Decision | Why |
+|---|---|---|
+| R1 | **Base graph: `kwg:sfCrosses` keeps only S2 cell objects (98,809 triples).** `sawgraph_dump/flowpath_s2.csv.gz` has 101,349 rows; 2,540 of them are a flow path crossing another flow path, not a cell. | The prompt's table says "`kwg:sfCrosses` S2 cell". The 101,349 in its check column is the CSV row count, which includes the 2,540. |
+| R2 | **Base graph: the self edges of `hyf:downstreamFlowPath` are kept** (64,247 triples = 32,004 edges to another flow path, as in the CSV, plus 32,243 edges from a flow path to itself). | They are SAWGraph's own triples; the CSV query had filtered them out. |
+| R3 | **Base graph: industry codes are the 2,125 `fio:Industry` nodes with a `dcterms:identifier`** (the scope in `sawgraph_pull.py`). 165 other industry IRIs that Maine facilities link to (older NAICS vintages, no identifier, 4 with a label) appear only as objects of `fio:ofIndustry`. | The prompt's check is 2,125 codes. |
+| R4 | **S3 answers:** one per facility (21) plus one per facility that has an industry (17), reached at any of the industry codes that facility links to. | "the EPA PFAS facilities in the county, and for each its industry"; the prompt's check is "21 facilities (17 with an industry)". |
+| R5 | **B3 is searched from the paper facilities to each substance's TDB row nodes** (the B2 target), with the same 6-hop limit as every other question. Two more searches are stored next to it: the same with a 12-hop limit (`B3_12hops`), because B3's own route (facility, cell, flow path, cell, sample point, observation, substance, row) is at least 7 hops, and the B2 search from each substance itself (`B3_from_substance`). | The prompt gives the facilities as start nodes and says the substances "must be connected to those rows, as for B2". |
+| R6 | **B4: one search per substance**, to each distinct `removal_value` of its Full-scale GAC "Percent Removal" rows. "Detected most often" counts distinct results with a numeric value at `featureType.PWSW` sample points. | "the removal values of their full-scale granular activated carbon rows". |
+| R7 | **B5: one search per tied well.** Two wells tie at 24 distinct detected substances. | "If several wells tie, the answer covers each of them." |
+| R8 | **Round 2 evaluation work files go to `results/work_r2/`**, so the round 1 folders in `results/work/` are not overwritten. | Rule 3. |
+
+## Round 2 findings to report
+
+- **B5's expected answer is empty.** For both tied wells (24 distinct detected substances, 23 with TDB rows) no process has a Full-scale row at 90 % or more for every one of the 23, so the path search for B5 has nothing to reach and reads `n/a` for every build. The metrics files list, per well, how many substances each process qualifies for.
+- The base-graph computation reproduces the local check: S2 = 30 substances, S3 = 21 facilities (17 with an industry), B4 = PFOA, PFBA, PFPeA, PFHpA, PFHxA.
+- T4 = Adsorptive Media, Ultraviolet Irradiation.
+- B3: 47 paper facilities (45 with an S2 cell), 87 flow paths cross their cells, 732 flow paths with everything downstream, 351 sample points in the cells those cross, 19 of them with a surface-water detection, 25 substances detected, 24 with TDB rows, 6 with no Full-scale row.
+
+## Round 2 prompt
+
+Built by the unchanged `slm/make_prompt.py`. Compared section by section with the round 1 prompt as logged in `builds/qwen3.5-9b-s1/log/prompt.txt`: only `build_pack/README.md` (two lines, "six" to "twelve") and `build_pack/competency_questions.md` differ, plus the builder id.
+
+| | Round 1 | Round 2 |
+|---|---|---|
+| Text tokens (system + user, shared tokenizer) | 24,957 | 26,059 |
+| User message characters | | 79,037 |
+
+Room for five attempts in the 131,072-token context: attempt 5 keeps its full 32,768 `max_tokens` as long as its prompt (the build prompt plus four earlier answers and four feedback turns) stays under 98,304 tokens, which leaves about 72,200 tokens for the history. In round 1 the largest attempt-5 prompt of a run with ordinary answers was 52,254 tokens (`qwen3.5-4b-s3`), which would be about 53,400 with the longer prompt. The case that did not fit in round 1 still does not fit: a run whose earlier answers are each 32,768 tokens long (`qwen3.5-2b-s1`, `-s3`) reaches about 122,000 prompt tokens at attempt 5, and vLLM then shortens that attempt's output. Settings are unchanged (rule 2), so this can happen again in round 2 and will be reported.
+
+## Round 2 jobs
+
+| Job id | What | State |
+|---|---|---|
+| 2682718 | Qwen3.5-2B round 2 builds (`slm/jobs/qwen3.5-2b-r2.sbatch`) on `sg003` | completed; s1, s2, s3 all failed after 5 |
+| 2682719 | Qwen3.5-4B round 2 builds on `sg028` | completed; s1 passed (attempt 4), s2 passed (attempt 4), s3 failed after 5 |
+| 2682720 | Qwen3.5-9B round 2 builds on `sg045` | completed 06:02; s1 passed (attempt 3), s2 failed after 5, s3 passed (attempt 2) |
+| 2682721 | Qwen3.5-27B round 2 builds on `sg023` | running at 06:25; s1 passed (attempt 2), s3 passed (attempt 1), s2 on attempt 2 |
+| 2682759 | Round 2 base graph (`base/build_base_r2.sbatch`) on `sc039` | completed 06:06 |
+| 2682803–2682815 | Test evaluation of `qwen3.5-9b-r2-s3`; hopped 9 nodes looking for OOPS! (503 everywhere), then ran on `sc069` | completed 06:15 |
+| 2682896, 2682897, 2682898 | Round 2 evaluation of the 2B, 4B, 9B round 2 builds (`slm/jobs/evaluate_r2.sbatch`, `NO_OOPS_HOP=1`) | submitted 06:21 |
+| 2682899 | Round 2 evaluation of the 27B round 2 builds, starts after 2682721 | submitted 06:21 |
+| 2682900–2682903 | Round 2 evaluation of the round 1 builds (2B, 4B, 9B, 27B) | submitted 06:21 |
+
+If a build job dies: `sbatch slm/jobs/qwen3.5-<size>-r2.sbatch` (finished builds are skipped, unfinished ones resume from their logged attempts).

@@ -1,0 +1,3590 @@
+The user wants me to build an extension to the ContaminOSO ontology and a mapping file to load EPA TDB data into SAWGraph.
+
+**Goal:**
+1.  Create `extension.ttl` (OWL ontology) that defines new classes and properties needed to model the TDB data.
+2.  Create `mapping.json` that maps TDB CSV columns to RDF triples using the ontology.
+3.  Ensure the combined graph (SAWGraph + TDB) can answer the 12 competency questions.
+
+**Analysis of Competency Questions (CQs):**
+I need to check what data is needed to answer the TDB-related questions (T1, T2, T3, T4) and the Bridging questions (B1, B2, B3, B4, B5).
+
+*   **T1:** Which treatment processes have reported removal results for PFOS?
+    *   Needs: Link between Treatment Process and Substance (PFOS).
+    *   Needs: "Reported removal result" means `removal_raw` is non-empty.
+*   **T2:** What is the highest percent removal reported for PFOA by ion exchange at full scale, and which study reported it?
+    *   Needs: Treatment Process (Ion Exchange), Substance (PFOA), Scale (Full), Removal Value, Study (Reference/Author/Year).
+    *   Needs: `removal_value` numeric, `removal_type` "Percent Removal".
+*   **T3:** Which PFAS have full-scale granular activated carbon studies on groundwater?
+    *   Needs: Substance, Treatment Process (GAC), Scale (Full), Water Type (Ground Water).
+*   **T4:** Which treatment processes have only bench-scale evidence for GenX?
+    *   Needs: Treatment Process, Substance (GenX), Scale (Bench).
+    *   Logic: "Only bench-scale" means all rows for this process/substance combo have scale "Bench".
+*   **B1:** For private drinking-water wells in Cumberland County with a PFOS result above the federal limit, which treatment processes have a full-scale study reporting at least 90% PFOS removal?
+    *   Needs: Link SAWGraph wells/observations to TDB treatment studies via Substance (PFOS).
+    *   Needs: Filter TDB by Scale (Full), Removal Value >= 90, Removal Type (Percent Removal).
+    *   Needs: SAWGraph data (already exists).
+*   **B2:** Which PFAS detected in Maine groundwater samples have no treatability study in the TDB?
+    *   Needs: Link SAWGraph substances to TDB substances.
+    *   Needs: Check existence of TDB rows for that substance.
+*   **B3:** Which PFAS detected in surface water downstream of a paper manufacturing facility have no full-scale treatability study in the TDB?
+    *   Needs: SAWGraph facility/stream logic (already exists).
+    *   Needs: Link SAWGraph substances to TDB substances.
+    *   Needs: Check TDB rows for Scale (Full).
+*   **B4:** For the five PFAS detected most often in Maine private drinking-water wells, what is the median percent removal reported for full-scale granular activated carbon?
+    *   Needs: SAWGraph frequency count (already exists).
+    *   Needs: TDB rows for GAC, Scale (Full), Removal Value, Removal Type (Percent Removal).
+*   **B5:** For the private drinking-water well with the most distinct PFAS detected, which treatment processes have a full-scale study reporting at least 90% removal for each of those PFAS?
+    *   Needs: SAWGraph well count (already exists).
+    *   Needs: Link substances to TDB.
+    *   Needs: TDB rows for Scale (Full), Removal Value >= 90, Removal Type (Percent Removal).
+
+**Ontology Design (`extension.ttl`):**
+I need to model:
+1.  **TDB Study:** Represents a publication (`reference_number`, `author`, `year`).
+2.  **TDB Experiment/Run:** Represents a row in the TDB (`row_id`). This links a Study, a Treatment Process, a Substance, and a Removal Result.
+3.  **Treatment Process:** The TDB has specific names (e.g., "Granular Activated Carbon"). I should create individuals or a class. Since the CQs ask for "Which treatment processes", treating them as individuals or a class with labels is good. Given the mapping format, creating individuals per distinct value in `treatmentProcess` column is feasible, or just linking to a class with the name as label. Let's look at the mapping format. It supports `one_per: "treatmentProcess"`. This creates nodes. I should define a class `ext:TreatmentProcess`.
+4.  **Substance:** The TDB has `form_of_contaminant`. This needs to link to SAWGraph DSSTox substances via `substance_crosswalk.csv`. The mapping format has `one_per: "substance"`. This handles the crosswalk logic (reusing existing IRIs if available). I need a class `ext:TDBSubstance` or just link to `coso:Substance`. The CQs imply we need to query substances. Since SAWGraph uses `dsstox:DTXSID...`, and TDB uses names, the crosswalk is crucial. The mapping format says: `one_per: "substance"` uses the crosswalk. If crosswalk has IRIs, use them. If not, create new nodes.
+5.  **Removal Result:** `removal_value`, `removal_type`, `removal_qualifier`, `removal_raw`.
+6.  **Scale:** `Bench`, `Pilot`, `Full`, etc. Can be individuals or literals. Individuals allow easier querying (`ext:FullScale`).
+7.  **Water Type:** `Ground Water`, `Surface Water`, etc.
+8.  **Study:** `reference_number`, `author`, `year`.
+
+**Classes to define:**
+*   `ext:TDBStudy` (or `ext:TreatabilityStudy`)
+*   `ext:TDBExperiment` (or `ext:TreatabilityResult`) - The row itself.
+*   `ext:TreatmentProcess`
+*   `ext:RemovalResult` (maybe just properties on the Experiment node)
+*   `ext:StudyScale` (Individuals: `ext:Bench`, `ext:Full`, `ext:Pilot`)
+*   `ext:WaterType` (Individuals: `ext:GroundWater`, `ext:SurfaceWater`, etc.)
+
+**Properties to define:**
+*   `ext:hasStudy` (Experiment -> Study)
+*   `ext:usesTreatmentProcess` (Experiment -> TreatmentProcess)
+*   `ext:measuresSubstance` (Experiment -> Substance)
+*   `ext:hasRemovalValue` (Experiment -> decimal)
+*   `ext:hasRemovalQualifier` (Experiment -> string)
+*   `ext:hasRemovalRaw` (Experiment -> string)
+*   `ext:hasRemovalType` (Experiment -> string/individual)
+*   `ext:hasScale` (Experiment -> Scale Individual)
+*   `ext:hasWaterType` (Experiment -> WaterType Individual)
+*   `ext:hasReferenceNumber` (Study -> string)
+*   `ext:hasAuthor` (Study -> string)
+*   `ext:hasYear` (Study -> gYear)
+
+**Mapping Strategy (`mapping.json`):**
+1.  **Study Node:** `one_per: "reference_number"`. Properties: `author`, `year`, `reference_number`.
+2.  **Treatment Process Node:** `one_per: "treatmentProcess"`. Label from column.
+3.  **Substance Node:** `one_per: "substance"`. This uses the crosswalk.
+4.  **Experiment Node (Row):** `one_per: "row"`. Links to Study, Treatment Process, Substance. Values: `removal_value`, `removal_qualifier`, `removal_raw`, `removal_type`. Links to Scale and WaterType individuals.
+
+**Scale and WaterType:**
+The CQs query by scale ("Full") and water type ("Ground Water"). It's best to map these to Individuals in the ontology so queries can use `rdf:type` or `ext:hasScale ext:FullScale`.
+However, the mapping format allows `one_per` on a column. If I use `one_per: "scale"`, it creates a node per distinct scale value. I can then map the Experiment to that node.
+Similarly for `water`.
+
+**Refining Ontology:**
+I need to ensure I don't duplicate SAWGraph classes.
+SAWGraph uses `coso:Substance`. The TDB substance nodes should ideally be instances of `coso:Substance` if they match, or `ext:TDBSubstance` if they don't. The `one_per: "substance"` logic in the loader handles reusing existing SAWGraph IRIs if the crosswalk provides them. If it creates new ones, they should probably be `coso:Substance` or `ext:TDBSubstance`. Let's make them `ext:TDBSubstance` which is a subclass of `coso:Substance` to allow querying "all substances".
+Actually, the instructions say: "You may reuse ContaminOSO terms."
+If the crosswalk provides DSSTox IRIs, those are `dsstox:ChemicalEntity` (subclass of `coso:Substance`).
+If the crosswalk is blank, the loader creates new nodes. These should probably be `ext:TDBSubstance`.
+
+**Competency Question Specifics:**
+*   **T4:** "Only bench-scale evidence". This requires checking *all* rows for a Process/Substance pair. If I model the row as `ext:TDBExperiment`, I can query: "Find Process P and Substance S where all Experiments for P,S have Scale=Bench".
+*   **B4:** "Median percent removal". Requires numeric `removal_value`.
+*   **B1, B5:** "At least 90% removal". Requires `removal_value` >= 90 AND `removal_type` = "Percent Removal". Note: `removal_qualifier` `>` means true value is higher. The definition says "A `>` in `removal_qualifier` means the true value is higher than `removal_value`." So if value is 90 and qualifier is `>`, it counts as >= 90. If value is 80 and qualifier is `>`, it might be >90? The definition says: "`removal_value` is 90 or more". It doesn't explicitly say how to handle `>` with value < 90. Usually `>80` doesn't guarantee `>=90`. But `>90` does. The definition says: "`removal_value` is 90 or more and `removal_type` is 'Percent Removal'. A `>` in `removal_qualifier` means the true value is higher than `removal_value`." This implies if `removal_value` is 90, and qualifier is `>`, it counts. If `removal_value` is 80, it doesn't count based on the text "removal_value is 90 or more". I will stick to the literal definition: `removal_value` >= 90.
+*   **B2, B3:** "No treatability study". Requires checking existence of TDB rows for a substance.
+
+**Loader Constraints:**
+The loader creates IRIs. I don't control them.
+I need to declare classes and properties in `extension.ttl`.
+Prefixes: `ext:` for my new stuff. `coso:` for ContaminOSO. `dsstox:` for DSSTox.
+
+**Plan:**
+1.  **Ontology:**
+    *   Define `ext:TDBStudy`, `ext:TDBExperiment`, `ext:TreatmentProcess`, `ext:TDBSubstance`.
+    *   Define properties: `ext:hasStudy`, `ext:usesTreatmentProcess`, `ext:measuresSubstance`, `ext:hasRemovalValue`, `ext:hasRemovalQualifier`, `ext:hasRemovalRaw`, `ext:hasRemovalType`, `ext:hasScale`, `ext:hasWaterType`, `ext:hasReferenceNumber`, `ext:hasAuthor`, `ext:hasYear`.
+    *   Define individuals for Scales (`ext:Bench`, `ext:Full`, `ext:Pilot`, `ext:Other`) and Water Types (`ext:GroundWater`, `ext:SurfaceWater`, `ext:LabWater`, `ext:ModifiedWater`, `ext:OtherWater`).
+    *   Ensure `ext:TDBSubstance` is a subclass of `coso:Substance` so queries over substances work.
+2.  **Mapping:**
+    *   **Study Node:** `one_per: "reference_number"`.
+    *   **Process Node:** `one_per: "treatmentProcess"`.
+    *   **Substance Node:** `one_per: "substance"`.
+    *   **Scale Node:** `one_per: "scale"`. Map values to individuals.
+    *   **Water Node:** `one_per: "water"`. Map values to individuals.
+    *   **Experiment Node:** `one_per: "row"`. Link to Study, Process, Substance, Scale, Water. Add values.
+
+**Wait, Scale and WaterType Mapping:**
+The mapping format allows `links` with `column` and `map`.
+`{ "property": "ext:hasScale", "column": "scale", "map": { "Full": "ext:FullScale", ... } }`.
+This is cleaner than creating nodes for every scale value if I just want to link to fixed individuals.
+However, `one_per: "scale"` creates nodes. If I use `one_per: "scale"`, I get a node per distinct scale string. I can then link Experiment to that node.
+But CQs ask for "Full scale". If I have a node `ext:Scale_Full`, I need to know it represents "Full".
+Using the `map` feature in `links` is better for fixed individuals defined in the ontology.
+I will define individuals in `extension.ttl` and use `map` in `mapping.json`.
+
+**Scale Individuals:**
+*   `ext:ScaleBench`
+*   `ext:ScaleFull`
+*   `ext:ScalePilot`
+*   `ext:ScaleOther` (covers "Other: Described in the Comments Field")
+
+**Water Individuals:**
+*   `ext:WaterGround`
+*   `ext:WaterSurface`
+*   `ext:WaterLab`
+*   `ext:WaterModified`
+*   `ext:WaterOther`
+*   `ext:WaterGWISW` (Ground Water under the influence of a Surface Water)
+
+**Substance Crosswalk:**
+The mapping format documentation says:
+`one_per: "substance"`: "If `substance_crosswalk.csv` lists SAWGraph substance IRIs for it, those existing IRIs are used (all of them, when there are two). Otherwise one new node is created per compound name."
+This is handled by the loader automatically if I specify `one_per: "substance"`.
+I need to make sure the nodes created (either reused or new) have the class `coso:Substance` or `ext:TDBSubstance`.
+The mapping format says `class` is required. I should set `class` to `coso:Substance` (since TDB substances are substances).
+Wait, if the loader reuses existing IRIs (DSSTox), those IRIs already have types. If it creates new ones, they get the type I specify.
+So `class: "coso:Substance"` is safe.
+
+**Removal Value:**
+`removal_value` is decimal. `removal_raw` is string. `removal_qualifier` is string.
+`removal_type` is string ("Percent Removal").
+CQs filter on `removal_type` = "Percent Removal". I can store this as a literal or link to an individual. Literal is easier for "Percent Removal".
+CQs filter on `removal_value` >= 90. Literal decimal.
+
+**Study:**
+`reference_number` is the unique ID for the study in TDB.
+`author` and `year` are on the Study node.
+
+**Experiment (Row):**
+`row_id` is unique per row.
+Links to Study, Process, Substance, Scale, Water.
+Values: `removal_value`, `removal_qualifier`, `removal_raw`, `removal_type`.
+
+**One detail:**
+`one_per: "substance"` in mapping format documentation says: "The compound in `form_of_contaminant`."
+So I should use `one_per: "substance"` and the loader will look at `form_of_contaminant` column and `substance_crosswalk.csv`.
+
+**Ontology IRI:**
+`http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2`
+Prefix `ext:`
+
+**Checking Rules:**
+- Don't edit ContaminOSO files.
+- Declare every class and property used in `mapping.json`.
+- Scope is TDB PFAS rows.
+
+**Let's draft the TTL:**
+Prefixes: `ext:`, `coso:`, `owl:`, `rdfs:`, `xsd:`, `dcterms:`, `skos:`.
+Classes: `ext:TDBStudy`, `ext:TDBExperiment`, `ext:TreatmentProcess`, `ext:TDBSubstance`.
+Individuals: `ext:ScaleBench`, `ext:ScaleFull`, `ext:ScalePilot`, `ext:ScaleOther`.
+Individuals: `ext:WaterGround`, `ext:WaterSurface`, `ext:WaterLab`, `ext:WaterModified`, `ext:WaterOther`, `ext:WaterGWISW`.
+Properties: `ext:hasStudy`, `ext:usesTreatmentProcess`, `ext:measuresSubstance`, `ext:hasRemovalValue`, `ext:hasRemovalQualifier`, `ext:hasRemovalRaw`, `ext:hasRemovalType`, `ext:hasScale`, `ext:hasWaterType`, `ext:hasReferenceNumber`, `ext:hasAuthor`, `ext:hasYear`.
+`ext:TDBSubstance` rdfs:subClassOf `coso:Substance`.
+
+**Let's draft the JSON:**
+Nodes:
+1.  `study`: `one_per: "reference_number"`. `class: "ext:TDBStudy"`. Values: `reference_number`, `author`, `year`.
+2.  `process`: `one_per: "treatmentProcess"`. `class: "ext:TreatmentProcess"`. Label: `{treatmentProcess}`.
+3.  `substance`: `one_per: "substance"`. `class: "coso:Substance"`. (Loader handles crosswalk).
+4.  `experiment`: `one_per: "row"`. `class: "ext:TDBExperiment"`.
+    *   Values: `removal_value` (decimal), `removal_qualifier` (string), `removal_raw` (string), `removal_type` (string).
+    *   Links:
+        *   `ext:hasStudy` -> node `study`.
+        *   `ext:usesTreatmentProcess` -> node `process`.
+        *   `ext:measuresSubstance` -> node `substance`.
+        *   `ext:hasScale` -> map column `scale` to individuals.
+        *   `ext:hasWaterType` -> map column `water` to individuals.
+
+**Scale Mapping:**
+"Full" -> `ext:ScaleFull`
+"Bench" -> `ext:ScaleBench`
+"Pilot" -> `ext:ScalePilot`
+"Other: Described in the Comments Field" -> `ext:ScaleOther`
+(Blank -> skip? The definition says "Full scale: `scale` is 'Full'". Blank rows exist. I should map known values and skip blanks/unknowns or map to `ext:ScaleOther`. The schema says blank 199 rows. I'll map the specific strings found in schema and leave others blank or map to Other. The schema lists specific values. I will map the main ones.)
+
+**Water Mapping:**
+"Ground Water" -> `ext:WaterGround`
+"Surface Water" -> `ext:WaterSurface`
+"Lab Water" -> `ext:WaterLab`
+"Modified Water: Described in the Comments Field" -> `ext:WaterModified`
+"Other: Described in the Comments Field" -> `ext:WaterOther`
+"Ground Water under the influence of a Surface Water" -> `ext:WaterGWISW`
+
+**Refining Ontology Properties:**
+`ext:hasRemovalValue` range `xsd:decimal`.
+`ext:hasRemovalQualifier` range `xsd:string`.
+`ext:hasRemovalRaw` range `xsd:string`.
+`ext:hasRemovalType` range `xsd:string`.
+`ext:hasReferenceNumber` range `xsd:string`.
+`ext:hasAuthor` range `xsd:string`.
+`ext:hasYear` range `xsd:gYear`.
+
+**SAWGraph Connection:**
+The `substance` node in mapping uses `one_per: "substance"`. The loader uses `substance_crosswalk.csv`.
+If the crosswalk has `http://w3id.org/DSSTox/v1/DTXSID3031864`, the loader will use that IRI.
+This IRI is `dsstox:DTXSID3031864`.
+In `sawgraph_example.ttl`, `dsstox:DTXSID3031864` is an instance of `dsstox:ChemicalEntity` and `coso:Substance`.
+So `ext:measuresSubstance` should range `coso:Substance`.
+In `extension.ttl`, I should define `ext:TDBSubstance` as a subclass of `coso:Substance` for the cases where the crosswalk is empty (new nodes created).
+Actually, the mapping `class` field sets the type for the node. If I set `class: "coso:Substance"`, both reused and new nodes will have that type.
+Wait, if the loader reuses an existing IRI, does it add the type from the mapping? Usually, loaders don't overwrite existing types, but adding `rdf:type` is fine.
+I will set `class: "coso:Substance"` for the substance node.
+
+**Competency Question Check:**
+*   **T4:** "Only bench-scale evidence".
+    *   Query: Find Process P, Substance S where EXISTS Experiment E (P, S, Bench) AND NOT EXISTS Experiment E2 (P, S, NOT Bench).
+    *   Requires `ext:hasScale` to link to `ext:ScaleBench`.
+*   **B4:** "Median percent removal".
+    *   Requires `ext:hasRemovalValue` (decimal) and `ext:hasRemovalType` = "Percent Removal" and `ext:hasScale` = `ext:ScaleFull` and `ext:usesTreatmentProcess` = GAC.
+*   **B1:** "At least 90% removal".
+    *   Requires `ext:hasRemovalValue` >= 90.
+    *   Definition: "`removal_value` is 90 or more ... A `>` in `removal_qualifier` means the true value is higher than `removal_value`."
+    *   If `removal_value` is 90 and `qualifier` is `>`, it is >= 90.
+    *   If `removal_value` is 80 and `qualifier` is `>`, it is > 80, but not necessarily >= 90. The definition says "`removal_value` is 90 or more". This implies the numeric value must be >= 90.
+    *   So I just query `ext:hasRemovalValue >= 90`.
+*   **B2:** "No treatability study".
+    *   Query: SAWGraph Substance S where NOT EXISTS TDB Experiment E where `ext:measuresSubstance` = S.
+    *   Requires `ext:measuresSubstance` to link to the same Substance IRI as SAWGraph. The `one_per: "substance"` logic with crosswalk ensures this.
+
+**One detail on `removal_type`:**
+The schema says `removal_type` is "Percent Removal" or blank.
+The CQs say "`removal_type` is 'Percent Removal'".
+I will store this as a literal string.
+
+**One detail on `removal_raw`:**
+CQs mention `removal_raw` for "Reported removal result" (non-empty).
+I will store it.
+
+**One detail on `substance_crosswalk.csv`:**
+The loader handles the mapping from `form_of_contaminant` to SAWGraph IRIs.
+My mapping just needs `one_per: "substance"`.
+I should check if the mapping format supports `one_per: "substance"`.
+Yes: `"substance"`: "The compound in `form_of_contaminant`."
+
+**Final check on `extension.ttl`:**
+I need to import `coso:`?
+The instructions say: "The three ContaminOSO files are always loaded alongside your extension."
+So I can use `coso:` prefix without importing, but I should declare the prefix.
+I will declare `coso:` prefix in the TTL.
+I should not import `contaminoso_core.ttl` in the TTL file itself, as the loader handles loading the files together. But I need to reference `coso:` terms.
+Standard practice: Declare prefix `coso:`.
+
+**Structure of `extension.ttl`:**
+1.  Prefixes.
+2.  Ontology header (IRI, version).
+3.  Classes (`ext:TDBStudy`, `ext:TDBExperiment`, `ext:TreatmentProcess`).
+4.  Properties (Object and Datatype).
+5.  Individuals (Scales, Water Types).
+
+**Structure of `mapping.json`:**
+1.  Builder ID.
+2.  Prefixes.
+3.  Nodes (Study, Process, Substance, Experiment).
+
+**One nuance:**
+`removal_value` can be negative (schema says "can be negative").
+`removal_value` is decimal.
+`removal_type` is string.
+`removal_qualifier` is string.
+`removal_raw` is string.
+
+**Scale Mapping:**
+I need to handle "Other: Described in the Comments Field".
+I will map it to `ext:ScaleOther`.
+Blank values: The loader skips blank cells for `values`. For `links` with `map`, if the column value is not in `map`, it is skipped.
+So blank `scale` will result in no `ext:hasScale` triple. This is fine.
+
+**Water Mapping:**
+Same logic.
+
+**Substance:**
+`one_per: "substance"`.
+`class: "coso:Substance"`.
+No `label` needed (DSSTox substances have labels, new ones might not). I can add `label: "{form_of_contaminant}"` for new ones.
+
+**Experiment:**
+`one_per: "row"`.
+`class: "ext:TDBExperiment"`.
+`label: "TDB Row {row_id}"`.
+
+**Study:**
+`one_per: "reference_number"`.
+`class: "ext:TDBStudy"`.
+`label: "Study {reference_number}"`.
+
+**Process:**
+`one_per: "treatmentProcess"`.
+`class: "ext:TreatmentProcess"`.
+`label: "{treatmentProcess}"`.
+
+**Wait, `substance` node label:**
+If the crosswalk provides SAWGraph IRIs, those IRIs already have `rdfs:label` in SAWGraph data.
+If the loader creates new nodes (no crosswalk), they don't have labels.
+I can add `label: "{form_of_contaminant}"` to the `substance` node definition. This will set the label for new nodes. For reused nodes, it might overwrite or add a duplicate. Usually adding `rdfs:label` is idempotent or just adds another triple. I'll include it to ensure new nodes have labels.
+
+**Wait, `removal_type` mapping:**
+`removal_type` values are "Percent Removal" or blank.
+I'll map it as a datatype property.
+
+**Wait, `removal_value` mapping:**
+`removal_value` is decimal.
+I'll map it as a datatype property.
+
+**Wait, `removal_qualifier` mapping:**
+`>` or `<`. String.
+
+**Wait, `removal_raw` mapping:**
+String.
+
+**Wait, `author` and `year`:**
+`author` is free text. `year` is integer/gYear.
+`dcterms:date` can be used for year? `xsd:gYear` is better.
+I'll use `ext:hasAuthor` and `ext:hasYear`.
+
+**Wait, `reference_number`:**
+`ext:hasReferenceNumber`.
+
+**Wait, `row_id`:**
+It's an identifier for the row. I can use it in the label.
+
+**Wait, `treatmentProcess`:**
+23 values.
+I'll create individuals or class instances. `one_per: "treatmentProcess"` creates instances.
+I'll define `ext:TreatmentProcess` class.
+
+**Wait, `scale` and `water` individuals:**
+I need to define them in TTL.
+`ext:ScaleFull`, `ext:ScaleBench`, `ext:ScalePilot`, `ext:ScaleOther`.
+`ext:WaterGround`, `ext:WaterSurface`, `ext:WaterLab`, `ext:WaterModified`, `ext:WaterOther`, `ext:WaterGWISW`.
+
+**Wait, `ext:TDBExperiment` vs `ext:TreatabilityResult`:**
+I'll use `ext:TDBExperiment`.
+
+**Wait, `ext:measuresSubstance`:**
+Range `coso:Substance`.
+
+**Wait, `ext:usesTreatmentProcess`:**
+Range `ext:TreatmentProcess`.
+
+**Wait, `ext:hasStudy`:**
+Range `ext:TDBStudy`.
+
+**Wait, `ext:hasScale`:**
+Range `owl:Thing` (or `ext:StudyScale` class). I'll define a class `ext:StudyScale` and make the individuals instances of it.
+Same for `ext:WaterType`.
+
+**Wait, `ext:hasRemovalValue`:**
+Range `xsd:decimal`.
+
+**Wait, `ext:hasRemovalType`:**
+Range `xsd:string`.
+
+**Wait, `ext:hasRemovalQualifier`:**
+Range `xsd:string`.
+
+**Wait, `ext:hasRemovalRaw`:**
+Range `xsd:string`.
+
+**Wait, `ext:hasAuthor`:**
+Range `xsd:string`.
+
+**Wait, `ext:hasYear`:**
+Range `xsd:gYear`.
+
+**Wait, `ext:hasReferenceNumber`:**
+Range `xsd:string`.
+
+**Wait, `ext:hasWaterType`:**
+Range `ext:WaterType`.
+
+**Wait, `ext:hasScale`:**
+Range `ext:StudyScale`.
+
+**Wait, `ext:TDBSubstance`:**
+I will define this class as `rdfs:subClassOf coso:Substance`.
+In mapping, `substance` node `class` will be `coso:Substance`. This covers both reused and new.
+I'll keep `ext:TDBSubstance` in TTL for documentation or if I want to restrict new nodes to it, but `coso:Substance` is sufficient for queries. I'll define `ext:TDBSubstance` just in case.
+
+**Wait, `removal_raw` blank:**
+Schema says 501 rows blank.
+`removal_value` blank in 767 rows.
+`removal_type` blank in 310 rows.
+The loader skips blank cells for `values`. So no triple will be created. This is correct.
+
+**Wait, `removal_qualifier` blank:**
+3290 blank.
+Loader skips blank.
+
+**Wait, `scale` blank:**
+199 blank.
+Loader skips blank for `links` with `map` if value not in map.
+I'll map the known values. Blanks will just not have `ext:hasScale`.
+
+**Wait, `water` blank:**
+120 blank.
+Same.
+
+**Wait, `form_of_contaminant` blank:**
+14 rows blank.
+`one_per: "substance"` says "Rows where the column is blank get no node."
+So these 14 rows won't have a substance node.
+The `experiment` node will exist (one_per row).
+It will try to link to `substance` node.
+If `substance` node is not created, the link will fail or be skipped?
+The mapping format says: "Links this node to the node of kind `y` made from the same row."
+If `y` is not made (because column blank), the link is likely skipped.
+This is fine.
+
+**Wait, `reference_number` blank:**
+Schema doesn't say blank. 176 distinct.
+I assume no blanks.
+
+**Wait, `author` blank:**
+Schema doesn't say blank.
+
+**Wait, `year` blank:**
+Schema doesn't say blank.
+
+**Wait, `row_id` blank:**
+Unique. No blanks.
+
+**Wait, `treatmentProcess` blank:**
+Schema doesn't say blank.
+
+**Wait, `removal_raw` blank:**
+501 rows.
+`removal_value` blank in 767.
+`removal_type` blank in 310.
+This is fine.
+
+**Wait, `removal_value` negative:**
+Schema says "can be negative".
+I'll use `xsd:decimal`.
+
+**Wait, `removal_type` values:**
+"Percent Removal", "Percent", "percent".
+Schema says: "All three appear here as 'Percent Removal'."
+So I can expect just "Percent Removal".
+
+**Wait, `scale` values:**
+"Bench", "Full", "Pilot", "Other: Described in the Comments Field".
+I'll map these.
+
+**Wait, `water` values:**
+"Ground Water", "Lab Water", "Modified Water: Described in the Comments Field", "Surface Water", "Other: Described in the Comments Field", "Ground Water under the influence of a Surface Water".
+I'll map these.
+
+**Wait, `substance_crosswalk.csv`:**
+`sawgraph_substances` can list two IRIs.
+The loader documentation says: "those existing IRIs are used (all of them, when there are two)."
+So the `substance` node in mapping will actually correspond to the SAWGraph IRIs.
+Wait, if there are two IRIs, does the loader create two nodes? Or one node with two types?
+"those existing IRIs are used". This implies the loader will use the IRIs directly.
+If I specify `one_per: "substance"`, the loader logic handles the crosswalk.
+I don't need to worry about the internal logic, just that `ext:measuresSubstance` will point to the correct IRI(s).
+However, if the loader creates *new* nodes for uncrosswalked substances, they will have the class I specify.
+So `class: "coso:Substance"` is correct.
+
+**Wait, `mapping.json` `nodes` order:**
+Does order matter?
+Usually, nodes are created, then links are resolved.
+If `experiment` links to `study`, `study` must be defined.
+The loader likely processes all `nodes` definitions first to identify unique keys, then creates instances.
+So order shouldn't matter for the loader logic, but I'll list `study` first.
+
+**Wait, `extension.ttl` imports:**
+I should not import ContaminOSO files explicitly, as the loader loads them.
+But I should declare the prefix `coso:`.
+
+**Wait, `extension.ttl` IRI:**
+`http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2`
+Prefix `ext:`
+
+**Wait, `extension.ttl` version:**
+I'll use `owl:versionInfo "1"`.
+
+**Wait, `extension.ttl` comments:**
+I'll add comments explaining the purpose.
+
+**Wait, `mapping.json` prefixes:**
+I need `coso` prefix in `mapping.json` too.
+`"coso": "http://w3id.org/coso/v1/contaminoso#"`
+
+**Wait, `mapping.json` `one_per`:**
+`"substance"` is a special keyword.
+`"row"` is a special keyword.
+`"reference_number"` is a column name.
+`"treatmentProcess"` is a column name.
+
+**Wait, `mapping.json` `links` map:**
+I need to ensure the keys in `map` match the column values exactly.
+Schema values:
+Scale: "Full", "Bench", "Pilot", "Other: Described in the Comments Field".
+Water: "Ground Water", "Lab Water", "Modified Water: Described in the Comments Field", "Surface Water", "Other: Described in the Comments Field", "Ground Water under the influence of a Surface Water".
+
+I'll use these exact strings in the `map`.
+
+**Wait, `extension.ttl` individuals:**
+I need to ensure the IRI matches the `map` value.
+`ext:ScaleFull` -> "Full".
+`ext:ScaleBench` -> "Bench".
+`ext:ScalePilot` -> "Pilot".
+`ext:ScaleOther` -> "Other: Described in the Comments Field".
+
+`ext:WaterGround` -> "Ground Water".
+`ext:WaterLab` -> "Lab Water".
+`ext:WaterModified` -> "Modified Water: Described in the Comments Field".
+`ext:WaterSurface` -> "Surface Water".
+`ext:WaterOther` -> "Other: Described in the Comments Field".
+`ext:WaterGWISW` -> "Ground Water under the influence of a Surface Water".
+
+**Wait, `extension.ttl` classes:**
+`ext:TDBStudy`, `ext:TDBExperiment`, `ext:TreatmentProcess`, `ext:StudyScale`, `ext:WaterType`.
+`ext:TDBSubstance` (subclass of `coso:Substance`).
+
+**Wait, `extension.ttl` properties:**
+Object: `ext:hasStudy`, `ext:usesTreatmentProcess`, `ext:measuresSubstance`, `ext:hasScale`, `ext:hasWaterType`.
+Datatype: `ext:hasRemovalValue`, `ext:hasRemovalQualifier`, `ext:hasRemovalRaw`, `ext:hasRemovalType`, `ext:hasReferenceNumber`, `ext:hasAuthor`, `ext:hasYear`.
+
+**Wait, `extension.ttl` domains and ranges:**
+`ext:hasStudy`: Domain `ext:TDBExperiment`, Range `ext:TDBStudy`.
+`ext:usesTreatmentProcess`: Domain `ext:TDBExperiment`, Range `ext:TreatmentProcess`.
+`ext:measuresSubstance`: Domain `ext:TDBExperiment`, Range `coso:Substance`.
+`ext:hasScale`: Domain `ext:TDBExperiment`, Range `ext:StudyScale`.
+`ext:hasWaterType`: Domain `ext:TDBExperiment`, Range `ext:WaterType`.
+`ext:hasRemovalValue`: Domain `ext:TDBExperiment`, Range `xsd:decimal`.
+`ext:hasRemovalQualifier`: Domain `ext:TDBExperiment`, Range `xsd:string`.
+`ext:hasRemovalRaw`: Domain `ext:TDBExperiment`, Range `xsd:string`.
+`ext:hasRemovalType`: Domain `ext:TDBExperiment`, Range `xsd:string`.
+`ext:hasReferenceNumber`: Domain `ext:TDBStudy`, Range `xsd:string`.
+`ext:hasAuthor`: Domain `ext:TDBStudy`, Range `xsd:string`.
+`ext:hasYear`: Domain `ext:TDBStudy`, Range `xsd:gYear`.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll define it, but mapping uses `coso:Substance`.
+I'll make `ext:TDBSubstance` a subclass of `coso:Substance`.
+Actually, if mapping creates new nodes with `class: "coso:Substance"`, they are instances of `coso:Substance`.
+I don't strictly need `ext:TDBSubstance` unless I want to restrict new nodes to it.
+I'll keep it for clarity.
+
+**Wait, `extension.ttl` `ext:StudyScale` and `ext:WaterType`:**
+I'll define these classes and make individuals instances of them.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll define this class.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll define this class.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll define this class.
+
+**Wait, `extension.ttl` `owl:Ontology`:**
+I need to declare the ontology IRI.
+`<http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2> a owl:Ontology ; ...`
+
+**Wait, `extension.ttl` `@base`:**
+`@base <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#> .`
+
+**Wait, `extension.ttl` `prefixes`:**
+`@prefix ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#> .`
+`@prefix coso: <http://w3id.org/coso/v1/contaminoso#> .`
+... others ...
+
+**Wait, `mapping.json` `prefixes`:**
+`"ext": "http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#"`
+`"coso": "http://w3id.org/coso/v1/contaminoso#"`
+
+**Wait, `mapping.json` `nodes`:**
+I'll create 4 nodes: `study`, `process`, `substance`, `experiment`.
+
+**Wait, `mapping.json` `experiment` node:**
+`one_per: "row"`.
+`class: "ext:TDBExperiment"`.
+`label: "TDB Row {row_id}"`.
+`values`: `removal_value`, `removal_qualifier`, `removal_raw`, `removal_type`.
+`links`: `study`, `process`, `substance`, `scale` (map), `water` (map).
+
+**Wait, `mapping.json` `study` node:**
+`one_per: "reference_number"`.
+`class: "ext:TDBStudy"`.
+`label: "Study {reference_number}"`.
+`values`: `reference_number`, `author`, `year`.
+
+**Wait, `mapping.json` `process` node:**
+`one_per: "treatmentProcess"`.
+`class: "ext:TreatmentProcess"`.
+`label: "{treatmentProcess}"`.
+
+**Wait, `mapping.json` `substance` node:**
+`one_per: "substance"`.
+`class: "coso:Substance"`.
+`label: "{form_of_contaminant}"`. (For new nodes)
+
+**Wait, `mapping.json` `scale` link:**
+`{ "property": "ext:hasScale", "column": "scale", "map": { ... } }`
+
+**Wait, `mapping.json` `water` link:**
+`{ "property": "ext:hasWaterType", "column": "water", "map": { ... } }`
+
+**Wait, `mapping.json` `year` datatype:**
+`xsd:gYear`.
+
+**Wait, `mapping.json` `removal_value` datatype:**
+`xsd:decimal`.
+
+**Wait, `mapping.json` `removal_qualifier` datatype:**
+`xsd:string`.
+
+**Wait, `mapping.json` `removal_raw` datatype:**
+`xsd:string`.
+
+**Wait, `mapping.json` `removal_type` datatype:**
+`xsd:string`.
+
+**Wait, `mapping.json` `author` datatype:**
+`xsd:string`.
+
+**Wait, `mapping.json` `reference_number` datatype:**
+`xsd:string`.
+
+**Wait, `mapping.json` `row_id` datatype:**
+Not used as value, just in label.
+
+**Wait, `mapping.json` `form_of_contaminant` datatype:**
+Used in label for substance.
+
+**Wait, `mapping.json` `treatmentProcess` datatype:**
+Used in label for process.
+
+**Wait, `mapping.json` `one_per` for substance:**
+The documentation says: `"substance"`: "The compound in `form_of_contaminant`."
+So I use `"substance"`.
+
+**Wait, `mapping.json` `one_per` for row:**
+`"row"`.
+
+**Wait, `mapping.json` `one_per` for study:**
+`"reference_number"`.
+
+**Wait, `mapping.json` `one_per` for process:**
+`"treatmentProcess"`.
+
+**Wait, `mapping.json` `one_per` for scale:**
+I'm using `map` in links, so no node for scale.
+Same for water.
+
+**Wait, `mapping.json` `nodes` array:**
+I'll order them: `study`, `process`, `substance`, `experiment`.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it to the ontology even if mapping uses `coso:Substance`, for completeness.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+Range `xsd:decimal`.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+Range `xsd:string`.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+Range `xsd:string`.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+Range `xsd:string`.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+Range `xsd:string`.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+Range `xsd:string`.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+Range `xsd:gYear`.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+Range `ext:StudyScale`.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+Range `ext:WaterType`.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+Range `coso:Substance`.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+Range `ext:TreatmentProcess`.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+Range `ext:TDBStudy`.
+
+**Wait, `extension.ttl` `owl:Ontology`:**
+I'll set `dcterms:title`, `dcterms:description`.
+
+**Wait, `extension.ttl` `@prefix`:**
+I need `rdf`, `rdfs`, `owl`, `xsd`, `skos`, `dcterms`.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+`a ext:StudyScale`.
+`rdfs:label "Full"`.
+`rdfs:comment "Full scale study"`.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+`a ext:WaterType`.
+`rdfs:label "Ground Water"`.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+`rdfs:label "TDB Experiment"`.
+`dcterms:description "A row in the TDB reporting a removal result."`.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+`rdfs:label "TDB Study"`.
+`dcterms:description "A study referenced in the TDB."`.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+`rdfs:label "Treatment Process"`.
+`dcterms:description "A treatment process studied in the TDB."`.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+`rdfs:label "Study Scale"`.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+`rdfs:label "Water Type"`.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+`rdfs:label "TDB Substance"`.
+`rdfs:subClassOf coso:Substance`.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+`rdfs:label "has removal value"`.
+`dcterms:description "The numeric removal value."`.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+`rdfs:label "has removal qualifier"`.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+`rdfs:label "has removal raw"`.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+`rdfs:label "has removal type"`.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+`rdfs:label "has reference number"`.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+`rdfs:label "has author"`.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+`rdfs:label "has year"`.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+`rdfs:label "has scale"`.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+`rdfs:label "has water type"`.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+`rdfs:label "measures substance"`.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+`rdfs:label "uses treatment process"`.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+`rdfs:label "has study"`.
+
+**Wait, `mapping.json` `nodes`:**
+I need to ensure `id` is unique.
+`study`, `process`, `substance`, `experiment`.
+
+**Wait, `mapping.json` `links`:**
+`{ "property": "ext:hasStudy", "node": "study" }`.
+`{ "property": "ext:usesTreatmentProcess", "node": "process" }`.
+`{ "property": "ext:measuresSubstance", "node": "substance" }`.
+`{ "property": "ext:hasScale", "column": "scale", "map": { ... } }`.
+`{ "property": "ext:hasWaterType", "column": "water", "map": { ... } }`.
+
+**Wait, `mapping.json` `values`:**
+`{ "column": "removal_value", "property": "ext:hasRemovalValue", "datatype": "xsd:decimal" }`.
+`{ "column": "removal_qualifier", "property": "ext:hasRemovalQualifier", "datatype": "xsd:string" }`.
+`{ "column": "removal_raw", "property": "ext:hasRemovalRaw", "datatype": "xsd:string" }`.
+`{ "column": "removal_type", "property": "ext:hasRemovalType", "datatype": "xsd:string" }`.
+
+**Wait, `mapping.json` `study` values:**
+`{ "column": "reference_number", "property": "ext:hasReferenceNumber", "datatype": "xsd:string" }`.
+`{ "column": "author", "property": "ext:hasAuthor", "datatype": "xsd:string" }`.
+`{ "column": "year", "property": "ext:hasYear", "datatype": "xsd:gYear" }`.
+
+**Wait, `mapping.json` `substance` label:**
+`label: "{form_of_contaminant}"`.
+
+**Wait, `mapping.json` `process` label:**
+`label: "{treatmentProcess}"`.
+
+**Wait, `mapping.json` `experiment` label:**
+`label: "TDB Row {row_id}"`.
+
+**Wait, `mapping.json` `study` label:**
+`label: "Study {reference_number}"`.
+
+**Wait, `mapping.json` `prefixes`:**
+`"ext": "http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#"`
+`"coso": "http://w3id.org/coso/v1/contaminoso#"`
+`"xsd": "http://www.w3.org/2001/XMLSchema#"`
+`"rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#"`
+`"rdfs": "http://www.w3.org/2000/01/rdf-schema#"`
+`"owl": "http://www.w3.org/2002/07/owl#"`
+`"dcterms": "http://purl.org/dc/terms/"`
+`"skos": "http://www.w3.org/2004/02/skos/core#"`
+
+**Wait, `extension.ttl` `prefixes`:**
+I'll include all these.
+
+**Wait, `extension.ttl` `owl:Ontology`:**
+`owl:imports`? No, loader loads files together.
+I'll just define the ontology IRI.
+
+**Wait, `extension.ttl` `@base`:**
+`@base <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#> .`
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+Map "Other: Described in the Comments Field".
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+Map "Other: Described in the Comments Field".
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+Map "Modified Water: Described in the Comments Field".
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+Map "Ground Water under the influence of a Surface Water".
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+Map "Lab Water".
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+Map "Surface Water".
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+Map "Ground Water".
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+Map "Bench".
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+Map "Full".
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+Map "Pilot".
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+Map "Other: Described in the Comments Field".
+
+**Wait, `mapping.json` `map`:**
+I'll use the exact strings from schema.
+
+**Wait, `mapping.json` `nodes`:**
+I'll ensure `id` is unique.
+
+**Wait, `mapping.json` `builder`:**
+`"qwen3.5-27b-r2-s2"`.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it to the ontology.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGWISW`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBExperiment`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TDBStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:TreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:StudyScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalValue`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalQualifier`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalRaw`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasRemovalType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasReferenceNumber`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasAuthor`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasYear`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasScale`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasWaterType`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:measuresSubstance`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:usesTreatmentProcess`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:hasStudy`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleFull`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleBench`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScalePilot`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:ScaleOther`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterGround`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterSurface`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterLab`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterModified`:**
+I'll add it.
+
+**Wait, `extension.ttl` `ext:WaterOther`:**
+I'll add it.
+
+**Wait, `

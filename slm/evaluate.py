@@ -3,11 +3,18 @@ Score one build on validity (A), accuracy (B) and LLM traversability (C).
 
     python slm/evaluate.py qwen3.5-9b-s1
     python slm/evaluate.py human --build-dir /scratch/$USER/human-build/builds/human
+    python slm/evaluate.py qwen3.5-9b-r2-s1 --round 2      # twelve questions, round 2 base graph
+
+Round 1 (the default) scores six questions (S1, T1, T2, T3, B1, B2) on base/maine_base.nt.gz and
+writes results/metrics/. Round 2 computes the same six in the same way and adds S2, S3, T4, B3, B4
+and B5; it uses base/maine_base_r2.nt.gz and writes results/metrics_r2/ (work files in
+results/work_r2/), so nothing of round 1 is overwritten.
 
 The build's two files are copied to results/work/<builder>/<builder>/ and everything runs there,
 so nothing is written into builds/ or into the human worktree. Every expected value comes from
 loader/tdb_pfas.csv, build_pack/substance_crosswalk.csv and the base graph, never from a build.
-Output: results/metrics/<builder>.json. The definitions of the metrics are in results/RESULTS.md.
+Output: results/metrics/<builder>.json. The definitions of the metrics are in results/RESULTS.md
+(round 2: results/metrics_r2/<builder>.json and results/RESULTS_r2.md).
 """
 import argparse
 import csv
@@ -29,6 +36,7 @@ from common import BUILDS, ROOT  # noqa: E402
 
 RESULTS = os.path.join(ROOT, "results")
 BASE_NT = os.path.join(ROOT, "base", "maine_base.nt.gz")
+BASE_NT_R2 = os.path.join(ROOT, "base", "maine_base_r2.nt.gz")     # round 2: adds facilities, industries, streams
 TDB_CSV = os.path.join(ROOT, "loader", "tdb_pfas.csv")
 CROSSWALK = os.path.join(ROOT, "build_pack", "substance_crosswalk.csv")
 
@@ -53,6 +61,18 @@ TO_NG_PER_L = {UNIT + "NanoGM-PER-L": 1.0, UNIT + "MicroGM-PER-L": 1e3, UNIT + "
                UNIT + "PicoGM-PER-L": 1e-3}
 MAX_HOPS = 6
 G_BASE, G_COSO, G_EXT, G_TDB = "urn:g:base", "urn:g:contaminoso", "urn:g:extension", "urn:g:tdb"
+
+# Round 2 (competency_questions.md, the six added questions)
+KENNEBEC = "https://datacommons.org/browser/geoId/23011"
+KENNEBEC_COUNTY = "http://stko-kwg.geog.ucsb.edu/lod/resource/administrativeRegion.USA.23011"
+FRS = "http://w3id.org/fio/v1/epa-frs#"
+FIO = "http://w3id.org/fio/v1/fio#"
+NAICS = "http://w3id.org/fio/v1/naics#"
+NAICS_PAPER = NAICS + "NAICS-322"
+HYF = "https://www.opengis.net/def/schema/hy_features/hyf/"
+S2_CELL = "s2.level13"
+GAC = "Granular Activated Carbon"
+B3_MAX_HOPS = 12      # see results/RESULTS_r2.md: B3's own route is longer than MAX_HOPS
 
 
 def read_csv(path):
@@ -183,8 +203,8 @@ class Combined:
             self._csr[instance_only] = (np.cumsum(indptr), b)
         return self._csr[instance_only]
 
-    def bfs(self, starts, targets=None, stop="all", instance_only=False):
-        """Multi-source BFS up to MAX_HOPS. Returns the distance array (-1 = not reached).
+    def bfs(self, starts, targets=None, stop="all", instance_only=False, max_hops=None):
+        """Multi-source BFS up to MAX_HOPS (or max_hops). Returns the distance array (-1 = not reached).
 
         targets: list of sets of node ids. stop='all' ends once every set has been reached,
         stop='any' once one has.
@@ -203,7 +223,7 @@ class Combined:
             hit = [bool((dist[t] >= 0).any()) for t in tsets]
             return all(hit) if stop == "all" else any(hit)
 
-        for depth in range(1, MAX_HOPS + 1):
+        for depth in range(1, (max_hops or MAX_HOPS) + 1):
             if done():
                 break
             starts_, ends_ = indptr[frontier], indptr[frontier + 1]
@@ -315,6 +335,321 @@ def path_metrics(cg, exp_tdb, exp_base, rows, row_nodes, instance_only):
     out["B2"] = summarise(hops)
     out["B2"]["answer_names"] = names
     return out
+
+# ---------------- round 2: the six added questions (S2, S3, T4, B3, B4, B5) ----------------
+
+def short(iri):
+    return iri.rsplit("/", 1)[1].rsplit("#", 1)[-1]
+
+
+def tdb_expected_r2(rows):
+    """T4: processes whose reported GenX removal results are all at bench scale."""
+    scales = defaultdict(set)
+    for r in rows:
+        if r["form_of_contaminant"] == "GenX" and r["removal_raw"].strip():
+            scales[r["treatmentProcess"]].add(r["scale"])
+    return {"T4": sorted(p for p, sc in scales.items() if sc == {"Bench"}),
+            "T4_scales_per_process": {p: sorted(sc) for p, sc in sorted(scales.items())}}
+
+
+def base_expected_r2(store, rows, crosswalk):
+    """Expected values of S2, S3, B3, B4 and B5, from the base graph, the TDB rows and the crosswalk."""
+    pre = "PREFIX coso: <%s> PREFIX kwg: <%s> PREFIX fio: <%s> PREFIX frs: <%s> PREFIX hyf: <%s>\n" % (
+        COSO, KWG, FIO, FRS, HYF)
+    numeric = "?r coso:measurementValue ?v . FILTER(isNumeric(?v))"
+    pwsw = "?p coso:ofFeatureType <%sfeatureType.PWSW> ." % EGAD
+
+    def select(body, head="*"):
+        return list(store.query(pre + "SELECT %s WHERE { GRAPH <%s> { %s } }" % (head, G_BASE, body)))
+
+    def pairs(body, a, b):
+        return [(x[a].value, x[b].value) for x in select(body, "DISTINCT ?%s ?%s" % (a, b))]
+
+    iri_forms = defaultdict(set)
+    for r in crosswalk:
+        for i in r["sawgraph_substances"].split():
+            iri_forms[i].add(r["tdb_form"])
+    form_rows = defaultdict(list)
+    for r in rows:
+        form_rows[r["form_of_contaminant"]].append(r)
+
+    def sub_rows(sub):
+        return [r for form in iri_forms.get(sub, ()) for r in form_rows.get(form, [])]
+
+    def removes_90(r):
+        v = dec(r["removal_value"])
+        return r["scale"] == "Full" and r["removal_type"] == "Percent Removal" and v is not None and v >= 90
+
+    out = {}
+
+    # ---- S2: distinct substances detected in groundwater samples at sample points in a Kennebec town ----
+    in_kennebec = '?p kwg:sfWithin ?town . FILTER(STRSTARTS(STR(?town), "%s"))' % KENNEBEC
+    gw = "?s coso:sampleOfMaterialType <%ssampleMaterialType.GW> ." % EGAD
+    out["S2_substances"] = sorted(x["sub"].value for x in select(
+        in_kennebec + " ?obs coso:observedAtSamplePoint ?p ; coso:analyzedSample ?s ; coso:ofDSSToxSubstance ?sub ; "
+        "coso:hasResult ?r . " + gw + " " + numeric, "DISTINCT ?sub"))
+    # the same with the sample's own sample point (coso:fromSamplePoint), as a cross-check
+    out["S2_substances_via_fromSamplePoint"] = len(select(
+        in_kennebec + " ?s coso:fromSamplePoint ?p . " + gw + " ?obs coso:analyzedSample ?s ; "
+        "coso:ofDSSToxSubstance ?sub ; coso:hasResult ?r . " + numeric, "DISTINCT ?sub"))
+    out["kennebec_towns"] = sorted(x["town"].value for x in select(in_kennebec, "DISTINCT ?town"))
+
+    # ---- S3: EPA PFAS facilities in Kennebec County and their industries ----
+    fac = {x["f"].value: set() for x in select(
+        "?f a frs:EPA-PFAS-Facility ; kwg:sfWithin <%s> ." % KENNEBEC_COUNTY, "DISTINCT ?f")}
+    for f, i in pairs("?f a frs:EPA-PFAS-Facility ; kwg:sfWithin <%s> ; fio:ofIndustry ?i ." % KENNEBEC_COUNTY, "f", "i"):
+        if i.startswith(NAICS):
+            fac[f].add(i)
+    out["S3_facilities"] = {f: sorted(i) for f, i in sorted(fac.items())}
+
+    # ---- B3: surface-water detections downstream of paper manufacturing facilities ----
+    children = defaultdict(set)
+    for c, parent in pairs("?c fio:subcodeOf ?parent .", "c", "parent"):
+        children[parent].add(c)
+    paper_codes, stack = {NAICS_PAPER}, [NAICS_PAPER]         # NAICS 322 and every code below it
+    while stack:
+        for c in children.get(stack.pop(), ()):
+            if c not in paper_codes:
+                paper_codes.add(c)
+                stack.append(c)
+    paper_fac = sorted({f for f, i in pairs("?f a frs:FRS-Facility ; fio:ofIndustry ?i .", "f", "i") if i in paper_codes})
+    facilities = {x["f"].value for x in select("?f a frs:FRS-Facility .", "DISTINCT ?f")}
+    fac_cells, point_cells = defaultdict(set), defaultdict(set)
+    for n, c in pairs('?n kwg:sfWithin ?c . FILTER(CONTAINS(STR(?c), "%s"))' % S2_CELL, "n", "c"):
+        (fac_cells if n in facilities else point_cells)[n].add(c)
+    cell_paths, path_cells = defaultdict(set), defaultdict(set)
+    for fp, c in pairs("?fp kwg:sfCrosses ?c .", "fp", "c"):
+        cell_paths[c].add(fp)
+        path_cells[fp].add(c)
+    down = defaultdict(set)
+    for a, b in pairs("?a hyf:downstreamFlowPath ?b .", "a", "b"):
+        down[a].add(b)
+    start_cells = {c for f in paper_fac for c in fac_cells.get(f, ())}
+    start_paths = {fp for c in start_cells for fp in cell_paths.get(c, ())}
+    reach, stack = set(start_paths), list(start_paths)        # hyf:downstreamFlowPath, any number of times
+    while stack:
+        for d in down.get(stack.pop(), ()):
+            if d not in reach:
+                reach.add(d)
+                stack.append(d)
+    reach_cells = {c for fp in reach for c in path_cells.get(fp, ())}
+    points = {p for p, cells in point_cells.items() if cells & reach_cells}
+    sw = pairs("?s coso:sampleOfMaterialType <%ssampleMaterialType.SW> . ?obs coso:analyzedSample ?s ; "
+               "coso:observedAtSamplePoint ?p ; coso:ofDSSToxSubstance ?sub ; coso:hasResult ?r . %s" % (EGAD, numeric),
+               "p", "sub")
+    detected = sorted({sub for p, sub in sw if p in points})
+    out["B3"] = {
+        "paper_industry_codes": len(paper_codes), "paper_facilities": paper_fac,
+        "paper_facilities_with_s2_cell": sum(1 for f in paper_fac if fac_cells.get(f)),
+        "facility_cells": len(start_cells), "flow_paths_crossing_those_cells": len(start_paths),
+        "flow_paths_with_downstream": len(reach), "cells_crossed": len(reach_cells),
+        "sample_points_in_those_cells": len(points),
+        "sample_points_with_surface_water_detection": len({p for p, _ in sw if p in points}),
+        "substances_detected": detected,
+        "substances_with_tdb_rows": [s for s in detected if sub_rows(s)],
+        "answer_no_full_scale_study": [s for s in detected if not any(r["scale"] == "Full" for r in sub_rows(s))],
+    }
+
+    # ---- B4: the five substances with the most detected results at private wells ----
+    counts = sorted(((int(x["n"].value), int(x["no"].value), x["sub"].value) for x in select(
+        pwsw + " ?obs coso:observedAtSamplePoint ?p ; coso:ofDSSToxSubstance ?sub ; coso:hasResult ?r . " + numeric
+        + " } } GROUP BY ?sub #", "?sub (COUNT(DISTINCT ?r) AS ?n) (COUNT(DISTINCT ?obs) AS ?no)")),
+        key=lambda t: (-t[0], t[2]))
+    cut = counts[4][0] if len(counts) >= 5 else 0
+    top = [c for c in counts if c[0] >= cut] if len(counts) >= 5 else counts
+    b4 = []
+    for n, n_obs, sub in top:
+        vals = [dec(r["removal_value"]) for r in sub_rows(sub)
+                if r["treatmentProcess"] == GAC and r["scale"] == "Full" and r["removal_type"] == "Percent Removal"
+                and dec(r["removal_value"]) is not None]
+        b4.append({"substance": sub, "detected_results": n, "detected_observations": n_obs,
+                   "tdb_forms": sorted(iri_forms.get(sub, ())), "rows": len(vals),
+                   "values": [str(v) for v in sorted(set(vals))],
+                   "median": str(statistics.median(vals)) if vals else None})
+    out["B4"] = b4
+    out["B4_tie_at_rank_5"] = len(top) > 5
+    out["B4_counts_rank_1_to_8"] = [{"substance": short(sub), "detected_results": n} for n, _, sub in counts[:8]]
+
+    # ---- B5: the private well(s) with the most distinct detected substances ----
+    per_well = defaultdict(set)
+    for p, sub in pairs(pwsw + " ?obs coso:observedAtSamplePoint ?p ; coso:ofDSSToxSubstance ?sub ; coso:hasResult ?r . "
+                        + numeric, "p", "sub"):
+        per_well[p].add(sub)
+    most = max((len(v) for v in per_well.values()), default=0)
+    b5 = []
+    for well in sorted(p for p, v in per_well.items() if len(v) == most):
+        subs = sorted(per_well[well])
+        with_rows = [s for s in subs if sub_rows(s)]
+        procs, covered, none = None, defaultdict(int), []
+        for s in with_rows:                # a process must qualify for every one of them
+            ok = {r["treatmentProcess"] for r in sub_rows(s) if removes_90(r)}
+            procs = ok if procs is None else procs & ok
+            for p in ok:
+                covered[p] += 1
+            if not ok:
+                none.append(s)
+        b5.append({"well": well, "distinct_detected": len(subs), "substances": subs, "with_tdb_rows": with_rows,
+                   "processes": sorted(procs or []),
+                   # why the answer is what it is: how many of the substances each process qualifies for,
+                   # and the substances for which no process has a full-scale row at 90 % or more
+                   "substances_covered_per_process": dict(sorted(covered.items(), key=lambda kv: (-kv[1], kv[0]))),
+                   "substances_without_a_qualifying_process": none})
+    out["B5"] = b5
+    out["B5_private_wells_with_a_detection"] = len(per_well)
+
+    # names of the nodes above, from the base graph (skos:altLabel first: for substances it is the acronym)
+    import pyoxigraph as ox
+
+    def name(iri):
+        for prop in (SKOS + "altLabel", RDFS + "label"):
+            vals = sorted(q.object.value for q in store.quads_for_pattern(ox.NamedNode(iri), ox.NamedNode(prop), None,
+                                                                          ox.NamedNode(G_BASE)))
+            if vals:
+                return vals[0]
+        return None
+    mentioned = set(out["S2_substances"]) | set(detected) | {i["substance"] for i in b4} | set(fac) | set(paper_fac)
+    for item in b5:
+        mentioned |= set(item["substances"]) | {item["well"]}
+    for inds in fac.values():
+        mentioned |= inds
+    out["names"] = {short(i): name(i) for i in sorted(mentioned) if name(i)}
+    return out
+
+
+def path_metrics_r2(cg, exp_tdb, exp2, rows, row_nodes, instance_only):
+    """The six added questions, searched the same way as the first six (see path_metrics)."""
+    out = {}
+    forms_iris = exp_tdb["forms_iris"]
+    iri_forms = defaultdict(set)
+    for form, iris in forms_iris.items():
+        for i in iris:
+            iri_forms[i].add(form)
+    form_rows = defaultdict(list)
+    for r in rows:
+        form_rows[r["form_of_contaminant"]].append(r["row_id"])
+    by_number = defaultdict(set)
+    for i, d in cg.numeric:
+        by_number[d].add(i)
+
+    def ids(iris):
+        return {cg.iri(i) for i in iris} - {None}
+
+    def compound_starts(form):
+        return ids(forms_iris.get(form, [])) | cg.labelled_nodes(form)
+
+    def number_nodes(number):              # same node set as Combined.number_nodes, with an index
+        text = str(number)
+        return set(by_number.get(number, ())) | set(cg.literal_by_value.get(text, [])) | set(cg.labelled.get(text, []))
+
+    def row_targets(sub):
+        """Nodes made from the TDB rows of a substance's form(s), other than the substance itself (as B2)."""
+        t = set()
+        for form in iri_forms.get(sub, ()):
+            for rid in form_rows[form]:
+                for n in row_nodes.get(rid, []):
+                    t.add(cg.iri(n))
+        return t - {None, cg.iri(sub)}
+
+    def run(starts, answers, max_hops=None):
+        dist = cg.bfs(starts, [nodes for _, nodes in answers], "all", instance_only, max_hops=max_hops)
+        res = summarise([min_dist(dist, nodes) for _, nodes in answers])
+        res["start_nodes"] = len(starts)
+        res["answer_names"] = [name for name, _ in answers]
+        return res
+
+    # S2 control: Kennebec towns -> the substances detected in groundwater samples there
+    out["S2"] = run(ids(exp2["kennebec_towns"]), [(short(s), ids([s])) for s in exp2["S2_substances"]])
+    # S3 control: the Kennebec County node -> each EPA PFAS facility, and for each facility that has
+    # one, its industry (reached at any of the industry codes the facility is linked to)
+    fac = exp2["S3_facilities"]
+    answers = [(short(f), ids([f])) for f in fac]
+    answers += [("industry of " + short(f), ids(inds)) for f, inds in fac.items() if inds]
+    out["S3"] = run(ids([KENNEBEC_COUNTY]), answers)
+    out["S3"]["facility_answers"] = len(fac)
+    out["S3"]["industry_answers"] = len(answers) - len(fac)
+    # T4: GenX -> the processes whose reported GenX removal results are all at bench scale
+    out["T4"] = run(compound_starts("GenX"), [(p, cg.value_nodes(p)) for p in exp2["T4"]])
+    # B3: the paper manufacturing facilities -> for each substance detected in surface water downstream
+    # that has TDB rows, any node made from a row with its form (the B2 target). B3's own route
+    # (facility, cell, flow path, cell, sample point, observation, substance, row) is longer than
+    # MAX_HOPS, so the search is also run with B3_MAX_HOPS; and, as in B2, from each substance itself.
+    b3 = exp2["B3"]
+    starts = ids(b3["paper_facilities"])
+    subs = b3["substances_with_tdb_rows"]
+    targets = [row_targets(s) for s in subs]
+    for key, cap in (("B3", None), ("B3_%dhops" % B3_MAX_HOPS, B3_MAX_HOPS)):
+        dist = cg.bfs(starts, targets, "all", instance_only, max_hops=cap)
+        res = summarise([min_dist(dist, t) if t else None for t in targets])
+        res["start_nodes"] = len(starts)
+        res["answer_names"] = [short(s) for s in subs]
+        res["max_hops"] = cap or MAX_HOPS
+        out[key] = res
+    own = []
+    for s, t in zip(subs, targets):
+        start = cg.iri(s)
+        if start is None or not t:
+            own.append(None)
+            continue
+        own.append(min_dist(cg.bfs({start}, [t], "any", instance_only), t))
+    out["B3_from_substance"] = summarise(own)          # the B2 search, over B3's substances
+    out["B3_from_substance"]["answer_names"] = [short(s) for s in subs]
+    # B4: each of the five substances -> the removal values of its full-scale GAC rows (one search per substance)
+    hops, names = [], []
+    for item in exp2["B4"]:
+        start = ids([item["substance"]])
+        vals = [Decimal(v) for v in item["values"]]
+        if not vals:
+            continue
+        tsets = [number_nodes(v) for v in vals]
+        dist = cg.bfs(start, tsets, "all", instance_only)
+        hops += [min_dist(dist, t) for t in tsets]
+        names += ["%s: %s" % (short(item["substance"]), v) for v in vals]
+    out["B4"] = summarise(hops)
+    out["B4"]["answer_names"] = names
+    out["B4"]["substances_searched"] = sum(1 for item in exp2["B4"] if item["values"])
+    # B5: each well with the most distinct detected substances -> the processes that qualify for all of them
+    hops, names = [], []
+    for item in exp2["B5"]:
+        answers = [(p, cg.value_nodes(p)) for p in item["processes"]]
+        if not answers:
+            continue
+        dist = cg.bfs(ids([item["well"]]), [t for _, t in answers], "all", instance_only)
+        hops += [min_dist(dist, t) for _, t in answers]
+        names += ["%s: %s" % (short(item["well"]), p) for p, _ in answers]
+    out["B5"] = summarise(hops)
+    out["B5"]["answer_names"] = names
+    out["B5"]["wells"] = len(exp2["B5"])
+    return out
+
+
+def expected_summary_r2(exp2):
+    """The round 2 expected values as they go into the metrics file."""
+    b3 = exp2["B3"]
+    return {
+        "kennebec_towns": len(exp2["kennebec_towns"]),
+        "S2_distinct_substances": len(exp2["S2_substances"]),
+        "S2_distinct_substances_via_fromSamplePoint": exp2["S2_substances_via_fromSamplePoint"],
+        "S2_substances": [short(s) for s in exp2["S2_substances"]],
+        "S3_facilities": len(exp2["S3_facilities"]),
+        "S3_facilities_with_industry": sum(1 for v in exp2["S3_facilities"].values() if v),
+        "S3_distinct_industries": len({i for v in exp2["S3_facilities"].values() for i in v}),
+        "S3": {short(f): [short(i) for i in inds] for f, inds in exp2["S3_facilities"].items()},
+        "T4": exp2["T4"], "T4_scales_per_process": exp2["T4_scales_per_process"],
+        "B3": dict({k: v for k, v in b3.items() if isinstance(v, int)},
+                   paper_facilities=len(b3["paper_facilities"]),
+                   substances_detected=[short(s) for s in b3["substances_detected"]],
+                   substances_with_tdb_rows=[short(s) for s in b3["substances_with_tdb_rows"]],
+                   answer_no_full_scale_study=[short(s) for s in b3["answer_no_full_scale_study"]]),
+        "B4": [dict(item, substance=short(item["substance"])) for item in exp2["B4"]],
+        "B4_tie_at_rank_5": exp2["B4_tie_at_rank_5"], "B4_counts_rank_1_to_8": exp2["B4_counts_rank_1_to_8"],
+        "B5": [dict(item, well=short(item["well"]), substances=[short(s) for s in item["substances"]],
+                    with_tdb_rows=[short(s) for s in item["with_tdb_rows"]],
+                    substances_without_a_qualifying_process=[short(s) for s in item["substances_without_a_qualifying_process"]])
+               for item in exp2["B5"]],
+        "B5_private_wells_with_a_detection": exp2["B5_private_wells_with_a_detection"],
+        "B3_paper_facilities": [short(f) for f in b3["paper_facilities"]],
+        "names": exp2["names"],
+    }
 
 
 # ---------------- A. valid ----------------
@@ -580,11 +915,13 @@ def join_metric(rows, crosswalk, tdb, row_nodes):
 
 # ---------------- main ----------------
 
-def evaluate(builder, build_dir):
+def evaluate(builder, build_dir, round_no=1, work_root=None):
     from rdflib import Graph
     import pyoxigraph as ox
     t_start = time.time()
-    work = os.path.join(RESULTS, "work", builder, builder)
+    work_root = work_root or os.path.join(RESULTS, "work" if round_no == 1 else "work_r2")
+    base_nt = BASE_NT if round_no == 1 else BASE_NT_R2
+    work = os.path.join(work_root, builder, builder)
     os.makedirs(work, exist_ok=True)
     present = {}
     for name in ("extension.ttl", "mapping.json"):
@@ -595,6 +932,10 @@ def evaluate(builder, build_dir):
 
     m = {"builder": builder, "build_dir": build_dir, "evaluated": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
          "files_present": present}
+    if round_no != 1:
+        m["round"] = round_no
+        m["base_graph"] = base_nt
+        m["work_dir"] = work
     run_path = os.path.join(build_dir, "run.json")
     if os.path.exists(run_path):
         with open(run_path, encoding="utf-8") as f:
@@ -687,7 +1028,7 @@ def evaluate(builder, build_dir):
 
     # ---- C. traversable ----
     store = ox.Store()
-    with gzip.open(BASE_NT, "rb") as f:
+    with gzip.open(base_nt, "rb") as f:
         store.bulk_load(input=f, format=ox.RdfFormat.N_TRIPLES, to_graph=ox.NamedNode(G_BASE))
     for path in validate.ONTOLOGIES:
         store.bulk_load(path=path, format=ox.RdfFormat.TURTLE, to_graph=ox.NamedNode(G_COSO))
@@ -718,6 +1059,12 @@ def evaluate(builder, build_dir):
         "T1": exp_tdb["T1"], "T2_value": str(exp_tdb["T2_value"]), "T2_refs": exp_tdb["T2_refs"],
         "T3": exp_tdb["T3"], "B1": exp_tdb["B1"],
     }
+    if round_no == 2:
+        exp2 = base_expected_r2(store, rows, crosswalk)
+        exp2.update(tdb_expected_r2(rows))
+        C["paths"].update(path_metrics_r2(cg, exp_tdb, exp2, rows, row_nodes, instance_only=False))
+        C["paths_instance_only"].update(path_metrics_r2(cg, exp_tdb, exp2, rows, row_nodes, instance_only=True))
+        m["expected"].update(expected_summary_r2(exp2))
     m["seconds"] = round(time.time() - t_start, 1)
     return m
 
@@ -726,8 +1073,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("builder")
     ap.add_argument("--build-dir", default=None, help="default: builds/<builder>")
-    ap.add_argument("--out-dir", default=os.path.join(RESULTS, "metrics"))
+    ap.add_argument("--out-dir", default=None, help="default: results/metrics (round 1), results/metrics_r2 (round 2)")
+    ap.add_argument("--round", type=int, choices=(1, 2), default=1,
+                    help="2 = twelve questions on base/maine_base_r2.nt.gz")
+    ap.add_argument("--work-root", default=None, help="default: results/work (round 1), results/work_r2 (round 2)")
     args = ap.parse_args()
+    args.out_dir = args.out_dir or os.path.join(RESULTS, "metrics" if args.round == 1 else "metrics_r2")
     build_dir = os.path.abspath(args.build_dir or os.path.join(BUILDS, args.builder))
     if args.builder.startswith("qwen"):
         # A model build is scored only once its run has a final status (passed or failed_after_5).
@@ -739,7 +1090,7 @@ def main():
         if status is None:
             print(f"{args.builder}: run not finished (no final status in {run_path}); not evaluated")
             return
-    metrics = evaluate(args.builder, build_dir)
+    metrics = evaluate(args.builder, build_dir, round_no=args.round, work_root=args.work_root)
     os.makedirs(args.out_dir, exist_ok=True)
     out = os.path.join(args.out_dir, args.builder + ".json")
     with open(out, "w", encoding="utf-8") as f:

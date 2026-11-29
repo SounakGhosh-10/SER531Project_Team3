@@ -1,0 +1,415 @@
+"""
+Build results/RESULTS_r2.md from results/metrics_r2/*.json, results/metrics/*.json and builds/*/run.json.
+
+    python slm/make_results_r2.py
+
+Numbers only: the file reports the metrics and does not interpret them. Round 1's results/RESULTS.md
+and results/metrics/ are read, never written.
+"""
+import json
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import make_results as mr  # noqa: E402  (round 1 column definitions and formatting)
+from common import BUILDS, ROOT, SEEDS, SIZES  # noqa: E402
+
+RESULTS = os.path.join(ROOT, "results")
+METRICS_R1 = os.path.join(RESULTS, "metrics")
+METRICS_R2 = os.path.join(RESULTS, "metrics_r2")
+Q_FIRST = [(q, q) for q in ("S1", "T1", "T2", "T3", "B1", "B2")]
+Q_ADDED = [("S2", "S2"), ("S3", "S3"), ("T4", "T4"), ("B3", "B3"), ("B3_from_substance", "B3 from substance"),
+           ("B4", "B4"), ("B5", "B5")]
+CONTROLS = ("S1", "S2", "S3")
+get, fmt, agg, table = mr.get, mr.fmt, mr.agg, mr.table
+
+
+def load(folder, builder):
+    path = os.path.join(folder, builder + ".json")
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def run_info(builder):
+    path = os.path.join(BUILDS, builder, "run.json")
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def c_cols(questions, key):
+    cols = []
+    for q, label in questions:
+        cols.append((q + "_share", f"{label} reached", lambda m, q=q: get(m, "C_traversable", key, q, "share_reached")))
+        cols.append((q + "_hops", f"{label} median hops", lambda m, q=q: get(m, "C_traversable", key, q, "median_hops")))
+    return cols
+
+
+LABEL_COLS = [c for c in mr.C_COLS if c[0] in ("lbl_terms", "cmt_terms", "lbl_nodes", "join")]
+C_FIRST = c_cols(Q_FIRST, "paths") + LABEL_COLS
+C_ADDED = c_cols(Q_ADDED, "paths")
+C2_FIRST = c_cols(Q_FIRST, "paths_instance_only")
+C2_ADDED = c_cols(Q_ADDED, "paths_instance_only")
+GROUPS = [("A. Valid", mr.A_COLS), ("B. Accurate", mr.B_COLS),
+          ("C. LLM-traversable, the six questions of round 1 (all edges, as specified)", C_FIRST),
+          ("C. LLM-traversable, the six added questions (all edges, as specified)", C_ADDED),
+          ("C, supplementary: the six questions of round 1 without `rdf:type` edges and ontology triples", C2_FIRST),
+          ("C, supplementary: the six added questions without `rdf:type` edges and ontology triples", C2_ADDED)]
+C_GROUPS = GROUPS[2:]
+
+
+def ids(pattern):
+    return {s: [pattern.format(size=s, seed=seed) for seed in SEEDS] for s in SIZES}
+
+
+R2 = ids("qwen3.5-{size}-r2-s{seed}")
+R1 = ids("qwen3.5-{size}-s{seed}")
+
+
+def summary_rows(cols, by_size, metrics, suffix=""):
+    rows = []
+    for s in SIZES:
+        ms = [metrics.get(b) for b in by_size[s]]
+        if not any(ms):
+            rows.append((f"qwen3.5-{s}{suffix}", ["not evaluated"] * len(cols)))
+        else:
+            rows.append((f"qwen3.5-{s}{suffix}", [agg([c[2](m) if m else None for m in ms]) for c in cols]))
+    return rows
+
+
+def run_rows(cols, by_size, metrics):
+    return [(b, [fmt(c[2](metrics[b])) if metrics.get(b) else "not evaluated" for c in cols])
+            for s in SIZES for b in by_size[s]]
+
+
+def outcome(builder):
+    run = run_info(builder)
+    if not run:
+        return "not run"
+    st = run.get("final_status")
+    if st == "passed":
+        return f"passed, attempt {run.get('attempts_used')}"
+    if st == "failed_after_5":
+        return "failed after 5"
+    return "not finished"
+
+
+def failures(builders, metrics):
+    """Notable failures of some builds, with the log paths (same wording as round 1's make_results.py)."""
+    out = []
+    for b in builders:
+        run, m = run_info(b), metrics.get(b)
+        if run is None:
+            out.append(f"- `{b}`: no `run.json` (the build did not run or did not finish).")
+            continue
+        if run.get("final_status") is None:
+            out.append(f"- `{b}`: run not finished ({run.get('infrastructure_error', 'no final status')}). "
+                       f"Log: `builds/{b}/log/`.")
+            continue
+        notes = []
+        for a in run.get("attempts", []):
+            k = a["attempt"]
+            if a.get("finish_reason") == "length":
+                if (a.get("output_tokens") or 0) < run.get("max_tokens", 0):
+                    notes.append(f"attempt {k} was cut off by the {run.get('max_model_len')}-token context after "
+                                 f"{a.get('output_tokens')} output tokens (the prompt with history was "
+                                 f"{a.get('prompt_tokens')} tokens), so it did not get the full `max_tokens` of "
+                                 f"{run.get('max_tokens')}: `builds/{b}/log/attempt_{k}_thinking.txt`")
+                else:
+                    where = "while still thinking" if not a.get("answer_chars") else "in the answer"
+                    notes.append(f"attempt {k} hit `max_tokens` {where} ({a.get('output_tokens')} output tokens; "
+                                 f"answer {a.get('answer_chars')} chars, thinking {a.get('thinking_chars')} chars): "
+                                 f"`builds/{b}/log/attempt_{k}_response.txt`, `attempt_{k}_thinking.txt`")
+            if a.get("errors"):
+                first = a["errors"][0].replace("\n", " ").replace("|", "\\|")
+                first = first[:200] + ("…" if len(first) > 200 else "")
+                notes.append(f"attempt {k}: {len(a['errors'])} error(s), first: \"{first}\" "
+                             f"(`builds/{b}/log/attempt_{k}_feedback.txt`)")
+            status = (a.get("stages", {}).get("reason") or {}).get("status")
+            if status in ("timeout", "error", "inconsistent"):
+                notes.append(f"attempt {k}: HermiT status `{status}` (`builds/{b}/log/attempt_{k}_result.json`)")
+        head = f"- `{b}`: **{run['final_status']}** after {run.get('attempts_used')} attempt(s)"
+        if m and m.get("unloadable"):
+            missing = [n for n, ok in (m.get("files_present") or {}).items() if not ok]
+            head += "; final files do not load (B and C not scored)"
+            if missing:
+                head += "; the last attempt produced no " + " and no ".join(f"`{n}`" for n in missing)
+        if notes:
+            out.append(head + ":\n" + "\n".join("  - " + n for n in notes))
+        elif run["final_status"] != "passed":
+            out.append(head + ".")
+    return out or ["- No failed attempts: all three seeds passed on the first attempt."]
+
+
+def named(names, key):
+    n = names.get(key)
+    return f"{n} ({key})" if n else key
+
+
+def expected_section(metrics):
+    """The expected values of the added questions. They come from the base graph and the TDB rows, not from a build."""
+    files = [m for m in metrics.values() if m and get(m, "expected", "S2_distinct_substances") is not None]
+    if not files:
+        return ["No build that loads has been evaluated yet, so the expected values are not available.", ""]
+    e = files[0]["expected"]
+    keys = ("S2_substances", "S3", "T4", "B3", "B4", "B5", "kennebec_towns")
+    same = sum(1 for m in files if all(m["expected"].get(k) == e.get(k) for k in keys))
+    nm = e.get("names") or {}
+    L = [f"These values are computed from the base graph, `loader/tdb_pfas.csv` and the crosswalk. They do not depend "
+         f"on a build: they are identical in {same} of the {len(files)} metrics files of builds that load.", ""]
+    L += ["| Question | Expected value |", "|---|---|"]
+    L.append(f"| S2 | {e['S2_distinct_substances']} distinct substances, in {e['kennebec_towns']} Kennebec town nodes "
+             f"(the same count, {e['S2_distinct_substances_via_fromSamplePoint']}, when the sample point is taken "
+             f"from the sample's `coso:fromSamplePoint`) |")
+    L.append(f"| S3 | {e['S3_facilities']} facilities, {e['S3_facilities_with_industry']} of them with an industry "
+             f"({e['S3_distinct_industries']} distinct industry codes) |")
+    L.append("| T4 | " + ", ".join(e["T4"]) + ". Scales of the reported GenX results per process: "
+             + "; ".join(f"{p}: {', '.join(sc)}" for p, sc in e["T4_scales_per_process"].items()) + " |")
+    b3 = e["B3"]
+    L.append(f"| B3 | {b3['paper_facilities']} facilities under NAICS 322 ({b3['paper_facilities_with_s2_cell']} with an "
+             f"S2 cell, {b3['facility_cells']} cells); {b3['flow_paths_crossing_those_cells']} flow paths cross those "
+             f"cells, {b3['flow_paths_with_downstream']} with everything downstream; they cross {b3['cells_crossed']} "
+             f"cells holding {b3['sample_points_in_those_cells']} sample points, "
+             f"{b3['sample_points_with_surface_water_detection']} of them with a surface-water detection; "
+             f"{len(b3['substances_detected'])} substances detected, {len(b3['substances_with_tdb_rows'])} with TDB "
+             f"rows. With no Full-scale TDB row ({len(b3['answer_no_full_scale_study'])}): "
+             + ", ".join(named(nm, s) for s in b3["answer_no_full_scale_study"]) + " |")
+    L.append("| B4 | " + "; ".join(
+        f"{named(nm, i['substance'])}: {i['detected_results']} detected results, {i['rows']} rows, median "
+        f"{i['median'] if i['median'] is not None else 'none'}" for i in e["B4"])
+        + (". There is a tie at rank 5, so more than five substances are listed." if e.get("B4_tie_at_rank_5") else
+           ". No tie at rank 5.") + " |")
+    for w in e["B5"]:
+        top = list(w.get("substances_covered_per_process", {}).items())[:3]
+        L.append(f"| B5 | Well {named(nm, w['well'])}: {w['distinct_detected']} distinct detected substances, "
+                 f"{len(w['with_tdb_rows'])} with TDB rows. Processes that qualify for all of them: "
+                 + (", ".join(w["processes"]) if w["processes"] else "**none**")
+                 + f". {len(w.get('substances_without_a_qualifying_process', []))} of the "
+                 f"{len(w['with_tdb_rows'])} have no process with a Full-scale row at 90 % or more. "
+                 "Most substances covered by one process: " + ", ".join(f"{p} ({n})" for p, n in top) + " |")
+    L.append("")
+    return L
+
+
+def controls_line(metrics):
+    files = {b: m for b, m in metrics.items() if m and m.get("C_traversable")}
+    if not files:
+        return "Controls: no build that loads has been evaluated yet."
+    out = []
+    for q in CONTROLS:
+        vals = set()
+        for m in files.values():
+            for key in ("paths", "paths_instance_only"):
+                vals.add((key, get(m, "C_traversable", key, q, "answers"), get(m, "C_traversable", key, q, "share_reached"),
+                          get(m, "C_traversable", key, q, "median_hops")))
+        per_key = {k for k, *_ in vals}
+        ok = len(vals) == len(per_key)
+        one = sorted(vals)[0]
+        out.append(f"{q}: {'the same' if ok else '**NOT the same**'} in all {len(files)} builds that load"
+                   + (f" ({one[1]} answers, reached {fmt(one[2])}, median hops {fmt(one[3])})" if ok else ""))
+    return "Controls. " + "; ".join(out) + "."
+
+
+def b3_long_line(metrics):
+    files = {b: m for b, m in metrics.items() if m and m.get("C_traversable")}
+    diff = []
+    for b, m in files.items():
+        for key in ("paths", "paths_instance_only"):
+            a, c = get(m, "C_traversable", key, "B3"), get(m, "C_traversable", key, "B3_12hops")
+            if a and c and (a.get("hops") != c.get("hops")):
+                diff.append(f"`{b}` ({'all edges' if key == 'paths' else 'supplementary'}): reached "
+                            f"{fmt(a.get('share_reached'))} within 6 hops, {fmt(c.get('share_reached'))} within 12 "
+                            f"(median hops {fmt(c.get('median_hops'))})")
+    if not files:
+        return "B3 with a 12-hop limit: no build that loads has been evaluated yet."
+    if not diff:
+        return (f"B3 with a 12-hop limit gives the same hop counts as B3 with the 6-hop limit in all {len(files)} "
+                "builds that load, in both searches.")
+    return "B3 with a 12-hop limit differs from B3 with the 6-hop limit in: " + "; ".join(diff) + "."
+
+
+def compare_with_round1(m1_all, m2_all):
+    """Round 1 builds: are A, B and the first six questions the same in results/metrics/ and results/metrics_r2/?"""
+    cols = [c for c in mr.A_COLS if not c[0].startswith("oops")] + mr.B_COLS + C_FIRST + C2_FIRST
+    same, diffs, missing = 0, [], 0
+    for s in SIZES:
+        for b in R1[s]:
+            m1, m2 = m1_all.get(b), m2_all.get(b)
+            if not m1 or not m2:
+                missing += 1
+                continue
+            d = [f"{c[1]}: {fmt(c[2](m1))} in round 1, {fmt(c[2](m2))} now" for c in cols if c[2](m1) != c[2](m2)]
+            if d:
+                diffs.append(f"`{b}`: " + "; ".join(d))
+            else:
+                same += 1
+    return same, diffs, missing
+
+
+def oops_line(metrics, what):
+    have = [m for m in metrics.values() if m and get(m, "A_valid", "extension_parses")]
+    ok = [m for m in have if get(m, "A_valid", "oops", "status") == "ok"]
+    filled = [m for m in ok if get(m, "A_valid", "oops_filled")]
+    line = f"OOPS!, {what}: {len(ok)} of the {len(have)} builds with an `extension.ttl` that parses have a result"
+    if len(ok) < len(have):
+        line += (f"; for the other {len(have) - len(ok)} the service gave no answer "
+                 "(HTTP 503 from `oops.linkeddata.es` itself, from every node tried), so their OOPS! columns read `n/a`. "
+                 "Fill them in with `python slm/oops_fill.py results/metrics_r2` once the service answers")
+    if filled:
+        line += f"; {len(filled)} of the results were added after the evaluation by `slm/oops_fill.py`"
+    return line + "."
+
+
+def settings_line():
+    keys = ("model", "model_commit", "vllm_version", "dtype", "quantization", "thinking", "sampling", "max_tokens",
+            "max_model_len", "max_attempts", "validation_config", "tensor_parallel")
+    same, diff, n = 0, [], 0
+    for s in SIZES:
+        for b1, b2 in zip(R1[s], R2[s]):
+            r1, r2 = run_info(b1), run_info(b2)
+            if not r1 or not r2:
+                continue
+            n += 1
+            d = [k for k in keys if r1.get(k) != r2.get(k)]
+            gpu1 = sorted({g.split(",")[0] for g in r1.get("gpu", [])})
+            gpu2 = sorted({g.split(",")[0] for g in r2.get("gpu", [])})
+            if gpu1 != gpu2:
+                d.append("gpu")
+            if d:
+                diff.append(f"`{b2}`: {', '.join(d)}")
+            else:
+                same += 1
+    line = (f"Run settings recorded in `run.json` (model commit, vLLM version, dtype, quantization, thinking, sampling, "
+            f"`max_tokens`, context length, attempts, validation settings, tensor parallel, GPU model): identical to "
+            f"the round 1 run of the same model and seed for {same} of {n} round 2 runs")
+    return line + ("." if not diff else ". Differences: " + "; ".join(diff) + ".")
+
+
+def prompt_tokens(builder):
+    run = run_info(builder) or {}
+    return get(run, "prompt_text_tokens", "text_tokens")
+
+
+def main():
+    m2 = {b: load(METRICS_R2, b) for s in SIZES for b in R2[s] + R1[s]}
+    m1 = {b: load(METRICS_R1, b) for s in SIZES for b in R1[s]}
+    human = load(METRICS_R2, "human")
+    with open(os.path.join(RESULTS, "results_header_r2.md"), encoding="utf-8") as f:
+        header = f.read()
+    n_r2 = sum(1 for s in SIZES for b in R2[s] if m2.get(b))
+    n_r1 = sum(1 for s in SIZES for b in R1[s] if m2.get(b))
+    P = [header.rstrip("\n"), "",
+         f"_Generated {time.strftime('%Y-%m-%d %H:%M %Z')} by `slm/make_results_r2.py`. Round 2 builds evaluated: "
+         f"{n_r2} of 12. Round 1 builds evaluated on twelve questions: {n_r1} of 12. "
+         f"Human build (`human-build-v2`) evaluated: {'yes' if human else 'no'}._", ""]
+
+    if not human:
+        P += ["> **The round 2 human build has not been evaluated.** `origin/human-build-v2` did not contain "
+              "`builds/human/extension.ttl` and `mapping.json` when this file was generated. Once it does, run:",
+              ">", "> ```",
+              "> cd /scratch/$USER/SER531Project/SER531Project_Team3",
+              "> git fetch origin human-build-v2",
+              "> git worktree add /scratch/$USER/human-build-v2 origin/human-build-v2",
+              "> sbatch slm/jobs/evaluate_r2.sbatch human /scratch/$USER/human-build-v2/builds/human",
+              "> ```", ">",
+              "> The job writes `results/metrics_r2/human.json` and rebuilds this file with a `human` row.", ""]
+
+    # ---- loop outcomes ----
+    P += ["## Loop outcomes", "",
+          "| Model | Round | Seed 1 | Seed 2 | Seed 3 | Passed |", "|---|---|---|---|---|---:|"]
+    for s in SIZES:
+        for label, by in (("2 (twelve questions)", R2), ("1 (six questions)", R1)):
+            o = [outcome(b) for b in by[s]]
+            P.append(f"| Qwen3.5-{s.upper()} | {label} | " + " | ".join(o)
+                     + f" | {sum(1 for x in o if x.startswith('passed'))}/3 |")
+    P += [""]
+
+    # ---- round 2 summary ----
+    def human_row(cols):
+        return [("human (`human-build-v2`)", [fmt(c[2](human)) for c in cols])] if human else []
+
+    P += ["## Round 2 summary: one row per model size", "",
+          "Rows give the median of the three seeds, with the range in brackets when the seeds differ. Yes/no metrics "
+          "are counts of seeds. `[n=k]` means only k seeds had a value (the others did not load). The summary is one "
+          "table, split by metric group to keep it readable.", ""]
+    for title, cols in GROUPS:
+        P += [f"### {title}", "", table(cols, human_row(cols) + summary_rows(cols, R2, m2, " (round 2)")), ""]
+
+    P += ["## Round 2: every individual run", ""]
+    for title, cols in GROUPS:
+        P += [f"### {title}", "", table(cols, human_row(cols) + run_rows(cols, R2, m2)), ""]
+
+    # ---- round 1 builds on twelve questions ----
+    same, diffs, missing = compare_with_round1(m1, m2)
+    P += ["## Round 1 builds on twelve questions", "",
+          "The twelve round 1 builds (`builds/qwen3.5-<size>-s<seed>/`, built for six questions) scored with the round 2 "
+          "evaluation and the round 2 base graph. Nothing in the builds was changed. A and B do not depend on the "
+          "questions, so only C is shown; the round 1 values of A and B are in `results/RESULTS.md`.", "",
+          f"Check against `results/metrics/`: for {same} of the {12 - missing} round 1 builds evaluated here, every A "
+          "column (other than OOPS!), every B column and every column of the six round 1 questions has the same value "
+          "as in round 1" + ("." if not diffs else ". Differences:"), ""]
+    P += [f"- {d}" for d in diffs] + ([""] if diffs else [])
+    for title, cols in C_GROUPS:
+        P += [f"### {title}", "", table(cols, summary_rows(cols, R1, m2, " (round 1 build)") + run_rows(cols, R1, m2)), ""]
+
+    # ---- expected values, controls ----
+    P += ["## Expected values of the added questions", ""] + expected_section(m2)
+    P += [controls_line(dict(m2, human=human) if human else m2), "", b3_long_line(m2), ""]
+
+    # ---- failures ----
+    P += ["## Notable failures in round 2, by model", ""]
+    for s in SIZES:
+        P += [f"### Qwen3.5-{s.upper()}", ""] + failures(R2[s], m2) + [""]
+
+    # ---- run facts ----
+    P += ["## Run facts, round 2", "",
+          "| Builder | Status | Attempts | Output tokens (all attempts) | Generation seconds | Errors per attempt | Finish reasons |",
+          "|---|---|---:|---:|---:|---|---|"]
+    for s in SIZES:
+        for b in R2[s]:
+            run = run_info(b)
+            if not run:
+                P.append(f"| {b} | not run | | | | | |")
+                continue
+            at = run.get("attempts", [])
+            P.append("| {} | {} | {} | {} | {} | {} | {} |".format(
+                b, run.get("final_status") or "unfinished", len(at), sum(a.get("output_tokens") or 0 for a in at),
+                round(sum(a.get("generation_seconds") or 0 for a in at)),
+                ", ".join(str(len(a.get("errors", []))) for a in at), ", ".join(str(a.get("finish_reason")) for a in at)))
+    P += [""]
+
+    # ---- what changed ----
+    t1, t2 = prompt_tokens(R1["9b"][0]), prompt_tokens(R2["9b"][0])
+    P += ["## What changed from round 1", "",
+          "- **Build package.** `build_pack/competency_questions.md` lists twelve questions (S2, S3, T4, B3, B4 and B5 "
+          "are added, with their definitions); `build_pack/README.md` says \"twelve\" in two places. The other task "
+          "files, the system message, the closing instruction and the feedback template are the same. "
+          f"The prompt is {t2:,} tokens (round 1: {t1:,})." if t1 and t2 else
+          "- **Build package.** `build_pack/competency_questions.md` lists twelve questions.",
+          "- **Builder ids.** `qwen3.5-<size>-r2-s<seed>`, so the ontology IRI of a round 2 build is "
+          "`http://w3id.org/sawgraph-tdb/qwen3.5-<size>-r2-s<seed>`.",
+          "- " + settings_line(),
+          "- **Base graph.** `base/maine_base_r2.nt.gz` holds every triple of the round 1 file plus 481,321 triples for "
+          "Maine facilities, industry codes, flow paths, the S2 cells of sample points and county labels "
+          "(`base/README_r2.md`). All twelve questions are searched on it, for round 2 and round 1 builds alike.",
+          "- **Evaluation.** Six questions were added to `slm/evaluate.py` (`--round 2`). The six round 1 questions "
+          "are computed by the same code. Results go to `results/metrics_r2/`; `results/metrics/` and "
+          "`results/RESULTS.md` are as round 1 left them.",
+          "- " + oops_line({b: m2.get(b) for s in SIZES for b in R2[s]}, "round 2 builds"),
+          "- " + oops_line({b: m2.get(b) for s in SIZES for b in R1[s]}, "round 1 builds re-scored here")
+          + " Their round 1 OOPS! results are in `results/metrics/` and `results/RESULTS.md`.",
+          "- **Human build.** Round 1 had two separate human builds (`human-build`, `human-build-sairaj`). Round 2 has "
+          "one merged build on `human-build-v2`, which serves as the reference; see the note at the top for its status.",
+          ""]
+    out = os.path.join(RESULTS, "RESULTS_r2.md")
+    with open(out, "w", encoding="utf-8") as f:
+        f.write("\n".join(P) + "\n")
+    print("wrote", out)
+
+
+if __name__ == "__main__":
+    main()
