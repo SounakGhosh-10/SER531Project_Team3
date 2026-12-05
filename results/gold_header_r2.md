@@ -6,7 +6,7 @@ The human build on the `human-build-v2` branch (commit `39a55ce`) is the ground 
 - **Engine:** pyoxigraph 0.5.13 (`slm/run_queries.py`), one process per query. rdflib was not used.
 - **Query files:** read from the worktree of `human-build-v2` and never changed. `<ID>.json` records the SHA-256 of the text that was run.
 - **Files here:** `<ID>.csv` is the result set, `<ID>.json` the same with status, seconds and the kind and datatype of every term, `run.json` the summary of the first run. `proposed/` holds corrected or faster versions written by Claude (AI) for the owner of the query to check; each starts with a one-line reason.
-- **Jobs:** 3194057 (all twelve, 15 minutes per query), 3194184 (B2 to B5 again, two hours per query), 3195832 (`proposed/S3.rq` and `proposed/B5.rq`), 3195406 (`proposed/B3.rq`). Logs: `slm/jobs/logs/gold_r2_*.log`.
+- **Jobs:** 3194057 (all twelve, 15 minutes per query), 3194184 (B3, B4, B5 and B2 again, two hours per query), 3195406 (`proposed/B3.rq`; cancelled afterwards, while an earlier and slower form of `proposed/B5.rq` was running), 3195832 (`proposed/S3.rq` and `proposed/B5.rq`). An earlier form of `proposed/B5.rq` with two nested `NOT EXISTS` was cancelled after 58 minutes (3194389). Logs: `slm/jobs/logs/gold_r2_*.log`.
 - **Regenerate this file:** `python slm/gold_compare.py --write`.
 
 ## Agreement with the evaluator
@@ -28,6 +28,7 @@ The owner of S3 and of B5 should check the proposed files. `B5.csv` in this fold
 
 ## Notes on single questions
 
+- **S3** returns 94 rows: 90 pairs of facility and industry code, and 4 facilities that have no industry code in the graph (the industry is optional in the query). The evaluator lists the same 21 facilities and the same 90 pairs.
 - **T2** returns its one answer row twice (the PFOA substance has two nodes in SAWGraph, the acid and its anion, and the row links to both). The answer set has one row: 91 percent, reference number 2504.
 - **T3** returns 26 substance nodes for 15 TDB compounds, for the same reason. The comparison is by TDB compound.
 - **B4** returns each of the five substances twice, once per label of the substance (the TDB name and SAWGraph's name). The answer set has five rows.

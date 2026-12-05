@@ -15,6 +15,12 @@ Method B (rewritten gold queries): the queries in results/sparql_r2/<graph>/<ID>
 
 It writes results/sparql_r2/<graph>/<ID>.result.csv and results/vs_human_r2/<graph>.json.
 
+S1, S2 and S3 use no TDB term, so their gold queries are the same text for every build. They are
+kept once in results/sparql_r2/sawgraph_only/ (S1 and S2 copied unchanged from the human build, S3
+the proposed file) and run on one build with
+
+    python slm/exec_answers.py ported --graph qwen3.5-27b-r2-s1 --sawgraph-only
+
 One time limit for every query in both methods: TIMEOUT_S seconds, the limit the gold queries were
 first run with. A query that hits it, fails, or does not parse counts as no answer (an empty
 answer set). Scoring follows slm/answer_keys.json (slm/score_answers.py). Queries run several at
@@ -92,7 +98,9 @@ def cmd_answerer(args, store_dir, scorer):
 
 
 def cmd_ported(args, store_dir, scorer):
-    folder = os.path.join(PORTED, args.graph)
+    folder = os.path.join(PORTED, "sawgraph_only" if args.sawgraph_only else args.graph)
+    out_folder = os.path.join(folder, args.graph) if args.sawgraph_only else folder
+    os.makedirs(out_folder, exist_ok=True)
     meta_path = os.path.join(folder, "port.json")           # written by slm/port_query.py: label, method per question
     meta = json.load(open(meta_path, encoding="utf-8")) if os.path.exists(meta_path) else {}
     qids = [q for q in QUESTIONS if os.path.exists(os.path.join(folder, q + ".rq")) or q in meta]
@@ -101,7 +109,7 @@ def cmd_ported(args, store_dir, scorer):
         path = os.path.join(folder, qid + ".rq")
         text = open(path, encoding="utf-8").read() if os.path.exists(path) else None
         ex, score = execute_and_score(store_dir, qid, text, scorer, scorer.gold(qid), args.timeout,
-                                      os.path.join(folder, qid + ".result.csv"))
+                                      os.path.join(out_folder, qid + ".result.csv"))
         return qid, {**meta.get(qid, {}), "execution": ex, "score": score}
 
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
@@ -113,7 +121,7 @@ def cmd_ported(args, store_dir, scorer):
     os.makedirs(VS_HUMAN, exist_ok=True)
     out_path = os.path.join(VS_HUMAN, args.graph + ".json")
     doc = json.load(open(out_path, encoding="utf-8")) if os.path.exists(out_path) else {"builder": args.graph}
-    doc["B_rewritten_gold_queries"] = {"timeout_s": args.timeout, "questions": results}
+    doc["B_sawgraph_only_queries" if args.sawgraph_only else "B_rewritten_gold_queries"] = {"timeout_s": args.timeout, "questions": results}
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(doc, f, indent=1)
     if args.require_exact:
@@ -133,6 +141,8 @@ def main():
     ap.add_argument("--redo", action="store_true", help="answerer mode: score again runs that have a score")
     ap.add_argument("--require-exact", action="store_true",
                     help="ported mode: exit with code 3 unless every question is answered exactly (the human-to-human control)")
+    ap.add_argument("--sawgraph-only", action="store_true",
+                    help="ported mode: run S1-S3 from results/sparql_r2/sawgraph_only/ on this graph")
     ap.add_argument("--store-root", default=os.path.join("/tmp", os.environ.get("USER", "user") + "_kg"))
     args = ap.parse_args()
     work = os.path.join(ROOT, "results", "work_r2", args.graph, args.graph)

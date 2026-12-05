@@ -13,15 +13,22 @@
 # One time limit for every query: 900 s (slm/exec_answers.py).
 # Positive control of method B (exit code 3 unless every gold answer is reproduced):
 #   sbatch --export=ALL,REQUIRE_EXACT=1 slm/jobs/exec_answers.sbatch ported human
+# S1 to S3 (no TDB term, same query text for every build), once on one build:
+#   sbatch --export=ALL,SAWGRAPH_ONLY=1 slm/jobs/exec_answers.sbatch ported qwen3.5-27b-r2-s1
 REPO_DIR=/scratch/sghos104/SER531Project/SER531Project_Team3
 MODE=$1; shift
 cd "$REPO_DIR"
 source "$REPO_DIR/slm/jobs/local_venv.sh"
 export PYTHONUNBUFFERED=1
-echo "== $(date) host=$(hostname) job=$SLURM_JOB_ID mode=$MODE graphs=$*"
+# Each job builds its own copy of the graph store on the node (two jobs on one node must not share one)
+# and removes that copy when it ends.
+STORE=/tmp/${USER}_kg_${SLURM_JOB_ID}
+trap 'rm -rf "$STORE"' EXIT
+echo "== $(date) host=$(hostname) job=$SLURM_JOB_ID mode=$MODE graphs=$* store=$STORE"
 RC=0
 for G in "$@"; do
-  python slm/exec_answers.py "$MODE" --graph "$G" ${REQUIRE_EXACT:+--require-exact} || RC=$?
+  python slm/exec_answers.py "$MODE" --graph "$G" --store-root "$STORE" ${REQUIRE_EXACT:+--require-exact} ${SAWGRAPH_ONLY:+--sawgraph-only} || RC=$?
+  rm -rf "$STORE/$G"
 done
 echo "== $(date) exit $RC"
 exit $RC
