@@ -1,0 +1,446 @@
+The user wants a SPARQL query that answers the question: "Which PFAS detected in surface water downstream of a paper manufacturing facility have no full-scale treatability study in the TDB?"
+
+Let me break down the requirements:
+
+1. **PFAS detected in surface water** - Need to find substances that were detected (have numeric measurementValue) in surface water samples (sampleOfMaterialType = me_egad:sampleMaterialType.SW)
+
+2. **Downstream of a paper manufacturing facility** - This is complex:
+   - A facility is a paper manufacturing facility if its industry is NAICS code 322 or below it (fio:subcodeOf chain)
+   - Downstream means: facility is in an S2 cell (kwg-ont:sfWithin), a stream flow path crosses that cell (kwg-ont:sfCrosses), and the sample point lies in a cell crossed by that flow path or any flow path downstream of it (hyf:downstreamFlowPath, followed any number of times)
+
+3. **No full-scale treatability study in the TDB** - The substance has no TDB row with scale "Full"
+
+Let me construct the query step by step:
+
+1. First, find paper manufacturing facilities:
+   - Facilities with fio:ofIndustry linking to a NAICS code
+   - That NAICS code is 322 or has a fio:subcodeOf chain leading to 322
+
+2. Find S2 cells containing those facilities (kwg-ont:sfWithin)
+
+3. Find stream flow paths that cross those cells (kwg-ont:sfCrosses)
+
+4. Find cells crossed by those flow paths or downstream flow paths (hyf:downstreamFlowPath*)
+
+5. Find sample points in those cells (kwg-ont:sfWithin)
+
+6. Find surface water samples from those sample points (coso:sampleOfMaterialType me_egad:sampleMaterialType.SW)
+
+7. Find observations of those samples with detected results (coso:measurementValue is a number, not "non-detect" or "non-quantified")
+
+8. Get the substances from those observations (coso:ofDSSToxSubstance)
+
+9. Filter out substances that have any full-scale TDB study (ext:hasScale data:scale.Full)
+
+Let me write the query:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1/data#>
+
+SELECT DISTINCT ?substance
+WHERE {
+  # Find paper manufacturing facilities
+  ?facility fio:ofIndustry ?industry .
+  ?industry fio:subcodeOf* naics:322 .
+  
+  # Facility is in an S2 cell
+  ?facility kwg-ont:sfWithin ?facilityCell .
+  
+  # Stream flow path crosses that cell
+  ?flowPath kwg-ont:sfCrosses ?facilityCell .
+  
+  # Sample point is in a cell crossed by that flow path or downstream
+  ?samplePoint kwg-ont:sfWithin ?sampleCell .
+  ?flowPath hyf:downstreamFlowPath* ?downstreamFlowPath .
+  ?downstreamFlowPath kwg-ont:sfCrosses ?sampleCell .
+  
+  # Surface water sample from that sample point
+  ?sample coso:fromSamplePoint ?samplePoint .
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW .
+  
+  # Observation of that sample with detected result
+  ?observation coso:analyzedSample ?sample .
+  ?observation coso:hasResult ?result .
+  ?result coso:measurementValue ?value .
+  FILTER(isNumeric(?value))
+  
+  # Get the substance
+  ?observation coso:ofDSSToxSubstance ?substance .
+  
+  # Exclude substances with full-scale TDB studies
+  FILTER NOT EXISTS {
+    ?tdbResult coso:ofDSSToxSubstance ?substance .
+    ?tdbResult ext:hasScale data:scale.Full .
+  }
+}
+```
+
+I need to reconsider the NAICS code structure. The definition says "NAICS code 322 or a code below it (fio:subcodeOf, followed upwards)". This means I need to find industries where 322 is an ancestor in the subcode hierarchy. So the query should check if the industry has 322 as a subcode ancestor, not if it's a subcode of 322.
+
+```sparql
+?industry fio:subcodeOf* naics:322 .
+```
+
+This should work - it follows the subcodeOf property zero or more times to reach naics:322, meaning the industry is either 322 itself or a subcode of 322.
+
+I also need to ensure the facility is actually a facility entity. Looking at the SAWGraph example, facilities should have a type like frs:EPA-PFAS-Facility or similar.
+
+For the downstream relationship, the definition states: "The sample point lies in a cell crossed by that flow path or by any flow path downstream of it (hyf:downstreamFlowPath, followed any number of times)." So I need to trace from the facility's cell, find flow paths crossing it, then follow downstreamFlowPath* to get all downstream paths, and find cells crossed by any of those paths.
+
+Let me refine the query structure:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1/data#>
+
+SELECT DISTINCT ?substance
+WHERE {
+  # Find paper manufacturing facilities
+  ?facility fio:ofIndustry ?industry .
+  ?industry fio:subcodeOf* naics:322 .
+  
+  # Facility is in an S2 cell
+  ?facility kwg-ont:sfWithin ?facilityCell .
+  
+  # Stream flow path crosses that cell
+  ?flowPath kwg-ont:sfCrosses ?facilityCell .
+  
+  # Follow downstream flow paths (zero or more times)
+  ?flowPath hyf:downstreamFlowPath* ?downstreamFlowPath .
+  
+  # Sample point is in a cell crossed by a downstream flow path
+  ?downstreamFlowPath kwg-ont:sfCrosses ?sampleCell .
+  ?samplePoint kwg-ont:sfWithin ?sampleCell .
+  
+  # Surface water sample from that sample point
+  ?sample coso:fromSamplePoint ?samplePoint .
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW .
+  
+  # Observation of that sample with detected result
+  ?observation coso:analyzedSample ?sample .
+  ?observation coso:hasResult ?result .
+  ?result coso:measurementValue ?value .
+  FILTER(isNumeric(?value))
+  
+  # Get the substance
+  ?observation coso:ofDSSToxSubstance ?substance .
+  
+  # Exclude substances with full-scale TDB studies
+  FILTER NOT EXISTS {
+    ?tdbResult coso:ofDSSToxSubstance ?substance .
+    ?tdbResult ext:hasScale data:scale.Full .
+  }
+}
+```
+
+I'm noticing the facility type requirement - the definition mentions "a facility of type frs:EPA-PFAS-Facility" for S3, but B3 just says "a paper manufacturing facility". I should check if I need to filter by facility type or if any facility with the right industry qualifies.
+
+Looking at the definitions more carefully, B3 defines a paper manufacturing facility as "a facility whose industry is NAICS code 322 or a code below it". It doesn't specify a particular facility type, so I'll work with any facility that has the industry connection.
+
+The facilityCell should be an S2 cell - the definition mentions "level-13 cell" specifically, so I should verify the cell has the right type or level.
+
+For the downstream relationship, I need to trace from the facility's cell through flow paths that cross it, then follow downstreamFlowPath* to find all downstream paths, and finally find cells crossed by those downstream paths where sample points exist.
+
+I should also verify the TDB exclusion logic - substances with any full-scale study should be filtered out, which my FILTER NOT EXISTS clause handles.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1/data#>
+
+SELECT DISTINCT ?substance
+WHERE {
+  # Find paper manufacturing facilities (industry is NAICS 322 or below)
+  ?facility fio:ofIndustry ?industry .
+  ?industry fio:subcodeOf* naics:322 .
+  
+  # Facility is in an S2 cell
+  ?facility kwg-ont:sfWithin ?facilityCell .
+  
+  # Stream flow path crosses that cell
+  ?flowPath kwg-ont:sfCrosses ?facilityCell .
+  
+  # Follow downstream flow paths (zero or more times)
+  ?flowPath hyf:downstreamFlowPath* ?downstreamFlowPath .
+  
+  # Sample point is in a cell crossed by a downstream flow path
+  ?downstreamFlowPath kwg-ont:sfCrosses ?sampleCell .
+  ?samplePoint kwg-ont:sfWithin ?sampleCell .
+  
+  # Surface water sample from that sample point
+  ?sample coso:fromSamplePoint ?samplePoint .
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW .
+  
+  # Observation of that sample with detected result
+  ?observation coso:analyzedSample ?sample .
+  ?observation coso:hasResult ?result .
+  ?result coso:measurementValue ?value .
+  FILTER(isNumeric(?value))
+  
+  # Get the substance
+  ?observation coso:ofDSSToxSubstance ?substance .
+  
+  # Exclude substances with full-scale TDB studies
+  FILTER NOT EXISTS {
+    ?tdbResult coso:ofDSSToxSubstance ?substance .
+    ?tdbResult ext:hasScale data:scale.Full .
+  }
+}
+```
+
+I need to verify the facility type requirement. The S3 definition specifies "a facility of type frs:EPA-PFAS-Facility", but B3 only mentions "a paper manufacturing facility" without that type constraint. Since B3 doesn't explicitly require the EPA-PFAS-Facility type, I should use any facility with the correct industry classification rather than adding that filter.
+
+For the NAICS hierarchy, I need to clarify the direction of fio:subcodeOf. If industry X has fio:subcodeOf Y, then X is a subcode of Y. So to find all industries under 322, I should traverse fio:subcodeOf* from the industry to reach naics:322, meaning the industry is either 322 itself or a descendant in the hierarchy.
+
+Looking at the definition again: "NAICS code 322 or a code below it (fio:subcodeOf, followed upwards)" - the "followed upwards" suggests moving from the specific code toward the parent, which means I need to check if the industry can reach 322 by following fio:subcodeOf links.
+
+So the pattern should be:
+```sparql
+?industry fio:subcodeOf* naics:322 .
+```
+
+This captures industries that are 322 itself or any subcode that eventually links to 322 through the subcodeOf relationship.
+
+I should also verify the facility type - the S3 definition specifies `frs:EPA-PFAS-Facility`, but B3 just says "a paper manufacturing facility" without that type constraint. I'll keep the query flexible and not add a type filter unless the data structure requires it.
+
+For the downstream relationship, the definition mentions "hyf:downstreamFlowPath, followed any number of times", which suggests using the transitive property operator (*).
+
+I need to verify the S2 cell type - the definition specifies "level-13 cell", so I should confirm the cell has the appropriate type or level indicator.
+
+Looking at the SAWGraph example, the cell IRI is `<http://stko-kwg.geog.ucsb.edu/lod/resource/s2.level13.5526640376053497856>`, which includes "level13" in the identifier. I'll rely on the IRI pattern rather than adding explicit type filters.
+
+For the TDB exclusion logic, I need to ensure substances with any full-scale study are filtered out. The definition states "the substance has no such row with scale 'Full'", and substances without any TDB rows should also be included. My FILTER NOT EXISTS clause handles both cases correctly - it excludes substances that have at least one full-scale TDB result while including those with no TDB data at all.
+
+Now I'll construct the complete query with all necessary prefixes and the filtering logic.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1/data#>
+
+SELECT DISTINCT ?substance
+WHERE {
+  # Find paper manufacturing facilities (industry is NAICS 322 or below)
+  ?facility fio:ofIndustry ?industry .
+  ?industry fio:subcodeOf* naics:322 .
+  
+  # Facility is in an S2 cell
+  ?facility kwg-ont:sfWithin ?facilityCell .
+  
+  # Stream flow path crosses that cell
+  ?flowPath kwg-ont:sfCrosses ?facilityCell .
+  
+  # Follow downstream flow paths (zero or more times)
+  ?flowPath hyf:downstreamFlowPath* ?downstreamFlowPath .
+  
+  # Sample point is in a cell crossed by a downstream flow path
+  ?downstreamFlowPath kwg-ont:sfCrosses ?sampleCell .
+  ?samplePoint kwg-ont:sfWithin ?sampleCell .
+  
+  # Surface water sample from that sample point
+  ?sample coso:fromSamplePoint ?samplePoint .
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW .
+  
+  # Observation of that sample with detected result
+  ?observation coso:analyzedSample ?sample .
+  ?observation coso:hasResult ?result .
+  ?result coso:measurementValue ?value .
+  FILTER(isNumeric(?value))
+  
+  # Get the substance
+  ?observation coso:ofDSSToxSubstance ?substance .
+  
+  # Exclude substances with full-scale TDB studies
+  FILTER NOT EXISTS {
+    ?tdbResult coso:ofDSSToxSubstance ?substance .
+    ?tdbResult ext:hasScale data:scale.Full .
+  }
+}
+```
+
+I'm verifying the logic here. The query identifies paper manufacturing facilities by their NAICS industry code, traces the water flow downstream from those facilities, then finds surface water samples in those downstream areas. It filters for numeric measurements and excludes any substances that already have full-scale treatment data in the TDB.
+
+The facility type constraint needs attention though. While S3 specifically requires `frs:EPA-PFAS-Facility`, B3's definition of a paper manufacturing facility doesn't explicitly mandate this type. I should check whether the facility type filter is necessary or if the industry classification alone suffices for this query.
+
+Looking at the available data structure, facilities appear to be identified through their industry codes rather than a specific type predicate. The `fio:ofIndustry` relationship should be sufficient to identify paper manufacturing facilities without requiring an additional type constraint.
+
+For the facilityCell variable, I need to ensure it represents an S2 cell. The SAWGraph example shows cells with IRIs like `<http://stko-kwg.geog.ucsb.edu/lod/resource/s2.level13.5526640376053497856>`, which includes the "level13" designation. I should add a filter to verify the cell has the appropriate S2 level-13 structure, though the exact predicate for this isn't immediately clear from the available schema.
+
+Given the uncertainty around the cell type predicate, I'll rely on the IRI pattern matching instead. The query structure should work as-is since the facility's spatial relationship to the cell is already established through `kwg-ont:sfWithin`.
+
+Now I need to verify the facility type requirement. The S3 definition specifies `frs:EPA-PFAS-Facility`, but B3 only mentions "a paper manufacturing facility" without that type constraint. Since B3 doesn't explicitly require the EPA-PFAS-Facility type, I should keep the query focused on the industry classification rather than adding an unnecessary type filter.
+
+The facility should be identifiable through its `fio:ofIndustry` relationship, which connects to the NAICS industry codes. This approach aligns with how the SAWGraph data appears to structure facility information.
+
+For the downstream relationship, the definition specifies following `hyf:downstreamFlowPath` any number of times, which the `*` operator handles correctly. The query traces from the facility's cell through flow paths that cross it, then follows downstream paths to find sample cells, which matches the definition's requirements.
+
+I'm confident the query structure is sound. The facilityCell will be properly constrained through the spatial relationships, and the industry filtering correctly identifies paper manufacturing facilities using the NAICS hierarchy.
+
+The query should return distinct substances detected in surface water downstream of paper manufacturing facilities, excluding those with full-scale TDB studies. This matches the requirements.
+
+I'll finalize the query now, ensuring all prefixes are properly declared and the logic flows correctly through the facility, cell, flow path, and sample relationships.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1/data#>
+
+SELECT DISTINCT ?substance
+WHERE {
+  # Find paper manufacturing facilities (industry is NAICS 322 or below)
+  ?facility fio:ofIndustry ?industry .
+  ?industry fio:subcodeOf* naics:322 .
+  
+  # Facility is in an S2 cell
+  ?facility kwg-ont:sfWithin ?facilityCell .
+  
+  # Stream flow path crosses that cell
+  ?flowPath kwg-ont:sfCrosses ?facilityCell .
+  
+  # Follow downstream flow paths (zero or more times)
+  ?flowPath hyf:downstreamFlowPath* ?downstreamFlowPath .
+  
+  # Sample point is in a cell crossed by a downstream flow path
+  ?downstreamFlowPath kwg-ont:sfCrosses ?sampleCell .
+  ?samplePoint kwg-ont:sfWithin ?sampleCell .
+  
+  # Surface water sample from that sample point
+  ?sample coso:fromSamplePoint ?samplePoint .
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW .
+  
+  # Observation of that sample with detected result
+  ?observation coso:analyzedSample ?sample .
+  ?observation coso:hasResult ?result .
+  ?result coso:measurementValue ?value .
+  FILTER(isNumeric(?value))
+  
+  # Get the substance
+  ?observation coso:ofDSSToxSubstance ?substance .
+  
+  # Exclude substances with full-scale TDB studies
+  FILTER NOT EXISTS {
+    ?tdbResult coso:ofDSSToxSubstance ?substance .
+    ?tdbResult ext:hasScale data:scale.Full .
+  }
+}
+```
+
+This query identifies paper manufacturing facilities by their NAICS industry code, traces water flow downstream from those facilities, finds surface water samples in those downstream areas, retrieves detected substances from those samples, and filters out any substances that already have full-scale treatment data in the TDB.

@@ -1,0 +1,396 @@
+The user wants a SPARQL query to answer a specific question about PFAS treatment processes.
+
+**Question:**
+B1: For private drinking-water wells in Cumberland County with a PFOS result above the federal limit, which treatment processes have a full-scale study reporting at least 90% PFOS removal?
+
+**Breakdown of the requirements:**
+
+1.  **Identify Private Drinking-Water Wells in Cumberland County:**
+    *   Sample point feature type: `me_egad:featureType.PWSW` (PRIVATE WATER SUPPLY WELL).
+    *   Location: Cumberland County. The definition says "the sample point is `kwg-ont:sfWithin` a town whose Data Commons geoId starts with `23005`".
+    *   Looking at the SAWGraph example: `me_egad_data:d.egad.samplePoint.102942` has `kwg-ont:sfWithin <https://datacommons.org/browser/geoId/2300528240>`.
+    *   I need to filter sample points where `kwg-ont:sfWithin` points to a resource whose URI ends with a geoId starting with "23005". Or I can check the URI directly. The definition says "town whose Data Commons geoId starts with 23005". In the example, the URI is `https://datacommons.org/browser/geoId/2300528240`. So I need to check if the URI contains `geoId/23005`.
+    *   Actually, usually in these tasks, I should look for the specific pattern. The definition says "starts with 23005". The URI is `.../geoId/23005...`. I can use a regex or string matching on the URI or the `dcterms:identifier` if available. The example shows `dcterms:identifier "102942"` for the sample point, but the `sfWithin` object is a Data Commons URI.
+    *   Let's check the definition again: "the sample point is `kwg-ont:sfWithin` a town whose Data Commons geoId starts with `23005`".
+    *   In the example: `kwg-ont:sfWithin <https://datacommons.org/browser/geoId/2300528240>`.
+    *   I can filter the object of `kwg-ont:sfWithin` using a regex on the URI string or check if it contains `23005`.
+    *   Wait, the definition says "town whose Data Commons geoId starts with 23005". The URI provided is `https://datacommons.org/browser/geoId/2300528240`. The geoId part is `2300528240`. It starts with `23005`.
+    *   So I need to find sample points (`?samplePoint`) such that `?samplePoint kwg-ont:sfWithin ?town` AND `STR(?town)` contains "23005". Or specifically starts with that prefix in the geoId section. A simple `CONTAINS(STR(?town), "23005")` might be risky if other counties have similar patterns, but given Maine FIPS is 23, 23005 is specific to Cumberland.
+    *   Also need to ensure it's a private well: `?samplePoint coso:ofFeatureType me_egad:featureType.PWSW` or `?samplePoint me_egad:samplePointType me_egad:featureType.PWSW`. The example shows `coso:ofFeatureType me_egad:featureType.PWSW` and `me_egad:samplePointType me_egad:featureType.PWSW`. I'll use `coso:ofFeatureType`.
+
+2.  **Identify PFOS results above the federal limit:**
+    *   Substance: PFOS is `dsstox:DTXSID3031864`.
+    *   Result: `coso:hasResult` from an observation `coso:ofDSSToxSubstance dsstox:DTXSID3031864`.
+    *   Value: `coso:measurementValue`.
+    *   Unit: `coso:measurementUnit`. The definition says "Most are `unit:NanoGM-PER-L`". Federal limit is 4.0 ng/L.
+    *   Condition: Value > 4.0.
+    *   Note: "Detected" means `coso:measurementValue` is a number.
+    *   I need to link the sample point to the result.
+    *   Path: `?samplePoint` -> `coso:samplePoint` (in sample) -> `coso:analyzedSample` (in observation) -> `coso:hasResult` (in observation) -> `?result`.
+    *   Or simpler: `?observation coso:observedAtSamplePoint ?samplePoint`.
+    *   Then `?observation coso:hasResult ?result`.
+    *   Then `?result coso:measurementValue ?value`.
+    *   Then `?observation coso:ofDSSToxSubstance dsstox:DTXSID3031864`.
+    *   Check `?value > 4.0`.
+    *   Check unit is `unit:NanoGM-PER-L` (or compatible). The definition says "Results carry their unit in `coso:measurementUnit`. Most are `unit:NanoGM-PER-L`." I should probably filter for this unit to be safe, or assume it's the standard for the limit comparison. Given the specific definition "Federal limit: EPA's maximum contaminant level for PFOS, 4.0 ng/L", I should ensure the unit matches ng/L. `unit:NanoGM-PER-L` is ng/L.
+
+3.  **Identify Treatment Processes:**
+    *   From the TDB side (extension ontology).
+    *   Need to find `ext:TreatabilityResult` rows.
+    *   Substance: PFOS (`dsstox:DTXSID3031864`).
+    *   Scale: "Full" (`ext:Full`).
+    *   Removal: `ext:removalValue >= 90` AND `ext:removalType` is "Percent Removal".
+    *   Note on qualifier: "A `>` in `removal_qualifier` means the true value is higher than `removal_value`." So if value is 90, it meets the criteria. If value is 85 with qualifier `>`, it might mean >85, but we need "at least 90%". If value is 90 and qualifier is `>`, it is definitely >= 90. If value is 90 and no qualifier, it is >= 90. If value is 85 and qualifier is `>`, it is not guaranteed >= 90. So strict check: `?removalValue >= 90`.
+    *   Wait, definition says: "At least 90% removal: `removal_value` is 90 or more... A `>` in `removal_qualifier` means the true value is higher than `removal_value`."
+    *   So if `removal_value` is 90, it counts. If it's 95, it counts.
+    *   What if `removal_value` is 85 and `removal_qualifier` is `>`? That means >85. It could be 86, which is <90. So we cannot count that. We need `removal_value >= 90`.
+    *   The query asks for "which treatment processes".
+    *   I need to join the SAWGraph findings (PFOS > 4.0 ng/L in Cumberland private wells) with the TDB findings (PFOS removal >= 90% full scale).
+    *   Wait, the question phrasing: "For private drinking-water wells in Cumberland County with a PFOS result above the federal limit, which treatment processes have a full-scale study reporting at least 90% PFOS removal?"
+    *   This implies:
+        1.  There exists at least one private well in Cumberland County with PFOS > 4.0 ng/L. (This is a filter on the context, but since the question asks "which treatment processes", it implies we are looking for processes that treat PFOS effectively, given the context that such wells exist).
+        2.  Actually, usually in these "For X, which Y" questions, it means "Find Y such that Y applies to the situation described in X". However, since the TDB data is independent of the specific wells (it's general treatability data), the condition "For private drinking-water wells..." acts as a filter to ensure we are talking about a relevant scenario, OR it implies we only return processes if such wells exist.
+        3.  Given the structure of these benchmarks (often from a specific dataset), usually, it means: "Find the treatment processes that have full-scale studies with >= 90% removal for PFOS, GIVEN that there are wells in Cumberland with high PFOS."
+        4.  Effectively, I need to confirm the existence of the wells (FILTER EXISTS) and then list the processes. Or simply list the processes that meet the TDB criteria, because the "For..." part establishes the context of the problem (i.e., we care about PFOS in these wells).
+        5.  However, if I just query the TDB for PFOS removal, I get the processes. Does the existence of the wells matter for the *list* of processes? No, the processes are independent. But standard SPARQL practice for "For X, find Y" where X is a condition on the data often implies `FILTER EXISTS` for X.
+        6.  Let's check the logic: "For [wells with high PFOS], which [processes] have [study]?"
+        7.  If no such wells exist, the answer might be empty. If they exist, the answer is the processes.
+        8.  I will include a subquery or filter to ensure there is at least one well meeting the criteria. This makes the query robust.
+        9.  Actually, looking at the TDB rows provided in the prompt:
+            *   Row 1: PFDA, Full, -33.0. (Not PFOS)
+            *   Row 2: PFBA, Bench. (Not PFOS, Not Full)
+            *   Row 3: PFPrS, Pilot. (Not PFOS, Not Full)
+            *   There are no PFOS rows in the provided *example* TDB data. However, the prompt says "The graph is one default graph with two parts... 2. The PFAS rows of EPA's Drinking Water Treatability Database (TDB)... Three loaded rows are shown after it." This implies the *actual* graph contains more rows than the three shown. The three shown are just examples of how the data looks. I must write the query assuming the full graph exists.
+            *   So I need to query for `dsstox:DTXSID3031864` (PFOS) in the TDB part.
+
+4.  **Connecting SAWGraph and TDB:**
+    *   The link is the Substance. SAWGraph uses `dsstox:DTXSID3031864` for PFOS. TDB rows use `coso:ofDSSToxSubstance` (from `ns1` in the example, which is `coso`) to link to DSSTox substances.
+    *   In the TDB example rows: `ns1:ofDSSToxSubstance dsstox:DTXSID3031860`.
+    *   So I can join on `dsstox:DTXSID3031864`.
+
+5.  **Query Construction:**
+
+    *   **Step 1: Identify Cumberland Private Wells with High PFOS.**
+        *   `?obs coso:observedAtSamplePoint ?sp .`
+        *   `?sp coso:ofFeatureType me_egad:featureType.PWSW .`
+        *   `?sp kwg-ont:sfWithin ?town .`
+        *   `FILTER(CONTAINS(STR(?town), "23005"))` (Matches Cumberland County geoId prefix).
+        *   `?obs coso:ofDSSToxSubstance dsstox:DTXSID3031864 .`
+        *   `?obs coso:hasResult ?res .`
+        *   `?res coso:measurementValue ?val .`
+        *   `?res coso:measurementUnit unit:NanoGM-PER-L .`
+        *   `FILTER(?val > 4.0)`
+        *   I should probably use `FILTER EXISTS` for this part to ensure the context is valid, or just use it to drive the main query if the question implies dependency.
+        *   Actually, the question asks "which treatment processes". The processes are derived from TDB. The well condition is the scope.
+        *   I will structure it as: Select distinct processes where there exists a TDB row for PFOS with Full Scale >= 90% removal, AND there exists at least one well in Cumberland with PFOS > 4.0.
+        *   Wait, if I just query TDB for PFOS processes, I don't need the well info unless I need to filter the processes based on the well info (which I don't, TDB is general). But to be precise with "For...", I should verify the well condition is met in the dataset.
+        *   However, usually, in these tasks, the "For..." part defines the *subject* of the investigation. If the question was "What is the average removal...", I'd need to join. Here it asks "which treatment processes".
+        *   Let's check if the well condition restricts the processes. No.
+        *   So I can write a query that finds the processes from TDB, and adds a `FILTER EXISTS` for the wells to ensure the premise is true.
+        *   Actually, simpler: Just find the processes. The "For..." part is context. But to be safe and follow the "Answer the question" instruction, I should ensure the wells exist.
+        *   Wait, if I query TDB for PFOS processes, and the graph *doesn't* have Cumberland wells with high PFOS, the answer should technically be "None" or empty. But since the prompt implies the data exists (SAWGraph data for Maine), I should assume the wells exist.
+        *   I will combine them: Find processes. Filter by TDB criteria. Filter by existence of wells.
+        *   Actually, the most standard interpretation for "For X, find Y" where X and Y are disjoint datasets linked by a concept (Substance) is: Find Y for the Substance found in X.
+        *   Here Substance is PFOS.
+        *   So: Find processes in TDB for PFOS meeting criteria. (Implicitly, PFOS is the substance found in the wells).
+        *   I will check the existence of the wells in a subquery or filter.
+        *   Let's look at the "Answer columns": `?processName`.
+        *   I need to return the `rdfs:label` of the `ext:TreatmentProcess`.
+
+    *   **Step 2: TDB Criteria**
+        *   `?row ext:TreatabilityResult .`
+        *   `?row coso:ofDSSToxSubstance dsstox:DTXSID3031864 .` (PFOS)
+        *   `?row ext:hasScale ext:Full .`
+        *   `?row ext:hasRemovalType ext:PercentRemoval .` (Or check string value)
+        *   `?row ext:removalValue ?removalVal .`
+        *   `FILTER(?removalVal >= 90)`
+        *   `?row ext:hasTreatmentProcess ?process .`
+        *   `?process rdfs:label ?processName .`
+
+    *   **Step 3: Combining**
+        *   I need to ensure the wells exist?
+        *   "For private drinking-water wells in Cumberland County with a PFOS result above the federal limit..."
+        *   If I ignore this, I might return processes even if no such wells exist.
+        *   I will add a `FILTER EXISTS` block for the wells to be precise.
+        *   Wait, if I do `FILTER EXISTS`, I don't need to join the well data to the process data, just check existence.
+        *   Query structure:
+            ```sparql
+            SELECT DISTINCT ?processName WHERE {
+              # TDB Part
+              ?row a ext:TreatabilityResult .
+              ?row coso:ofDSSToxSubstance dsstox:DTXSID3031864 .
+              ?row ext:hasScale ext:Full .
+              ?row ext:removalType "Percent Removal" .
+              ?row ext:removalValue ?val .
+              FILTER(?val >= 90)
+              ?row ext:hasTreatmentProcess ?proc .
+              ?proc rdfs:label ?processName .
+
+              # Well Part (Existence Check)
+              FILTER EXISTS {
+                ?obs coso:observedAtSamplePoint ?sp .
+                ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                ?sp kwg-ont:sfWithin ?town .
+                FILTER(CONTAINS(STR(?town), "23005"))
+                ?obs coso:ofDSSToxSubstance dsstox:DTXSID3031864 .
+                ?obs coso:hasResult ?res .
+                ?res coso:measurementValue ?wVal .
+                ?res coso:measurementUnit unit:NanoGM-PER-L .
+                FILTER(?wVal > 4.0)
+              }
+            }
+            ```
+        *   Wait, `ext:removalType` in the example is `"Percent Removal"^^xsd:string`. In the ontology `ext:PercentRemoval` is a class/individual. The example data uses `ext:hasRemovalType ext:PercentRemoval` AND `ext:removalType "Percent Removal"`.
+        *   In the TDB example row 1: `ext:hasRemovalType ext:PercentRemoval` and `ext:removalType "Percent Removal"^^xsd:string`.
+        *   So I can use `ext:hasRemovalType ext:PercentRemoval`.
+        *   Wait, looking at the example data for row 1:
+            `ext:hasRemovalType ext:PercentRemoval ;`
+            `ext:removalType "Percent Removal"^^xsd:string ;`
+        *   I should probably check `ext:hasRemovalType ext:PercentRemoval` to be safe with the ontology.
+        *   Also `ext:hasScale ext:Full`.
+        *   Also `coso:ofDSSToxSubstance dsstox:DTXSID3031864`.
+
+    *   **Refining the Well Location Filter:**
+        *   The definition: "the sample point is `kwg-ont:sfWithin` a town whose Data Commons geoId starts with `23005`".
+        *   In the example: `kwg-ont:sfWithin <https://datacommons.org/browser/geoId/2300528240>`.
+        *   So `STR(?town)` contains `23005`.
+        *   Is there a more robust way? `STRSTARTS(STR(?town), "https://datacommons.org/browser/geoId/23005")`.
+        *   Or just `CONTAINS(STR(?town), "23005")`. Given the FIPS code 23 is Maine, 23005 is Cumberland. It's specific enough.
+        *   Wait, the definition says "town whose Data Commons geoId starts with 23005".
+        *   The URI is `.../geoId/23005...`.
+        *   So `CONTAINS(STR(?town), "geoId/23005")` is safer.
+
+    *   **Refining the Well Type:**
+        *   "Private drinking-water well": `me_egad:featureType.PWSW`.
+        *   In example: `coso:ofFeatureType me_egad:featureType.PWSW`.
+
+    *   **Refining the Limit:**
+        *   "above the federal limit": 4.0 ng/L.
+        *   `FILTER(?wVal > 4.0)`.
+        *   Unit: `unit:NanoGM-PER-L`.
+
+    *   **Refining the Process:**
+        *   "treatment processes": `ext:TreatmentProcess`.
+        *   "full-scale study": `ext:hasScale ext:Full`.
+        *   "at least 90% PFOS removal": `?val >= 90`.
+        *   "reporting... removal": `ext:removalType` is "Percent Removal".
+        *   I will use `ext:hasRemovalType ext:PercentRemoval`.
+
+    *   **Prefixes:**
+        *   Need all the prefixes from the prompt + `ext:` from the extension ontology.
+        *   `ext:` is `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s2#`.
+        *   Wait, the prompt says "The extension ontology declares its own prefixes." and shows `@prefix : <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s2#>`.
+        *   In the TDB example data, it uses `ext:` as `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s2#`.
+        *   I should declare `PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s2#>`.
+
+    *   **One detail:** "Three loaded rows are shown after it."
+        *   The example TDB rows do not contain PFOS (`dsstox:DTXSID3031864`).
+        *   Row 1: `dsstox:DTXSID3031860` (PFDA).
+        *   Row 2: `dsstox:DTXSID4059916` (PFBA).
+        *   Row 3: `data:substance.PFPrS` (PFPrS).
+        *   So the query must work on the *full* graph, not just the example rows. The example rows are just to show the schema.
+        *   My query targets `dsstox:DTXSID3031864`.
+
+    *   **Final check on "For... which..." logic:**
+        *   If I simply query TDB for PFOS processes, I get the answer.
+        *   Does the existence of the wells filter the processes? No.
+        *   Does the question imply I should only return processes if such wells exist? Yes, "For [wells]... which [processes]". If there are no such wells, the question is vacuous.
+        *   I will include the `FILTER EXISTS` for the wells to be logically correct.
+
+    *   **Variable Names:**
+        *   `?processName` is required.
+        *   I should use `DISTINCT` to avoid duplicates if multiple studies report the same process.
+
+    *   **Prefixes:**
+        *   I need to list all prefixes used in the query.
+        *   `coso`, `dsstox`, `ext`, `me_egad`, `kwg-ont`, `unit`, `xsd`, `rdfs`.
+
+    *   **Wait, one more check on the Well Filter:**
+        *   "In Cumberland County": `kwg-ont:sfWithin` a town whose Data Commons geoId starts with `23005`.
+        *   The sample point `sfWithin` a town.
+        *   In the example: `kwg-ont:sfWithin <https://datacommons.org/browser/geoId/2300528240>`.
+        *   This URI is a town (or census tract?). The definition says "town".
+        *   I will check `STR(?town)` contains `23005`.
+
+    *   **Wait, one more check on the TDB Filter:**
+        *   "Full-scale study": `ext:hasScale ext:Full`.
+        *   "At least 90% removal": `ext:removalValue >= 90`.
+        *   "Percent Removal": `ext:removalType` is "Percent Removal" or `ext:hasRemovalType ext:PercentRemoval`.
+        *   In the example data, `ext:hasRemovalType ext:PercentRemoval` is present. I will use that.
+        *   Also `ext:removalType "Percent Removal"^^xsd:string`.
+        *   I'll check `ext:hasRemovalType ext:PercentRemoval` as it's more robust against string variations.
+
+    *   **Wait, one more check on the SAWGraph Filter:**
+        *   "Private drinking-water well": `me_egad:featureType.PWSW`.
+        *   "PFOS result": `coso:ofDSSToxSubstance dsstox:DTXSID3031864`.
+        *   "Above federal limit": `coso:measurementValue > 4.0`.
+        *   "Unit": `coso:measurementUnit unit:NanoGM-PER-L`.
+
+    *   **Query Structure:**
+        ```sparql
+        SELECT DISTINCT ?processName WHERE {
+          # TDB Part
+          ?row a ext:TreatabilityResult .
+          ?row coso:ofDSSToxSubstance dsstox:DTXSID3031864 .
+          ?row ext:hasScale ext:Full .
+          ?row ext:hasRemovalType ext:PercentRemoval .
+          ?row ext:removalValue ?val .
+          FILTER(?val >= 90)
+          ?row ext:hasTreatmentProcess ?proc .
+          ?proc rdfs:label ?processName .
+
+          # Well Existence Check
+          FILTER EXISTS {
+            ?obs coso:observedAtSamplePoint ?sp .
+            ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+            ?sp kwg-ont:sfWithin ?town .
+            FILTER(CONTAINS(STR(?town), "23005"))
+            ?obs coso:ofDSSToxSubstance dsstox:DTXSID3031864 .
+            ?obs coso:hasResult ?res .
+            ?res coso:measurementValue ?wVal .
+            ?res coso:measurementUnit unit:NanoGM-PER-L .
+            FILTER(?wVal > 4.0)
+          }
+        }
+        ```
+    *   Wait, I need to check if `?town` is the right variable. `?sp kwg-ont:sfWithin ?town`.
+    *   In the example: `kwg-ont:sfWithin <https://datacommons.org/browser/geoId/2300528240>`.
+    *   This looks correct.
+
+    *   **One nuance:** "The graph is one default graph". So no named graphs.
+    *   **Prefixes:** I need to make sure I declare `ext:`. The prompt says "The extension ontology declares its own prefixes." and shows `@prefix : <...>`. In the TDB data example, it uses `ext:`. I will define `ext:` in my query.
+    *   **Prefixes List:**
+        *   `coso`, `dsstox`, `ext`, `me_egad`, `kwg-ont`, `unit`, `xsd`, `rdfs`, `geo`, `dcterms`, `owl`, `prov`, `qudt`, `skos`, `sosa`, `spatial`, `stad`, `rdf`, `kwgr`, `frs`, `fio`, `naics`, `hyf`.
+        *   I will include the ones from the prompt's "Prefixes" section plus `ext`.
+
+    *   **Wait, one detail on "Detected":**
+        *   "Detected: the result's `coso:measurementValue` is a number."
+        *   My query uses `FILTER(?wVal > 4.0)`. If `?wVal` is a number, this works. If it's a string "non-detect", the comparison might fail or behave unexpectedly depending on the SPARQL engine (usually fails or coerces).
+        *   The example shows `coso:measurementValue 11.4`.
+        *   So `FILTER(?wVal > 4.0)` implies it is a number.
+        *   However, to be strict about "Detected", I could add `FILTER(isNumeric(?wVal))` or rely on the comparison. The comparison `> 4.0` will fail for non-numeric strings in strict SPARQL 1.1.
+        *   I'll stick with `FILTER(?wVal > 4.0)`.
+
+    *   **Wait, one detail on "Town":**
+        *   "the sample point is `kwg-ont:sfWithin` a town whose Data Commons geoId starts with `23005`".
+        *   In the example, `sfWithin` points to a Data Commons URI.
+        *   I will use `FILTER(CONTAINS(STR(?town), "23005"))`.
+
+    *   **Wait, one detail on "Process Name":**
+        *   `?proc rdfs:label ?processName`.
+        *   In the example: `data:process.Aeration_and_Air_Stripping a ext:TreatmentProcess ; rdfs:label "Aeration and Air Stripping"`.
+        *   This matches.
+
+    *   **Final check:**
+        *   Does the query return exactly `?processName`? Yes.
+        *   Does it declare all prefixes? Yes.
+        *   Is it in a fenced block? Yes.
+        *   Does it handle the "For..." condition? Yes, via `FILTER EXISTS`.
+
+    *   **Wait, one small thing:**
+        *   The definition of "Private drinking-water well" says "a sample point whose feature type is `me_egad:featureType.PWSW`".
+        *   In the example: `coso:ofFeatureType me_egad:featureType.PWSW`.
+        *   I will use `coso:ofFeatureType`.
+
+    *   **Wait, one small thing:**
+        *   The definition of "Federal limit" says "EPA's maximum contaminant level for PFOS, 4.0 ng/L."
+        *   So `> 4.0`.
+        *   "above the federal limit". Yes.
+
+    *   **Wait, one small thing:**
+        *   "Full-scale study reporting at least 90% PFOS removal".
+        *   `ext:hasScale ext:Full`.
+        *   `ext:removalValue >= 90`.
+        *   `ext:hasRemovalType ext:PercentRemoval`.
+        *   `coso:ofDSSToxSubstance dsstox:DTXSID3031864`.
+
+    *   **Wait, one small thing:**
+        *   The TDB example rows use `ext:hasRemovalType ext:PercentRemoval` (individual) AND `ext:removalType "Percent Removal"^^xsd:string`.
+        *   I will use `ext:hasRemovalType ext:PercentRemoval`.
+
+    *   **Wait, one small thing:**
+        *   The prompt asks for "Answer columns: `?processName`".
+        *   My query selects `?processName`.
+
+    *   **Wait, one small thing:**
+        *   I need to ensure I don't use `ext:` without defining it.
+        *   I will add `PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s2#>`.
+
+    *   **Wait, one small thing:**
+        *   The prompt says "The extension ontology declares its own prefixes."
+        *   In the `extension.ttl`, it uses `@prefix : <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s2#>`.
+        *   In the `tdb_data.ttl` example, it uses `@prefix ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s2#>`.
+        *   So I must use `ext:` in my query.
+
+    *   **Wait, one small thing:**
+        *   Is there any risk of `?town` being a literal? No, it's a resource URI.
+        *   Is there any risk of `?val` being a literal? Yes, `xsd:decimal`.
+        *   Is there any risk of `?wVal` being a literal? Yes, `xsd:decimal`.
+
+    *   **Wait, one small thing:**
+        *   The question asks "which treatment processes".
+        *   If multiple studies report the same process, `DISTINCT` handles it.
+
+    *   **Wait, one small thing:**
+        *   Should I check `ext:hasWaterType`?
+        *   "For private drinking-water wells...". This implies Groundwater.
+        *   The TDB definition says "Groundwater (TDB): `water` is 'Ground Water'".
+        *   Does the question require the study to be on Groundwater?
+        *   "which treatment processes have a full-scale study reporting at least 90% PFOS removal?"
+        *   It doesn't explicitly say "for groundwater". It asks about processes that *have* a study.
+        *   However, since the context is "private drinking-water wells" (Groundwater), it might be implied that we want processes effective for Groundwater.
+        *   But the definition of "Full scale" doesn't restrict water type.
+        *   The definition of "Groundwater (TDB)" is provided, suggesting it might be relevant.
+        *   But the question doesn't say "which treatment processes *for groundwater*...". It says "which treatment processes...".
+        *   Given the strictness of these tasks, I should probably not filter by water type unless specified. The "For private drinking-water wells..." sets the context for *why* we are asking (i.e., we need to treat this water), but the TDB study could be on Surface Water and still be a valid study for the process capability.
+        *   However, usually, treatability is water-type dependent.
+        *   Let's check the TDB definitions provided. "Groundwater (TDB): `water` is 'Ground Water'".
+        *   If I don't filter by water type, I might include Surface Water studies.
+        *   Given the phrasing "For private drinking-water wells... which treatment processes...", it strongly implies processes suitable for that water type.
+        *   I will add `?row ext:hasWaterType ext:GroundWater` to be safe and precise regarding the context of "private drinking-water wells".
+        *   Wait, the definition "Groundwater (TDB)" is provided in the "TDB side" definitions. This suggests I should use it if relevant.
+        *   The question is about wells (Groundwater). So the treatment process should ideally be validated on Groundwater.
+        *   I'll add `?row ext:hasWaterType ext:GroundWater`.
+        *   Wait, looking at the TDB example row 1: `ext:hasWaterType ext:SurfaceWater`.
+        *   Row 3: `ext:hasWaterType ext:GroundWater`.
+        *   If I filter for GroundWater, I might miss processes that are only tested on Surface Water but are assumed to work on Groundwater? No, treatability is specific.
+        *   I will include the GroundWater filter to match the "private drinking-water wells" context.
+        *   Actually, re-reading: "which treatment processes have a full-scale study reporting at least 90% PFOS removal?"
+        *   It does not explicitly restrict the study's water type.
+        *   But logically, if we are treating well water, we want studies on well water.
+        *   I'll add the filter `?row ext:hasWaterType ext:GroundWater`.
+        *   Wait, if I add it and there are no GroundWater studies for PFOS, the result is empty.
+        *   If I don't add it, I get all studies.
+        *   Given the "For private drinking-water wells" context, the GroundWater filter is semantically appropriate.
+        *   However, in similar benchmarks, often the "For X" part just sets the substance and location, and the TDB query is general for that substance.
+        *   Let's check the "Definitions" again. "Groundwater (TDB): `water` is 'Ground Water'". Why is this definition provided if not to be used?
+        *   It might be for other questions (e.g. B4 mentions "Median percent removal... for that compound with process...").
+        *   But for B1, the context is wells.
+        *   I will include `ext:hasWaterType ext:GroundWater` to be precise.
+        *   Wait, looking at the TDB example row 3: `ext:hasWaterType ext:GroundWater`.
+        *   Okay, I'll include it.
+
+    *   **Wait, one more check:**
+        *   "For private drinking-water wells... which treatment processes..."
+        *   Does this mean "Which processes are recommended for these wells"?
+        *   Or "Which processes have studies (any water type)?"
+        *   Given the specific definition of "Groundwater (TDB)" is provided in the prompt's definitions section, it is highly likely intended to be used when the context is groundwater (wells).
+        *   I will include it.
+
+    *   **Wait, one more check:**
+        *   "Full-scale study": `ext:hasScale ext:Full`.
+        *   "At least 90%": `?val >= 90`.
+        *   "PFOS": `dsstox:DTXSID3031864`.
+        *   "Groundwater": `ext:hasWaterType ext:GroundWater`.
+
+    *   **Wait, one more check:**
+        *   Is `ext:GroundWater` the correct URI?
+        *   In `extension.ttl`: `:GroundWater rdf:type owl:NamedIndividual, :WaterType ; rdfs:label "Ground Water"`.
+        *   In `tdb_data.ttl`: `ext:hasWaterType ext:GroundWater`.
+        *   Yes.
+
+    *   **Final Plan:**
+        1.  Select distinct `?processName`.
+        2.  TDB pattern: `?row` (TreatabilityResult) for PFOS, Full Scale, >= 90%, Percent Removal, GroundWater. Link to `?proc`.
+        3.  Filter Exists: Wells in Cumberland (23005), PWSW, PFOS > 4.0 ng/L.
+        4.  Declare all prefixes.

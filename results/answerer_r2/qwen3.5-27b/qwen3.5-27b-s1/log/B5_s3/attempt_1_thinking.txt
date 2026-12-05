@@ -1,0 +1,780 @@
+The user wants a SPARQL query to answer the question: "For the private drinking-water well with the most distinct PFAS detected, which treatment processes have a full-scale study reporting at least 90% removal for each of those PFAS?"
+
+**Step 1: Identify the private drinking-water well with the most distinct PFAS detected.**
+
+*   **Private drinking-water well:** Sample point with `coso:ofFeatureType me_egad:featureType.PWSW`.
+*   **Detected:** Result's `coso:measurementValue` is a number (not "non-detect" or "non-quantified").
+*   **Distinct PFAS:** Distinct substances linked from observations by `coso:ofDSSToxSubstance`.
+*   **Logic:**
+    1.  Find all observations at private drinking-water wells.
+    2.  Filter for detected results (numeric `coso:measurementValue`).
+    3.  Group by sample point.
+    4.  Count distinct substances (`coso:ofDSSToxSubstance`) per sample point.
+    5.  Find the maximum count.
+    6.  Select the sample point(s) with that maximum count.
+    7.  Get the list of distinct substances detected at that/those sample point(s).
+
+**Step 2: Find treatment processes with full-scale study reporting at least 90% removal for *each* of those PFAS.**
+
+*   **TDB Side:**
+    *   **Full scale:** `ext:hasScale data:scale.Full`.
+    *   **At least 90% removal:** `ext:removalValue` >= 90 AND `ext:hasRemovalType data:removal_type.Percent_Removal`.
+    *   **Note on `>` qualifier:** The definition says "A `>` in `removal_qualifier` means the true value is higher than `removal_value`." However, usually, if `removalValue` is 90 and qualifier is `>`, it satisfies >= 90. If `removalValue` is 89 and qualifier is `>`, it might not strictly satisfy >= 90 without knowing the true value, but the prompt says "At least 90% removal: `removal_value` is 90 or more". This implies we check the numeric value directly. Let's stick to `removalValue >= 90`.
+    *   **Substance Link:** The TDB result links to a substance via `coso:ofDSSToxSubstance`.
+    *   **Crosswalk:** The definition mentions "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`." However, looking at the TDB data provided (`tdb_data.ttl`), the TDB rows link directly to `dsstox` substances using `coso:ofDSSToxSubstance` (e.g., `ns1:ofDSSToxSubstance dsstox:DTXSID3031860`). The SAWGraph data also links observations to `dsstox` substances using `coso:ofDSSToxSubstance`. So we can match on the DSSTox URI directly.
+    *   **Logic:**
+        1.  Take the set of substances identified in Step 1.
+        2.  Find TDB results where `coso:ofDSSToxSubstance` matches one of these substances.
+        3.  Filter for `ext:hasScale data:scale.Full`.
+        4.  Filter for `ext:hasRemovalType data:removal_type.Percent_Removal`.
+        5.  Filter for `ext:removalValue >= 90`.
+        6.  Group by treatment process.
+        7.  Ensure the process covers *all* substances from Step 1. This is a "for each" requirement.
+        8.  This implies we need to check if the count of distinct substances covered by a process equals the total count of substances for the well.
+
+**Step 3: Construct the Query**
+
+*   **Prefixes:** Need standard SAWGraph prefixes + TDB extension prefixes (`ext:`, `data:`).
+    *   `ext:` is `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#`.
+    *   `data:` is `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1/data#`.
+    *   `coso:` is `http://w3id.org/coso/v1/contaminoso#`.
+    *   `me_egad:` is `http://w3id.org/sawgraph/v1/me-egad#`.
+    *   `dsstox:` is `http://w3id.org/DSSTox/v1/`.
+
+*   **Subquery 1: Find the well(s) with max distinct PFAS.**
+    *   Select `?samplePoint`, `?substance`, `?count`.
+    *   Pattern: `?obs coso:observedAtSamplePoint ?samplePoint . ?samplePoint coso:ofFeatureType me_egad:featureType.PWSW . ?obs coso:hasResult ?result . ?result coso:measurementValue ?val . FILTER(isNumeric(?val)) . ?obs coso:ofDSSToxSubstance ?substance .`
+    *   Group by `?samplePoint`, count distinct `?substance`.
+    *   Order by count desc, limit 1 to get the max count.
+    *   Actually, to handle ties ("If several wells tie, the answer covers each of them"), I should find the max count first, then select all wells with that count.
+    *   Better approach:
+        1.  Calculate counts per well.
+        2.  Find max count.
+        3.  Select wells with max count and their substances.
+
+*   **Subquery 2: Find processes covering all those substances.**
+    *   Get the list of substances from Subquery 1. Let's call this set `S`.
+    *   Find TDB results for substances in `S` with Full Scale and >= 90% removal.
+    *   Group by process.
+    *   Count distinct substances covered per process.
+    *   Filter where count equals size of `S`.
+
+*   **Implementation Details:**
+    *   SPARQL 1.1 supports subqueries.
+    *   I need to bind the set of substances for the target well(s).
+    *   Since there might be multiple wells tied for the max, the "distinct PFAS detected" for the question implies the union of PFAS detected at *those* wells? Or does it mean "For *the* private drinking-water well..." implying singular, but the definition says "If several wells tie, the answer covers each of them."
+    *   Re-reading Definition: "**Well with the most distinct PFAS (B5):** the private drinking-water well with the largest number of distinct detected substances. If several wells tie, the answer covers each of them."
+    *   Question: "For the private drinking-water well with the most distinct PFAS detected, which treatment processes have a full-scale study reporting at least 90% removal for each of those PFAS?"
+    *   Interpretation: Identify the well(s). Collect the set of substances detected at *that specific well* (or union if multiple wells?). Usually, "each of those PFAS" refers to the PFAS detected at the well in question. If there are multiple wells, do we look for a process that works for the PFAS of Well A AND Well B? Or does the query return processes for Well A and processes for Well B?
+    *   Given "For the private drinking-water well... which treatment processes...", it suggests the output should be processes valid for the substances found at the identified well(s). If multiple wells tie, typically in these tasks, we might need to return processes that work for the substances of *each* tied well individually, or the intersection/union.
+    *   However, usually, "the well" implies a specific entity. If there are ties, the definition says "the answer covers each of them". This likely means if Well A has substances {S1, S2} and Well B has {S3, S4}, we look for processes for {S1, S2} and processes for {S3, S4}.
+    *   Wait, if I output `?processName`, I can't distinguish which well it belongs to in the output columns provided (`?processName` only).
+    *   This suggests either there is only one well, or the substances are the same, or I should list processes that work for the substances of *any* of the tied wells.
+    *   Let's assume the standard interpretation: Find the max count. Find the wells. For each well, find the substances. Find processes that cover *all* substances of that well. Return the process names.
+    *   To do this in SPARQL:
+        1.  Subquery to find `?maxCount`.
+        2.  Subquery to find `?targetWell` and `?targetSubstance` where count = `?maxCount`.
+        3.  Subquery to find TDB processes for `?targetSubstance`.
+        4.  Aggregate to ensure process covers all `?targetSubstance` for a given `?targetWell`.
+        5.  Since output only asks for `?processName`, if multiple wells exist, we might list processes for each. If the sets of substances differ, the processes might differ.
+        6.  Given the constraint "For the private drinking-water well... which treatment processes...", if there are multiple wells, the query should probably return the union of valid processes for all tied wells, or perhaps the question implies there is a unique well in the dataset.
+        7.  Let's write the query to handle ties by grouping by `?targetWell` in the intermediate step, then filtering processes that cover all substances for that well. Finally, select `?processName`. If multiple wells yield processes, they will all appear.
+
+    *   **Refining the "For each of those PFAS" condition:**
+        *   Let $W$ be the set of tied wells.
+        *   For each $w \in W$, let $S_w$ be the set of substances detected at $w$.
+        *   We need processes $P$ such that $\forall s \in S_w$, $P$ has a study for $s$ with removal >= 90%.
+        *   We return $P$.
+        *   If $W$ has multiple wells, do we return $P$ if it works for $w_1$ OR $w_2$? Or AND?
+        *   Phrasing "For the private drinking-water well... which treatment processes..." suggests the relationship is between the well and the processes. If there are multiple wells, we likely report processes for each. Since the output column is just `?processName`, duplicates might be collapsed by `DISTINCT`.
+        *   Let's assume we want processes that satisfy the condition for the substances of the identified well(s).
+
+    *   **Data Model Check:**
+        *   SAWGraph: `?obs coso:observedAtSamplePoint ?sp`. `?sp coso:ofFeatureType me_egad:featureType.PWSW`. `?obs coso:hasResult ?res`. `?res coso:measurementValue ?val`. `?obs coso:ofDSSToxSubstance ?sub`.
+        *   TDB: `?tdbResult coso:ofDSSToxSubstance ?sub`. `?tdbResult ext:hasScale data:scale.Full`. `?tdbResult ext:hasRemovalType data:removal_type.Percent_Removal`. `?tdbResult ext:removalValue ?remVal`. `?tdbResult ext:hasTreatmentProcess ?proc`. `?proc rdfs:label ?procName`.
+        *   Note: In the TDB example, `ns1:ofDSSToxSubstance` is used (which is `coso:`).
+        *   Prefix `ns1` in TDB example is `coso`.
+        *   Prefix `data:` is `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1/data#`.
+        *   Prefix `ext:` is `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#`.
+
+    *   **Query Structure:**
+        1.  **Max Count:**
+            ```sparql
+            SELECT (MAX(?cnt) AS ?maxCnt)
+            WHERE {
+              ?obs coso:observedAtSamplePoint ?sp .
+              ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs coso:hasResult ?res .
+              ?res coso:measurementValue ?val .
+              FILTER(isNumeric(?val))
+              ?obs coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?sp
+            ```
+            Wait, `GROUP BY ?sp` inside the subquery to get max count per well.
+            ```sparql
+            SELECT (MAX(?cnt) AS ?maxCnt)
+            WHERE {
+              {
+                SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+                WHERE {
+                  ?obs coso:observedAtSamplePoint ?sp .
+                  ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                  ?obs coso:hasResult ?res .
+                  ?res coso:measurementValue ?val .
+                  FILTER(isNumeric(?val))
+                  ?obs coso:ofDSSToxSubstance ?sub .
+                }
+                GROUP BY ?sp
+              }
+            }
+            ```
+        2.  **Target Wells and Substances:**
+            ```sparql
+            SELECT ?sp ?sub
+            WHERE {
+              ?obs coso:observedAtSamplePoint ?sp .
+              ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs coso:hasResult ?res .
+              ?res coso:measurementValue ?val .
+              FILTER(isNumeric(?val))
+              ?obs coso:ofDSSToxSubstance ?sub .
+              {
+                SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+                WHERE { ... }
+                GROUP BY ?sp
+              }
+              FILTER(?cnt = ?maxCnt)
+            }
+            ```
+            Actually, I can bind `?maxCnt` from a subquery.
+        3.  **TDB Processes:**
+            For each `?sp` and its `?sub` list, find `?proc` that covers all `?sub`.
+            This requires checking if `COUNT(DISTINCT ?sub)` in TDB matches the total count for that `?sp`.
+
+    *   **Combining:**
+        ```sparql
+        SELECT DISTINCT ?processName
+        WHERE {
+            # 1. Find max count
+            {
+                SELECT (MAX(?cnt) AS ?maxCnt)
+                WHERE {
+                    SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+                    WHERE {
+                        ?obs coso:observedAtSamplePoint ?sp .
+                        ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                        ?obs coso:hasResult ?res .
+                        ?res coso:measurementValue ?val .
+                        FILTER(isNumeric(?val))
+                        ?obs coso:ofDSSToxSubstance ?sub .
+                    }
+                    GROUP BY ?sp
+                }
+            }
+
+            # 2. Identify substances for wells with max count
+            {
+                SELECT ?sp ?sub
+                WHERE {
+                    ?obs coso:observedAtSamplePoint ?sp .
+                    ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                    ?obs coso:hasResult ?res .
+                    ?res coso:measurementValue ?val .
+                    FILTER(isNumeric(?val))
+                    ?obs coso:ofDSSToxSubstance ?sub .
+                    {
+                        SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+                        WHERE {
+                            ?obs coso:observedAtSamplePoint ?sp .
+                            ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                            ?obs coso:hasResult ?res .
+                            ?res coso:measurementValue ?val .
+                            FILTER(isNumeric(?val))
+                            ?obs coso:ofDSSToxSubstance ?sub .
+                        }
+                        GROUP BY ?sp
+                    }
+                    FILTER(?cnt = ?maxCnt)
+                }
+            }
+
+            # 3. Find processes covering all substances for that well
+            # We need to group by ?sp and ?proc, count distinct ?sub in TDB, and ensure it equals the total count for ?sp.
+            # However, ?maxCnt is the count for the well.
+            # So for a specific ?sp, we need the process to cover ?maxCnt substances.
+            # Wait, if there are multiple wells with ?maxCnt, they might have different substances.
+            # The logic "each of those PFAS" applies per well.
+            # So we group by ?sp, ?proc.
+            # Count distinct ?sub in TDB for that ?sp and ?proc.
+            # Filter if count == ?maxCnt.
+            
+            # But ?maxCnt is a variable bound in the outer scope?
+            # SPARQL subqueries bind variables.
+            
+            # Let's structure it:
+            # Subquery A: Get ?sp, ?sub, ?cnt for wells with max count.
+            # Subquery B: Get ?sp, ?proc, ?tdbCnt for processes covering substances of ?sp.
+            # Join A and B on ?sp and ?cnt = ?tdbCnt.
+            # Select ?procName.
+        }
+        ```
+        Wait, Subquery A needs to output `?sp`, `?sub`, `?cnt`.
+        Subquery B needs to output `?sp`, `?proc`, `?tdbCnt`.
+        Then join on `?sp` and `?cnt = ?tdbCnt`.
+        But `?cnt` in Subquery A is the total distinct substances for that well.
+        `?tdbCnt` in Subquery B is the distinct substances for that well covered by that process.
+        If they match, the process covers all substances.
+
+        One detail: `?sub` in Subquery A is the substance detected at the well.
+        `?sub` in Subquery B is the substance in the TDB row.
+        They must match (same URI).
+        
+        So:
+        1. Subquery `WellSubstances`: Returns `?sp`, `?sub`, `?totalCnt` where `?sp` is a max-count well.
+        2. Subquery `ProcessCoverage`: Returns `?sp`, `?proc`, `?coveredCnt` where `?proc` covers `?sub` (from TDB) for `?sp`.
+           Wait, `?sp` isn't in TDB. TDB has substances.
+           So we link TDB substances to the `?sub` from `WellSubstances`.
+           So `ProcessCoverage` takes `?sub` from `WellSubstances` (via join) and finds `?proc`.
+           Then we aggregate by `?sp`, `?proc`.
+           Count distinct `?sub` covered.
+           Filter `coveredCnt = totalCnt`.
+        
+        Correct Logic Flow:
+        1. Determine `?maxCnt`.
+        2. Determine `?sp` and `?sub` pairs where `?sp` has `?maxCnt` distinct `?sub`.
+        3. For each `?sp`, `?sub` pair, find `?proc` in TDB that handles `?sub` with Full Scale >= 90%.
+        4. Group by `?sp`, `?proc`. Count distinct `?sub`.
+        5. Filter where count equals `?maxCnt` (which is constant for all `?sp` in this set).
+        6. Select `?procName`.
+
+    *   **Optimization:**
+        Instead of repeating the count logic, I can calculate `?totalCnt` per `?sp` in the first subquery.
+        
+        ```sparql
+        SELECT DISTINCT ?processName
+        WHERE {
+            # Determine max count
+            {
+                SELECT (MAX(?cnt) AS ?maxCnt)
+                WHERE {
+                    SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+                    WHERE {
+                        ?obs coso:observedAtSamplePoint ?sp .
+                        ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                        ?obs coso:hasResult ?res .
+                        ?res coso:measurementValue ?val .
+                        FILTER(isNumeric(?val))
+                        ?obs coso:ofDSSToxSubstance ?sub .
+                    }
+                    GROUP BY ?sp
+                }
+            }
+
+            # Get well-substance pairs for max count wells
+            {
+                SELECT ?sp ?sub ?totalCnt
+                WHERE {
+                    ?obs coso:observedAtSamplePoint ?sp .
+                    ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                    ?obs coso:hasResult ?res .
+                    ?res coso:measurementValue ?val .
+                    FILTER(isNumeric(?val))
+                    ?obs coso:ofDSSToxSubstance ?sub .
+                    
+                    {
+                        SELECT ?sp (COUNT(DISTINCT ?sub) AS ?totalCnt)
+                        WHERE {
+                            ?obs coso:observedAtSamplePoint ?sp .
+                            ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                            ?obs coso:hasResult ?res .
+                            ?res coso:measurementValue ?val .
+                            FILTER(isNumeric(?val))
+                            ?obs coso:ofDSSToxSubstance ?sub .
+                        }
+                        GROUP BY ?sp
+                    }
+                    FILTER(?totalCnt = ?maxCnt)
+                }
+            }
+
+            # Match with TDB
+            ?tdbRes coso:ofDSSToxSubstance ?sub .
+            ?tdbRes ext:hasScale data:scale.Full .
+            ?tdbRes ext:hasRemovalType data:removal_type.Percent_Removal .
+            ?tdbRes ext:removalValue ?remVal .
+            FILTER(?remVal >= 90)
+            ?tdbRes ext:hasTreatmentProcess ?proc .
+            ?proc rdfs:label ?processName .
+
+            # Aggregate to ensure all substances are covered
+            # This aggregation needs to happen in a subquery to filter correctly
+            # But we are in the main WHERE clause.
+            # We need to group by ?sp, ?proc, count distinct ?sub, and compare to ?totalCnt.
+            # However, ?totalCnt is bound per ?sp in the previous subquery block.
+            # We can't easily aggregate across the join in the main query without a subquery.
+        }
+        ```
+        Better structure:
+        1. Subquery `MaxCount`: `SELECT (MAX(?cnt) AS ?maxCnt) ...`
+        2. Subquery `WellSubstances`: `SELECT ?sp ?sub ?totalCnt WHERE ... FILTER(?totalCnt = ?maxCnt)`
+        3. Subquery `ProcessCheck`:
+           ```sparql
+           SELECT ?sp ?proc ?processName
+           WHERE {
+               ?tdbRes coso:ofDSSToxSubstance ?sub .
+               ?tdbRes ext:hasScale data:scale.Full .
+               ?tdbRes ext:hasRemovalType data:removal_type.Percent_Removal .
+               ?tdbRes ext:removalValue ?remVal .
+               FILTER(?remVal >= 90)
+               ?tdbRes ext:hasTreatmentProcess ?proc .
+               ?proc rdfs:label ?processName .
+               
+               # Join with WellSubstances
+               {
+                   SELECT ?sp ?sub ?totalCnt
+                   WHERE { ... }
+               }
+               
+               # Aggregate
+               SELECT ?sp ?proc ?processName (COUNT(DISTINCT ?sub) AS ?coveredCnt)
+               WHERE { ... }
+               GROUP BY ?sp ?proc ?processName
+               HAVING ?coveredCnt = ?totalCnt
+           }
+           ```
+           Wait, `?totalCnt` varies per `?sp`.
+           If I aggregate by `?sp` and `?proc`, I can compare `?coveredCnt` to `?totalCnt`.
+           But `?totalCnt` is not available in the aggregation scope unless I bring it in.
+           
+           Let's refine the `ProcessCheck` subquery.
+           It needs `?sp`, `?sub`, `?totalCnt` from `WellSubstances`.
+           It needs `?proc`, `?sub` from TDB.
+           Join on `?sub`.
+           Group by `?sp`, `?proc`.
+           Count distinct `?sub`.
+           Filter `COUNT(DISTINCT ?sub) = ?totalCnt`.
+           But `?totalCnt` is specific to `?sp`.
+           So in the HAVING clause, I can use `?totalCnt` if it's bound in the same scope.
+           
+           Structure:
+           ```sparql
+           SELECT DISTINCT ?processName
+           WHERE {
+               {
+                   SELECT (MAX(?cnt) AS ?maxCnt)
+                   WHERE {
+                       SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+                       WHERE {
+                           ?obs coso:observedAtSamplePoint ?sp .
+                           ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                           ?obs coso:hasResult ?res .
+                           ?res coso:measurementValue ?val .
+                           FILTER(isNumeric(?val))
+                           ?obs coso:ofDSSToxSubstance ?sub .
+                       }
+                       GROUP BY ?sp
+                   }
+               }
+               
+               {
+                   SELECT ?sp ?proc ?processName
+                   WHERE {
+                       {
+                           SELECT ?sp ?sub ?totalCnt
+                           WHERE {
+                               ?obs coso:observedAtSamplePoint ?sp .
+                               ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                               ?obs coso:hasResult ?res .
+                               ?res coso:measurementValue ?val .
+                               FILTER(isNumeric(?val))
+                               ?obs coso:ofDSSToxSubstance ?sub .
+                               
+                               {
+                                   SELECT ?sp (COUNT(DISTINCT ?sub) AS ?totalCnt)
+                                   WHERE {
+                                       ?obs coso:observedAtSamplePoint ?sp .
+                                       ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                                       ?obs coso:hasResult ?res .
+                                       ?res coso:measurementValue ?val .
+                                       FILTER(isNumeric(?val))
+                                       ?obs coso:ofDSSToxSubstance ?sub .
+                                   }
+                                   GROUP BY ?sp
+                               }
+                               FILTER(?totalCnt = ?maxCnt)
+                           }
+                       }
+                       
+                       ?tdbRes coso:ofDSSToxSubstance ?sub .
+                       ?tdbRes ext:hasScale data:scale.Full .
+                       ?tdbRes ext:hasRemovalType data:removal_type.Percent_Removal .
+                       ?tdbRes ext:removalValue ?remVal .
+                       FILTER(?remVal >= 90)
+                       ?tdbRes ext:hasTreatmentProcess ?proc .
+                       ?proc rdfs:label ?processName .
+                       
+                       SELECT ?sp ?proc ?processName (COUNT(DISTINCT ?sub) AS ?coveredCnt)
+                       WHERE {
+                           # This is getting complex with nested subqueries
+                           # Let's simplify.
+                       }
+                       HAVING ?coveredCnt = ?totalCnt
+                   }
+               }
+           }
+           ```
+           Nested subqueries inside HAVING are tricky.
+           Standard pattern for "Process covers all substances for Well":
+           1. Get Well-Substance list (filtered by max count).
+           2. Get Process-Substance list (filtered by TDB criteria).
+           3. Join on Substance.
+           4. Group by Well, Process.
+           5. Count Substances.
+           6. Filter Count == Total Substances for Well.
+           
+           To do this cleanly:
+           Subquery 1: `?sp`, `?sub`, `?totalCnt` (for max count wells).
+           Subquery 2: `?sp`, `?proc`, `?processName`, `?coveredCnt` (aggregated from TDB + Subquery 1).
+           Filter `?coveredCnt = ?totalCnt`.
+           
+           Wait, Subquery 2 needs `?totalCnt` to filter.
+           So Subquery 2 must include `?totalCnt` in its GROUP BY or it must be constant (which it is, `?maxCnt`).
+           Since all wells in Subquery 1 have the same `?totalCnt` (equal to `?maxCnt`), I can just filter `?coveredCnt = ?maxCnt`.
+           This simplifies things greatly. I don't need to pass `?totalCnt` into the aggregation, I just need to compare against `?maxCnt`.
+           
+           So:
+           1. `?maxCnt` = MAX(COUNT(DISTINCT ?sub) per ?sp).
+           2. `?sp` where COUNT(DISTINCT ?sub) = `?maxCnt`.
+           3. `?sub` detected at `?sp`.
+           4. `?proc` from TDB covering `?sub` (Full, >=90).
+           5. Group by `?sp`, `?proc`. Count `?sub`.
+           6. Filter Count = `?maxCnt`.
+           7. Select `?processName`.
+
+           Wait, if there are multiple wells, `?sp` is part of the group.
+           If Well A has 5 substances and Well B has 5 substances.
+           Process P covers 5 substances of Well A.
+           Process Q covers 5 substances of Well B.
+           Both P and Q should be returned.
+           The query should return `?processName`.
+           
+           So the aggregation should be `GROUP BY ?sp ?proc`.
+           Then `HAVING COUNT(DISTINCT ?sub) = ?maxCnt`.
+           Then `SELECT DISTINCT ?processName`.
+           
+           One issue: `?maxCnt` is a variable. In SPARQL, variables from outer subqueries are available in inner subqueries (if nested properly) or via VALUES.
+           Since I can't use VALUES easily without a subquery, I'll nest the `?maxCnt` calculation.
+           
+           Revised Plan:
+           ```sparql
+           SELECT DISTINCT ?processName
+           WHERE {
+               # 1. Calculate Max Count
+               {
+                   SELECT (MAX(?cnt) AS ?maxCnt)
+                   WHERE {
+                       SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+                       WHERE {
+                           ?obs coso:observedAtSamplePoint ?sp .
+                           ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                           ?obs coso:hasResult ?res .
+                           ?res coso:measurementValue ?val .
+                           FILTER(isNumeric(?val))
+                           ?obs coso:ofDSSToxSubstance ?sub .
+                       }
+                       GROUP BY ?sp
+                   }
+               }
+               
+               # 2. Identify Wells and Substances with Max Count
+               {
+                   SELECT ?sp ?sub
+                   WHERE {
+                       ?obs coso:observedAtSamplePoint ?sp .
+                       ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                       ?obs coso:hasResult ?res .
+                       ?res coso:measurementValue ?val .
+                       FILTER(isNumeric(?val))
+                       ?obs coso:ofDSSToxSubstance ?sub .
+                       
+                       {
+                           SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+                           WHERE {
+                               ?obs coso:observedAtSamplePoint ?sp .
+                               ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                               ?obs coso:hasResult ?res .
+                               ?res coso:measurementValue ?val .
+                               FILTER(isNumeric(?val))
+                               ?obs coso:ofDSSToxSubstance ?sub .
+                           }
+                           GROUP BY ?sp
+                       }
+                       FILTER(?cnt = ?maxCnt)
+                   }
+               }
+               
+               # 3. Match TDB Processes
+               ?tdbRes coso:ofDSSToxSubstance ?sub .
+               ?tdbRes ext:hasScale data:scale.Full .
+               ?tdbRes ext:hasRemovalType data:removal_type.Percent_Removal .
+               ?tdbRes ext:removalValue ?remVal .
+               FILTER(?remVal >= 90)
+               ?tdbRes ext:hasTreatmentProcess ?proc .
+               ?proc rdfs:label ?processName .
+               
+               # 4. Aggregate and Filter
+               # We need to ensure ?proc covers ALL ?sub for a given ?sp.
+               # This requires grouping by ?sp and ?proc.
+               # But we are in the main query scope.
+               # We can't group here and filter HAVING against ?maxCnt easily if ?maxCnt is from a subquery.
+               # Wait, ?maxCnt IS available in the main scope if bound in a subquery block.
+               # But we can't use HAVING in the main SELECT without GROUP BY.
+               # If I GROUP BY ?sp ?proc in the main query, I can use HAVING.
+               # But I also need to select ?processName.
+               
+               # So:
+               # SELECT DISTINCT ?processName
+               # WHERE {
+               #    ... (Subqueries to bind ?maxCnt and filter ?sp ?sub) ...
+               #    ... (TDB patterns) ...
+               # }
+               # GROUP BY ?sp ?proc ?processName
+               # HAVING COUNT(DISTINCT ?sub) = ?maxCnt
+               
+               # Wait, if I use GROUP BY in the main query, I lose the ability to filter ?sp ?sub from the subquery block effectively?
+               # No, subquery blocks in WHERE act as filters.
+               # If I put the subquery blocks in WHERE, they filter the solutions.
+               # Then I GROUP BY.
+               
+               # However, standard SPARQL 1.1 allows subqueries in WHERE.
+               # The variables bound in subqueries are available in the outer query.
+               # So:
+               # WHERE {
+               #   { SELECT (MAX(?cnt) AS ?maxCnt) ... }
+               #   { SELECT ?sp ?sub WHERE { ... FILTER(?cnt = ?maxCnt) } }
+               #   ?tdbRes ...
+               # }
+               # GROUP BY ?sp ?proc ?processName
+               # HAVING COUNT(DISTINCT ?sub) = ?maxCnt
+               
+               # This looks valid.
+           }
+           ```
+           Wait, one catch: `?sub` in the second subquery block is bound.
+           In the main query, `?sub` is used to join with TDB.
+           If I group by `?sp`, `?proc`, `?processName`, the `?sub` variable is aggregated (COUNT).
+           The `?sub` from the subquery block is the one being counted.
+           This works.
+           
+           One more thing: `?maxCnt` must be available in the HAVING clause.
+           Yes, if bound in a subquery in the WHERE clause, it is available in the main query scope (including HAVING).
+           
+           Wait, there is a potential issue with `?sp` in the second subquery.
+           The second subquery returns `?sp` and `?sub`.
+           The main query groups by `?sp` and `?proc`.
+           This means for each `?sp` and `?proc` combination, we count how many `?sub` from the subquery match the TDB result.
+           If that count equals `?maxCnt`, we keep the `?proc`.
+           This is correct.
+
+           One detail: `?maxCnt` is a single value (the maximum).
+           If there are multiple wells with that count, `?sp` will vary.
+           The HAVING condition `COUNT(DISTINCT ?sub) = ?maxCnt` ensures that for that specific `?sp`, the process covers all substances (since `?maxCnt` is the total number of substances for that `?sp`).
+           This logic holds.
+
+           Final check on prefixes:
+           `ext:` is `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#`.
+           `data:` is `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1/data#`.
+           `coso:` is `http://w3id.org/coso/v1/contaminoso#`.
+           `me_egad:` is `http://w3id.org/sawgraph/v1/me-egad#`.
+           `dsstox:` is `http://w3id.org/DSSTox/v1/`.
+           `xsd:` is `http://www.w3.org/2001/XMLSchema#`.
+           `rdfs:` is `http://www.w3.org/2000/01/rdf-schema#`.
+           `rdf:` is `http://www.w3.org/1999/02/22-rdf-syntax-ns#`.
+
+           Wait, I need to declare `data:` and `ext:` prefixes in the query.
+           The provided prefix list in the prompt includes `kwgr:`, `frs:`, `fio:`, `hyf:` but not `ext:` or `data:`.
+           I must declare them.
+           `ext:` is `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#`.
+           `data:` is `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1/data#`.
+
+           Also, check `coso:measurementValue`. In the example: `coso:measurementValue 11.4`.
+           Check `isNumeric`. 11.4 is numeric. "non-detect" is string.
+           So `FILTER(isNumeric(?val))` works.
+
+           Check TDB `removalValue`. Example: `ext:removalValue -33.0`, `1.71`, `90.0`.
+           `FILTER(?remVal >= 90)`.
+           Check `ext:hasScale data:scale.Full`.
+           Check `ext:hasRemovalType data:removal_type.Percent_Removal`.
+
+           One detail: `?maxCnt` variable name.
+           In the first subquery, I bind `?maxCnt`.
+           In the second subquery, I use `?maxCnt`.
+           In the HAVING, I use `?maxCnt`.
+           This is consistent.
+
+           One detail: `GROUP BY` in main query.
+           If I use `GROUP BY ?sp ?proc ?processName`, I must ensure `?sp`, `?proc`, `?processName` are in the SELECT or GROUP BY.
+           I am selecting `?processName`.
+           So `GROUP BY ?sp ?proc ?processName` is required.
+           Wait, `SELECT DISTINCT ?processName` with `GROUP BY`?
+           Usually `SELECT` lists variables. If I group, I select aggregated or grouped variables.
+           If I select `?processName`, it must be in `GROUP BY` or aggregated.
+           Since `?processName` is determined by `?proc`, grouping by `?proc` is enough.
+           But I need `?sp` to ensure the count is per well.
+           So `GROUP BY ?sp ?proc ?processName`.
+           Then `SELECT ?processName`.
+           `DISTINCT` is good to remove duplicates if multiple wells yield the same process.
+
+           Wait, if I `GROUP BY`, I can't use `SELECT DISTINCT` on the result variables in the same way?
+           Actually `SELECT (DISTINCT ?processName)` is not valid syntax.
+           I should use `SELECT ?processName` and rely on `GROUP BY` to produce unique combinations, then maybe `DISTINCT` is implicit or I can add `DISTINCT` to the SELECT clause.
+           Standard SPARQL: `SELECT DISTINCT ?processName WHERE { ... } GROUP BY ...`
+           This is valid.
+
+           Wait, `?maxCnt` is a variable. In `HAVING`, I can use it.
+           But `?maxCnt` is bound in a subquery in the `WHERE` clause.
+           Is it available in `HAVING`? Yes.
+
+           One edge case: If no well has detected PFAS? `?maxCnt` would be 0 or undefined.
+           If undefined, the query returns nothing.
+           If 0, `HAVING COUNT = 0` might match processes that cover 0 substances (none).
+           But `?sub` must exist in the second subquery. If `?maxCnt` is 0, the second subquery returns nothing.
+           So `?sub` is unbound. `COUNT(DISTINCT ?sub)` would be 0.
+           So it might return all processes?
+           But `?sub` is joined with TDB. If `?sub` is unbound, TDB join fails (unless `?sub` is optional).
+           Here `?sub` is required for TDB join.
+           So if `?maxCnt` = 0, second subquery returns nothing, TDB join fails, result empty. Correct.
+
+           Wait, `?maxCnt` calculation:
+           `SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt) ... GROUP BY ?sp`.
+           If a well has 0 detected PFAS, it won't appear in this subquery (no `?sub`).
+           So `?maxCnt` will be the max of counts > 0.
+           If no wells have detected PFAS, `?maxCnt` is unbound.
+           Then the second subquery `FILTER(?cnt = ?maxCnt)` fails.
+           Result empty. Correct.
+
+           Double Check Prefixes:
+           The prompt provides a list of prefixes. I should use them.
+           I need to add `ext:` and `data:`.
+           The prompt says "Declare every prefix the query uses."
+           So I will list all standard ones + `ext:` + `data:`.
+
+           One more check: `coso:ofDSSToxSubstance` in TDB.
+           In `tdb_data.ttl`: `ns1:ofDSSToxSubstance dsstox:DTXSID3031860`. `ns1` is `coso`.
+           So `coso:ofDSSToxSubstance` is correct.
+
+           One more check: `data:scale.Full`.
+           In `tdb_data.ttl`: `ext:hasScale data:scale.Full`.
+           `data:` is `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1/data#`.
+           `scale.Full` is a resource.
+           So `?tdbRes ext:hasScale data:scale.Full` is correct.
+
+           One more check: `data:removal_type.Percent_Removal`.
+           `?tdbRes ext:hasRemovalType data:removal_type.Percent_Removal`. Correct.
+
+           One more check: `ext:removalValue`.
+           `?tdbRes ext:removalValue ?remVal`. Correct.
+
+           One more check: `ext:hasTreatmentProcess`.
+           `?tdbRes ext:hasTreatmentProcess ?proc`. Correct.
+
+           One more check: `?proc rdfs:label ?processName`. Correct.
+
+           One more check: `me_egad:featureType.PWSW`.
+           `?sp coso:ofFeatureType me_egad:featureType.PWSW`. Correct.
+
+           One more check: `coso:measurementValue`.
+           `?res coso:measurementValue ?val`. Correct.
+
+           One more check: `coso:ofDSSToxSubstance` in SAWGraph.
+           `?obs coso:ofDSSToxSubstance ?sub`. Correct.
+
+           One more check: `coso:observedAtSamplePoint`.
+           `?obs coso:observedAtSamplePoint ?sp`. Correct.
+
+           One more check: `coso:hasResult`.
+           `?obs coso:hasResult ?res`. Correct.
+
+           Wait, in SAWGraph example:
+           `me_egad_data:d.egad.observation.102942... coso:hasResult me_egad_data:d.egad.result.102942...`
+           `me_egad_data:d.egad.result.102942... coso:measurementValue 11.4`.
+           So `?obs coso:hasResult ?res . ?res coso:measurementValue ?val`. Correct.
+
+           One detail: `FILTER(isNumeric(?val))`.
+           In SPARQL 1.1, `isNumeric` works.
+           
+           One detail: `?maxCnt` variable scope.
+           If I put the subquery in `WHERE`, `?maxCnt` is bound in the outer scope.
+           However, `SELECT` in subquery binds variables to the outer scope.
+           So `SELECT (MAX(?cnt) AS ?maxCnt)` makes `?maxCnt` available.
+           
+           One detail: `GROUP BY` in main query.
+           If I use `GROUP BY`, I must not select variables not in `GROUP BY` or aggregated.
+           I select `?processName`. It is in `GROUP BY`.
+           
+           Final check on `data:` prefix.
+           In `tdb_data.ttl`: `@prefix data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1/data#> .`
+           In `extension.ttl`: `@prefix : <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#> .`
+           So `ext:` should be `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#`.
+           I will use `ext:` and `data:`.
+
+           Wait, I should check if `data:scale.Full` is the exact URI.
+           In `tdb_data.ttl`: `ext:hasScale data:scale.Full`.
+           `data:scale.Full` expands to `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1/data#scale.Full`.
+           In `extension.ttl`: `:StudyScale` is a class. `data:scale.Full` is an instance.
+           So matching `data:scale.Full` is correct.
+
+           Wait, one thing about `?maxCnt`.
+           If there are multiple wells with the same max count, `?maxCnt` is that count.
+           The second subquery filters `?sp` where `?cnt = ?maxCnt`.
+           This correctly identifies all tied wells.
+           Then for each well, we check if a process covers all its substances.
+           Since `?maxCnt` is the count for each of those wells, `HAVING COUNT(DISTINCT ?sub) = ?maxCnt` ensures full coverage for that specific well.
+           This logic is sound.
+
+           One small optimization:
+           In the second subquery, I repeat the SAWGraph pattern.
+           I can't easily avoid it because I need `?sub` and `?cnt` per `?sp`.
+           
+           Wait, `?maxCnt` is a single value.
+           In the second subquery, I calculate `?cnt` per `?sp` and filter `?cnt = ?maxCnt`.
+           This is correct.
+
+           One detail: `?sub` in the second subquery.
+           It returns all `?sub` for the qualifying `?sp`.
+           Then in the main query, `?sub` is joined with TDB.
+           Then `GROUP BY ?sp ?proc`.
+           `COUNT(DISTINCT ?sub)` counts how many of the qualifying `?sub` were covered by `?proc`.
+           If this count equals `?maxCnt`, then `?proc` covers all `?sub` for that `?sp`.
+           This is correct.
+
+           One detail: `?sp` in `GROUP BY`.
+           If I have two wells, `?sp1` and `?sp2`.
+           `?proc1` covers all `?sub` for `?sp1`.
+           `?proc2` covers all `?sub` for `?sp2`.
+           The query will return `?proc1` and `?proc2`.
+           If `?proc1` also covers `?sp2`, it will appear twice (once for `?sp1`, once for `?sp2`).
+           `SELECT DISTINCT ?processName` will deduplicate.
+           This is desired behavior ("which treatment processes...").
+
+           Wait, `SELECT DISTINCT` with `GROUP BY`.
+           If I `GROUP BY`, the result rows are already distinct per group.
+           `DISTINCT` on `?processName` removes duplicates across groups.
+           This is fine.
+
+           Wait, I should check if `?maxCnt` is available in `HAVING`.
+           Yes, variables bound in subqueries in `WHERE` are available in `HAVING` of the main query.
+           Reference: SPARQL 1.1 Query Language.
+           "Variables bound in subqueries are available in the outer query."
+
+           One final check: `coso:measurementValue` unit.
+           The definition says "Results carry their unit in `coso:measurementUnit`. Most are `unit:NanoGM-PER-L`."
+           The definition of "Detected" says: "the result's `coso:measurementValue` is a number."
+           It does not require checking the unit.
+           So `FILTER(isNumeric(?val))` is sufficient.
+
+           Wait, `coso:measurementValue` might be a literal `xsd:double` or `xsd:decimal`.
+           `isNumeric` handles both.
+
+           Ready to write.

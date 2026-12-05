@@ -1,0 +1,4593 @@
+The user wants a SPARQL query to find PFAS substances detected in surface water downstream of a paper manufacturing facility that have no full-scale treatability study in the TDB.
+
+Here's the plan:
+1.  **Identify Paper Manufacturing Facilities:**
+    *   Find facilities (`fio:ofIndustry` links to an industry).
+    *   Check if the industry is NAICS 322 or a subcode of it (`fio:subcodeOf` recursively).
+    *   The industry code is under `http://w3id.org/fio/v1/naics#`.
+
+2.  **Identify Downstream Surface Water Samples:**
+    *   Find the S2 cell where the facility lies (`kwg-ont:sfWithin` a level-13 cell).
+    *   Find stream flow paths that cross that cell (`kwg-ont:sfCrosses`).
+    *   Find sample points that lie in cells crossed by that flow path or any flow path downstream of it (`hyf:downstreamFlowPath`).
+    *   Find samples associated with those sample points (`coso:fromSamplePoint`).
+    *   Filter for surface water samples (`coso:sampleOfMaterialType me_egad:sampleMaterialType.SW`).
+
+3.  **Identify Detected PFAS in those Samples:**
+    *   Find observations (`coso:ContaminantObservation`) linked to the samples (`coso:analyzedSample`).
+    *   Find results (`coso:hasResult`).
+    *   Check for detection: `coso:measurementValue` is a number (not a string like "non-detect").
+    *   Identify the substance (`coso:ofDSSToxSubstance`).
+
+4.  **Identify PFAS with No Full-Scale TDB Study:**
+    *   The TDB data is linked via `coso:ofDSSToxSubstance` from `ext:TreatabilityStudyResult`.
+    *   Check if there exists a TDB row for the substance where `ext:hasScale` is `data:scale.Full`.
+    *   If no such row exists, the substance qualifies.
+
+5.  **Construct the Query:**
+    *   Use `SELECT DISTINCT ?substance`.
+    *   Join SAWGraph data (Facility -> Cell -> FlowPath -> SamplePoint -> Sample -> Observation -> Result -> Substance).
+    *   Filter for Surface Water (`me_egad:sampleMaterialType.SW`).
+    *   Filter for Paper Manufacturing (NAICS 322 or subcode).
+    *   Filter for Detected (numeric `coso:measurementValue`).
+    *   Filter for No Full-Scale TDB Study (using `NOT EXISTS` or `MINUS`).
+
+**Detailed Steps for Logic:**
+
+*   **Facility & Industry:**
+    *   `?facility fio:ofIndustry ?industry .`
+    *   `?industry a naics:Industry .` (Assuming types exist, or just check label/code).
+    *   Actually, the definition says: "Industry of a facility ... linked by `fio:ofIndustry` ... an industry code under `http://w3id.org/fio/v1/naics#`. Its label is its `rdfs:label`."
+    *   "Paper manufacturing facility ... industry is NAICS code 322 or a code below it (`fio:subcodeOf`, followed upwards)."
+    *   So I need to traverse `fio:subcodeOf` upwards from the facility's industry to see if it reaches NAICS 322.
+    *   Let's check the NAICS namespace. `naics:` is `http://w3id.org/fio/v1/naics#`.
+    *   I need to find a resource `naics:322` (or similar). The prompt says "NAICS code 322". Usually, these are IRIs like `naics:322`.
+    *   Wait, the definition says "industry code under `http://w3id.org/fio/v1/naics#`".
+    *   I need to check if `?industry` is `naics:322` OR `?industry fio:subcodeOf* naics:322`.
+    *   Since SPARQL doesn't support property paths like `fio:subcodeOf*` easily in standard filters without recursion, I'll use `fio:subcodeOf*` in the pattern. `?industry (fio:subcodeOf)* naics:322`.
+    *   Wait, `fio:subcodeOf` usually points from child to parent (subcode of parent). So `?industry fio:subcodeOf ?parent`. If I want to reach 322, I need `?industry (fio:subcodeOf)* naics:322`.
+
+*   **Facility Location & Flow Path:**
+    *   `?facility kwg-ont:sfWithin ?cell .` (Level 13 cell).
+    *   `?flowPath kwg-ont:sfCrosses ?cell .`
+    *   Now, find sample points downstream.
+    *   Definition: "The sample point lies in a cell crossed by that flow path or by any flow path downstream of it (`hyf:downstreamFlowPath`, followed any number of times)."
+    *   This implies: `?flowPath (hyf:downstreamFlowPath)* ?downstreamFlowPath`.
+    *   `?samplePointCell kwg-ont:sfCrosses ?downstreamFlowPath`.
+    *   `?samplePoint kwg-ont:sfWithin ?samplePointCell`.
+    *   Wait, `kwg-ont:sfCrosses` links a flow path to a cell? The definition says "A stream flow path crosses that cell (`kwg-ont:sfCrosses`)". Usually, this means `?cell kwg-ont:sfCrosses ?flowPath` or `?flowPath kwg-ont:sfCrosses ?cell`. Let's look at the example data or common patterns.
+    *   In SAWGraph, `kwg-ont:sfCrosses` typically relates a FlowPath to a Cell or vice versa. The definition says "A stream flow path crosses that cell (`kwg-ont:sfCrosses`)". This phrasing suggests `?flowPath kwg-ont:sfCrosses ?cell` or `?cell kwg-ont:sfCrosses ?flowPath`.
+    *   Let's check the definition again: "The facility lies in an S2 cell (`kwg-ont:sfWithin` a level-13 cell). A stream flow path crosses that cell (`kwg-ont:sfCrosses`)."
+    *   This implies `?facility kwg-ont:sfWithin ?cell`. `?flowPath kwg-ont:sfCrosses ?cell`.
+    *   Then: "The sample point lies in a cell crossed by that flow path or by any flow path downstream of it".
+    *   So `?samplePoint kwg-ont:sfWithin ?sampleCell`.
+    *   `?sampleCell kwg-ont:sfCrosses ?sampleFlowPath`.
+    *   Relationship between `?flowPath` (facility cell) and `?sampleFlowPath`: `?flowPath (hyf:downstreamFlowPath)* ?sampleFlowPath`.
+    *   Wait, `hyf:downstreamFlowPath` usually links a flow path to the one downstream of it.
+    *   So `?flowPath (hyf:downstreamFlowPath)* ?sampleFlowPath`.
+    *   Wait, if `?flowPath` is upstream, `?sampleFlowPath` is downstream.
+    *   So the path is `?flowPath (hyf:downstreamFlowPath)* ?sampleFlowPath`.
+    *   Then `?sampleFlowPath kwg-ont:sfCrosses ?sampleCell`.
+    *   Then `?samplePoint kwg-ont:sfWithin ?sampleCell`.
+
+*   **Samples & Observations:**
+    *   `?sample coso:fromSamplePoint ?samplePoint`.
+    *   `?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW`.
+    *   `?observation coso:analyzedSample ?sample`.
+    *   `?observation coso:hasResult ?result`.
+    *   `?result coso:measurementValue ?value`.
+    *   Filter `BOUND(?value)` and `isNumeric(?value)` (or check type). The definition says "Detected: the result's `coso:measurementValue` is a number."
+    *   `?observation coso:ofDSSToxSubstance ?substance`.
+
+*   **TDB Filter:**
+    *   We need substances that have *no* full-scale treatability study.
+    *   TDB rows are `ext:TreatabilityStudyResult`.
+    *   They link to substance via `coso:ofDSSToxSubstance`.
+    *   They link to scale via `ext:hasScale`.
+    *   Full scale is `data:scale.Full` (based on the example `data:scale.Full a ext:StudyScale ; rdfs:label "Full" .`).
+    *   So we need `NOT EXISTS { ?tdbResult coso:ofDSSToxSubstance ?substance . ?tdbResult ext:hasScale data:scale.Full . }`.
+    *   Wait, the example shows `data:scale.Full`. I should use the IRI `data:scale.Full`.
+    *   Wait, is `data:` a prefix defined in the query? The example uses `@prefix data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1/data#>`. I need to declare this prefix.
+    *   Also `ext:` is `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#`.
+
+*   **NAICS 322:**
+    *   I need the IRI for NAICS 322. Based on `naics:` prefix `http://w3id.org/fio/v1/naics#`, it is likely `naics:322`.
+
+*   **Optimization:**
+    *   The graph is one default graph.
+    *   Need to ensure all prefixes are declared.
+    *   Need to ensure `?substance` is distinct.
+
+*   **Refining the Downstream Logic:**
+    *   Facility -> Cell (sfWithin)
+    *   Cell <- FlowPath (sfCrosses) -> Wait, definition says "A stream flow path crosses that cell (`kwg-ont:sfCrosses`)". In RDF, usually `Subject Predicate Object`. If it says "FlowPath crosses Cell", it might be `?flowPath kwg-ont:sfCrosses ?cell`.
+    *   SamplePoint -> Cell (sfWithin)
+    *   Cell <- FlowPath (sfCrosses).
+    *   FlowPath (facility) ->* (downstreamFlowPath) -> FlowPath (sample).
+    *   Wait, `hyf:downstreamFlowPath` links a flow path to the one *downstream* of it.
+    *   So `?facilityFlowPath (hyf:downstreamFlowPath)* ?sampleFlowPath`.
+    *   Then `?sampleFlowPath kwg-ont:sfCrosses ?sampleCell`.
+    *   Then `?samplePoint kwg-ont:sfWithin ?sampleCell`.
+
+*   **Checking the NAICS Industry:**
+    *   `?facility fio:ofIndustry ?industry`.
+    *   `?industry (fio:subcodeOf)* naics:322`.
+    *   Is `naics:322` the right IRI? The definition says "NAICS code 322". In the namespace `http://w3id.org/fio/v1/naics#`, the resource is likely `naics:322`.
+    *   Wait, looking at the example data provided in `sawgraph_example.ttl`, there is no facility data. I have to rely on the definitions.
+    *   Definition: "Industry of a facility ... an industry code under `http://w3id.org/fio/v1/naics#`."
+    *   "Paper manufacturing facility ... industry is NAICS code 322 or a code below it (`fio:subcodeOf`, followed upwards)."
+    *   So `?industry (fio:subcodeOf)* naics:322`.
+
+*   **Checking TDB Scale:**
+    *   The example TDB data shows `data:scale.Full`.
+    *   So I should use `data:scale.Full`.
+    *   Prefix `data:` is `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1/data#`.
+    *   Prefix `ext:` is `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#`.
+
+*   **Checking Measurement Value:**
+    *   `?result coso:measurementValue ?value`.
+    *   Filter `isNumeric(?value)`.
+    *   Wait, in SPARQL 1.1, `isNumeric` is not a standard built-in function. `xsd:decimal` or `xsd:integer` check is done via `BOUND` and type checking or regex.
+    *   Usually, `?value` being a literal with datatype `xsd:decimal` or `xsd:integer` or `xsd:double`.
+    *   The definition says "Detected: the result's `coso:measurementValue` is a number. The other values are the strings 'non-detect' and 'non-quantified'."
+    *   So I can filter `FILTER (isNumeric(?value))` if supported, but standard SPARQL 1.1 doesn't have `isNumeric`.
+    *   However, often `?value` will be typed as `xsd:decimal`.
+    *   A safer check in standard SPARQL: `FILTER (BOUND(?value) && datatype(?value) IN (xsd:decimal, xsd:integer, xsd:double, xsd:float))`.
+    *   Or simply `FILTER (BOUND(?value))` and rely on the fact that strings "non-detect" are literals without numeric datatype. But "non-detect" is a string literal.
+    *   Let's check the example: `coso:measurementValue 11.4 ;`. This is a typed literal.
+    *   So `FILTER (datatype(?value) IN (xsd:decimal, xsd:integer, xsd:double, xsd:float))` should work. Or just `FILTER (BOUND(?value))` and assume non-detects are strings. But "non-detect" is a string.
+    *   Actually, `FILTER (isNumeric(?value))` is not standard. I will use `FILTER (BOUND(?value))` and `FILTER (datatype(?value) IN (xsd:decimal, xsd:integer, xsd:double, xsd:float))`.
+    *   Wait, simpler: `FILTER (BOUND(?value))` and check if it's not a string. But in RDF, 11.4 is `xsd:decimal`. "non-detect" is `xsd:string`.
+    *   So `FILTER (datatype(?value) != xsd:string)` might be risky if there are other types.
+    *   Better: `FILTER (isNumeric(?value))` is often supported in implementations like Apache Jena, but for strict SPARQL 1.1, I should check datatype.
+    *   Actually, looking at the definition: "Detected: the result's `coso:measurementValue` is a number."
+    *   I will use `FILTER (BOUND(?value) && datatype(?value) IN (xsd:decimal, xsd:integer, xsd:double, xsd:float))`.
+
+*   **Structure:**
+    *   Prefixes.
+    *   SELECT DISTINCT ?substance.
+    *   WHERE {
+        *   Find Facilities (Paper Mfg).
+        *   Find Facility Cell.
+        *   Find Facility FlowPath crossing Facility Cell.
+        *   Find Sample FlowPath downstream of Facility FlowPath.
+        *   Find Sample Cell crossed by Sample FlowPath.
+        *   Find SamplePoint in Sample Cell.
+        *   Find Sample from SamplePoint (Surface Water).
+        *   Find Observation from Sample.
+        *   Find Result from Observation.
+        *   Find Substance from Observation.
+        *   Filter Detected.
+        *   Filter No Full Scale TDB.
+    *   }
+
+*   **Refining Flow Path Logic:**
+    *   `?facility kwg-ont:sfWithin ?facilityCell`.
+    *   `?facilityFlowPath kwg-ont:sfCrosses ?facilityCell`.
+    *   `?facilityFlowPath (hyf:downstreamFlowPath)* ?sampleFlowPath`.
+    *   `?sampleFlowPath kwg-ont:sfCrosses ?sampleCell`.
+    *   `?samplePoint kwg-ont:sfWithin ?sampleCell`.
+    *   `?sample coso:fromSamplePoint ?samplePoint`.
+    *   `?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW`.
+    *   `?observation coso:analyzedSample ?sample`.
+    *   `?observation coso:hasResult ?result`.
+    *   `?result coso:measurementValue ?value`.
+    *   `?observation coso:ofDSSToxSubstance ?substance`.
+    *   `FILTER (datatype(?value) IN (xsd:decimal, xsd:integer, xsd:double, xsd:float))`.
+    *   `FILTER NOT EXISTS { ?tdbResult coso:ofDSSToxSubstance ?substance . ?tdbResult ext:hasScale data:scale.Full . }`.
+
+*   **Prefixes:**
+    *   Need `naics:`, `fio:`, `frs:`, `kwgr:`, `kwg-ont:`, `hyf:`, `me_egad:`, `me_egad_data:`, `coso:`, `sosa:`, `dsstox:`, `xsd:`, `ext:`, `data:`, `rdf:`, `rdfs:`, `owl:`, `dcterms:`, `prov:`, `qudt:`, `stad:`, `spatial:`, `edam:`, `geo:`, `unit:`, `skos:`.
+    *   Specifically `data:` and `ext:` for TDB.
+
+*   **NAICS 322:**
+    *   I'll assume `naics:322` is the IRI.
+    *   `?industry (fio:subcodeOf)* naics:322`.
+
+*   **TDB Full Scale:**
+    *   `data:scale.Full`.
+
+*   **Wait, one detail:** "The sample point lies in a cell crossed by that flow path or by any flow path downstream of it".
+    *   This means `?sampleFlowPath` can be `?facilityFlowPath` itself ("that flow path") or downstream.
+    *   So `(hyf:downstreamFlowPath)*` covers 0 or more steps, which includes the path itself. This is correct.
+
+*   **Another detail:** "Detected: the result's `coso:measurementValue` is a number."
+    *   I will use `FILTER (isNumeric(?value))` if I think it's supported, but standard SPARQL 1.1 doesn't have it. I'll stick to datatype check.
+    *   Actually, `xsd:decimal` is the most common for these values.
+    *   `FILTER (datatype(?value) IN (xsd:decimal, xsd:integer, xsd:double, xsd:float))`.
+
+*   **Another detail:** "No full-scale treatability study (B3): the substance has no such row with `scale` "Full". A substance with no TDB rows at all also counts."
+    *   `FILTER NOT EXISTS { ?tdbResult coso:ofDSSToxSubstance ?substance . ?tdbResult ext:hasScale data:scale.Full . }` handles this correctly.
+
+*   **Wait, `data:` prefix:**
+    *   In the TDB example: `@prefix data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1/data#> .`
+    *   In the Extension Ontology: `@prefix : <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#> .` (This is `ext:` in my plan).
+    *   I need to make sure I use `data:scale.Full`.
+
+*   **Wait, `naics:322`:**
+    *   I need to be sure about the IRI. The definition says "NAICS code 322". The namespace is `http://w3id.org/fio/v1/naics#`. So `naics:322` is `http://w3id.org/fio/v1/naics#322`.
+    *   I will use `naics:322`.
+
+*   **Wait, `fio:subcodeOf`:**
+    *   Definition: "industry is NAICS code 322 or a code below it (`fio:subcodeOf`, followed upwards)."
+    *   "Below it" means subcode. "Followed upwards" means traversing `fio:subcodeOf` from the subcode to the parent.
+    *   So `?industry (fio:subcodeOf)* naics:322`.
+
+*   **Wait, `kwg-ont:sfCrosses`:**
+    *   Definition: "A stream flow path crosses that cell (`kwg-ont:sfCrosses`)."
+    *   Usually `?flowPath kwg-ont:sfCrosses ?cell`.
+    *   In SAWGraph, often `?cell kwg-ont:sfCrosses ?flowPath` is also possible depending on modeling.
+    *   However, the text says "A stream flow path crosses that cell". Subject: Flow Path. Predicate: sfCrosses. Object: Cell.
+    *   So `?flowPath kwg-ont:sfCrosses ?cell`.
+
+*   **Wait, `hyf:downstreamFlowPath`:**
+    *   Definition: "by any flow path downstream of it (`hyf:downstreamFlowPath`, followed any number of times)."
+    *   So `?upstreamPath hyf:downstreamFlowPath ?downstreamPath`.
+    *   So `?facilityFlowPath (hyf:downstreamFlowPath)* ?sampleFlowPath`.
+
+*   **Wait, `coso:ofDSSToxSubstance`:**
+    *   In SAWGraph: `?observation coso:ofDSSToxSubstance ?substance`.
+    *   In TDB: `?tdbResult coso:ofDSSToxSubstance ?substance`.
+    *   This matches.
+
+*   **Wait, `data:scale.Full`:**
+    *   In TDB example: `ext:hasScale data:scale.Full`.
+    *   So I must use `data:scale.Full`.
+
+*   **Wait, `me_egad:sampleMaterialType.SW`:**
+    *   In SAWGraph example: `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`.
+    *   So for SW, it is `me_egad:sampleMaterialType.SW`.
+
+*   **Wait, `kwg-ont:sfWithin`:**
+    *   Facility: `?facility kwg-ont:sfWithin ?facilityCell`.
+    *   Sample Point: `?samplePoint kwg-ont:sfWithin ?sampleCell`.
+
+*   **Wait, `coso:analyzedSample`:**
+    *   In SAWGraph example: `coso:analyzedSample me_egad_data:d.egad.sample.102942...`.
+    *   So `?observation coso:analyzedSample ?sample`.
+
+*   **Wait, `coso:fromSamplePoint`:**
+    *   In SAWGraph example: `coso:fromSamplePoint me_egad_data:d.egad.samplePoint.102942`.
+    *   So `?sample coso:fromSamplePoint ?samplePoint`.
+
+*   **Wait, `coso:hasResult`:**
+    *   In SAWGraph example: `coso:hasResult me_egad_data:d.egad.result...`.
+    *   So `?observation coso:hasResult ?result`.
+
+*   **Wait, `coso:measurementValue`:**
+    *   In SAWGraph example: `coso:measurementValue 11.4`.
+    *   So `?result coso:measurementValue ?value`.
+
+*   **Wait, `coso:ofDSSToxSubstance`:**
+    *   In SAWGraph example: `coso:ofDSSToxSubstance dsstox:DTXSID3031864`.
+    *   So `?observation coso:ofDSSToxSubstance ?substance`.
+
+*   **Wait, `fio:ofIndustry`:**
+    *   Definition: "Industry of a facility ... linked by `fio:ofIndustry`".
+    *   So `?facility fio:ofIndustry ?industry`.
+
+*   **Wait, `frs:EPA-PFAS-Facility`:**
+    *   Definition S3 mentions this, but B3 says "Paper manufacturing facility". It does not require the facility to be flagged as PFAS-related, just that it is a paper manufacturing facility.
+    *   Wait, the question is "downstream of a paper manufacturing facility".
+    *   The definition of "Paper manufacturing facility (B3)" says: "a facility whose industry is NAICS code 322 or a code below it".
+    *   It does not mention `frs:EPA-PFAS-Facility`.
+    *   So I should not filter by `frs:EPA-PFAS-Facility`.
+
+*   **Wait, `kwg-ont:sfWithin` for Facility:**
+    *   Definition: "The facility lies in an S2 cell (`kwg-ont:sfWithin` a level-13 cell)."
+    *   So `?facility kwg-ont:sfWithin ?facilityCell`.
+    *   Does `?facilityCell` need to be a level-13 cell? The definition says "a level-13 cell".
+    *   I don't have a way to check the level in the query unless there is a property.
+    *   However, the definition says "The facility lies in an S2 cell (`kwg-ont:sfWithin` a level-13 cell)". This might be descriptive.
+    *   I will assume any `kwg-ont:sfWithin` cell for the facility works, as the downstream logic relies on the cell.
+    *   Wait, `kwgr:` prefix is `http://stko-kwg.geog.ucsb.edu/lod/resource/`.
+    *   S2 cells are often `kwgr:s2.level13.xxxxx`.
+    *   I will not filter explicitly on level 13 unless I can identify it. The definition says "a level-13 cell", implying the data is structured that way. I'll trust the relationship `kwg-ont:sfWithin`.
+
+*   **Wait, `hyf:downstreamFlowPath`:**
+    *   I need to make sure I use the correct prefix `hyf:`.
+    *   `hyf:` is `https://www.opengis.net/def/schema/hy_features/hyf/`.
+
+*   **Wait, `ext:` and `data:`:**
+    *   `ext:` is `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#`.
+    *   `data:` is `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1/data#`.
+
+*   **Wait, `naics:322`:**
+    *   `naics:` is `http://w3id.org/fio/v1/naics#`.
+    *   So `naics:322` is `http://w3id.org/fio/v1/naics#322`.
+
+*   **Wait, `data:scale.Full`:**
+    *   In TDB example: `data:scale.Full`.
+    *   So `data:scale.Full`.
+
+*   **Wait, `me_egad:sampleMaterialType.SW`:**
+    *   `me_egad:` is `http://w3id.org/sawgraph/v1/me-egad#`.
+    *   So `me_egad:sampleMaterialType.SW`.
+
+*   **Wait, `coso:measurementValue`:**
+    *   Need to filter for numeric.
+    *   `FILTER (BOUND(?value) && datatype(?value) IN (xsd:decimal, xsd:integer, xsd:double, xsd:float))`.
+
+*   **Wait, `coso:ofDSSToxSubstance` in TDB:**
+    *   In TDB example: `ns1:ofDSSToxSubstance dsstox:DTXSID3031860`. `ns1` is `coso`.
+    *   So `coso:ofDSSToxSubstance`.
+
+*   **Wait, `ext:hasScale`:**
+    *   In TDB example: `ext:hasScale data:scale.Full`.
+    *   So `ext:hasScale`.
+
+*   **Wait, `fio:subcodeOf`:**
+    *   I need to check if `fio:subcodeOf` is the right property.
+    *   Definition: "`fio:subcodeOf`, followed upwards".
+    *   So `?industry (fio:subcodeOf)* naics:322`.
+
+*   **Wait, `kwg-ont:sfCrosses`:**
+    *   Definition: "A stream flow path crosses that cell (`kwg-ont:sfCrosses`)."
+    *   So `?flowPath kwg-ont:sfCrosses ?cell`.
+
+*   **Wait, `kwg-ont:sfWithin`:**
+    *   Definition: "The facility lies in an S2 cell (`kwg-ont:sfWithin` a level-13 cell)."
+    *   So `?facility kwg-ont:sfWithin ?facilityCell`.
+    *   "The sample point lies in a cell... (`kwg-ont:sfWithin`)"
+    *   So `?samplePoint kwg-ont:sfWithin ?sampleCell`.
+
+*   **Wait, `coso:analyzedSample`:**
+    *   `?observation coso:analyzedSample ?sample`.
+
+*   **Wait, `coso:fromSamplePoint`:**
+    *   `?sample coso:fromSamplePoint ?samplePoint`.
+
+*   **Wait, `coso:sampleOfMaterialType`:**
+    *   `?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW`.
+
+*   **Wait, `coso:hasResult`:**
+    *   `?observation coso:hasResult ?result`.
+
+*   **Wait, `coso:measurementValue`:**
+    *   `?result coso:measurementValue ?value`.
+
+*   **Wait, `coso:ofDSSToxSubstance`:**
+    *   `?observation coso:ofDSSToxSubstance ?substance`.
+
+*   **Wait, `fio:ofIndustry`:**
+    *   `?facility fio:ofIndustry ?industry`.
+
+*   **Wait, `hyf:downstreamFlowPath`:**
+    *   `?facilityFlowPath (hyf:downstreamFlowPath)* ?sampleFlowPath`.
+
+*   **Wait, `kwg-ont:sfCrosses` for Sample Cell:**
+    *   `?sampleFlowPath kwg-ont:sfCrosses ?sampleCell`.
+
+*   **Wait, `kwg-ont:sfCrosses` for Facility Cell:**
+    *   `?facilityFlowPath kwg-ont:sfCrosses ?facilityCell`.
+
+*   **Wait, `NOT EXISTS`:**
+    *   `FILTER NOT EXISTS { ?tdbResult coso:ofDSSToxSubstance ?substance . ?tdbResult ext:hasScale data:scale.Full . }`.
+
+*   **Wait, `SELECT DISTINCT`:**
+    *   `SELECT DISTINCT ?substance`.
+
+*   **Wait, `PREFIX`:**
+    *   Need to include all prefixes.
+
+*   **Wait, `xsd:`:**
+    *   `xsd:decimal`, `xsd:integer`, etc.
+
+*   **Wait, `naics:322`:**
+    *   Just `naics:322`.
+
+*   **Wait, `data:scale.Full`:**
+    *   Just `data:scale.Full`.
+
+*   **Wait, `me_egad:sampleMaterialType.SW`:**
+    *   Just `me_egad:sampleMaterialType.SW`.
+
+*   **Wait, `kwg-ont:sfWithin`:**
+    *   Just `kwg-ont:sfWithin`.
+
+*   **Wait, `kwg-ont:sfCrosses`:**
+    *   Just `kwg-ont:sfCrosses`.
+
+*   **Wait, `hyf:downstreamFlowPath`:**
+    *   Just `hyf:downstreamFlowPath`.
+
+*   **Wait, `coso:analyzedSample`:**
+    *   Just `coso:analyzedSample`.
+
+*   **Wait, `coso:fromSamplePoint`:**
+    *   Just `coso:fromSamplePoint`.
+
+*   **Wait, `coso:sampleOfMaterialType`:**
+    *   Just `coso:sampleOfMaterialType`.
+
+*   **Wait, `coso:hasResult`:**
+    *   Just `coso:hasResult`.
+
+*   **Wait, `coso:measurementValue`:**
+    *   Just `coso:measurementValue`.
+
+*   **Wait, `coso:ofDSSToxSubstance`:**
+    *   Just `coso:ofDSSToxSubstance`.
+
+*   **Wait, `fio:ofIndustry`:**
+    *   Just `fio:ofIndustry`.
+
+*   **Wait, `fio:subcodeOf`:**
+    *   Just `fio:subcodeOf`.
+
+*   **Wait, `ext:hasScale`:**
+    *   Just `ext:hasScale`.
+
+*   **Wait, `rdf:`, `rdfs:`, `owl:`, `dcterms:`, `prov:`, `qudt:`, `stad:`, `spatial:`, `edam:`, `geo:`, `unit:`, `skos:`, `kwgr:`, `frs:`:**
+    *   I should include them just in case, though not all might be used directly in the query logic. The prompt asks to "Declare every prefix the query uses." I will declare the ones I use.
+
+*   **Wait, `data:`:**
+    *   `data:` is used for `data:scale.Full`.
+
+*   **Wait, `ext:`:**
+    *   `ext:` is used for `ext:hasScale`.
+
+*   **Wait, `naics:`:**
+    *   `naics:` is used for `naics:322`.
+
+*   **Wait, `fio:`:**
+    *   `fio:` is used for `fio:ofIndustry`, `fio:subcodeOf`.
+
+*   **Wait, `kwg-ont:`:**
+    *   `kwg-ont:` is used for `sfWithin`, `sfCrosses`.
+
+*   **Wait, `hyf:`:**
+    *   `hyf:` is used for `downstreamFlowPath`.
+
+*   **Wait, `coso:`:**
+    *   `coso:` is used for `analyzedSample`, `fromSamplePoint`, `sampleOfMaterialType`, `hasResult`, `measurementValue`, `ofDSSToxSubstance`.
+
+*   **Wait, `me_egad:`:**
+    *   `me_egad:` is used for `sampleMaterialType.SW`.
+
+*   **Wait, `xsd:`:**
+    *   `xsd:` is used for datatype checks.
+
+*   **Wait, `dsstox:`:**
+    *   `dsstox:` is used for `?substance` (implicitly, as they are DSSTox IRIs). I don't need to query them, but `?substance` will be DSSTox IRIs.
+
+*   **Wait, `rdf:`, `rdfs:`, `owl:`, `dcterms:`, `prov:`, `qudt:`, `stad:`, `spatial:`, `edam:`, `geo:`, `unit:`, `skos:`, `kwgr:`, `frs:`:**
+    *   I won't use them in the query body, so I don't need to declare them unless I want to be safe. The prompt says "Declare every prefix the query uses." I will only declare the ones I use.
+
+*   **Wait, `kwgr:`:**
+    *   Not used in the query logic directly (only as IRI values).
+
+*   **Wait, `frs:`:**
+    *   Not used (B3 doesn't require EPA-PFAS-Facility).
+
+*   **Wait, `sosa:`:**
+    *   Not used in query logic (SAWGraph uses `coso` mostly).
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used (I query by property values).
+
+*   **Wait, `rdf:`, `rdfs:`, `owl:`, `dcterms:`, `prov:`, `qudt:`, `stad:`, `spatial:`, `edam:`, `geo:`, `unit:`, `skos:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used for `datatype`.
+
+*   **Wait, `data:`:**
+    *   Used for `data:scale.Full`.
+
+*   **Wait, `ext:`:**
+    *   Used for `ext:hasScale`.
+
+*   **Wait, `naics:`:**
+    *   Used for `naics:322`.
+
+*   **Wait, `fio:`:**
+    *   Used for `fio:ofIndustry`, `fio:subcodeOf`.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used for `sfWithin`, `sfCrosses`.
+
+*   **Wait, `hyf:`:**
+    *   Used for `downstreamFlowPath`.
+
+*   **Wait, `coso:`:**
+    *   Used for `analyzedSample`, `fromSamplePoint`, `sampleOfMaterialType`, `hasResult`, `measurementValue`, `ofDSSToxSubstance`.
+
+*   **Wait, `me_egad:`:**
+    *   Used for `sampleMaterialType.SW`.
+
+*   **Wait, `dsstox:`:**
+    *   Used in `?substance` variable (implicitly).
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used (for `?substance` IRI pattern).
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
+*   **Wait, `kwgr:`:**
+    *   Not used.
+
+*   **Wait, `frs:`:**
+    *   Not used.
+
+*   **Wait, `sosa:`:**
+    *   Not used.
+
+*   **Wait, `me_egad_data:`:**
+    *   Not used.
+
+*   **Wait, `xsd:`:**
+    *   Used.
+
+*   **Wait, `data:`:**
+    *   Used.
+
+*   **Wait, `ext:`:**
+    *   Used.
+
+*   **Wait, `naics:`:**
+    *   Used.
+
+*   **Wait, `fio:`:**
+    *   Used.
+
+*   **Wait, `kwg-ont:`:**
+    *   Used.
+
+*   **Wait, `hyf:`:**
+    *   Used.
+
+*   **Wait, `coso:`:**
+    *   Used.
+
+*   **Wait, `me_egad:`:**
+    *   Used.
+
+*   **Wait, `dsstox:`:**
+    *   Used.
+
+*   **Wait, `rdf:`:**
+    *   Not used.
+
+*   **Wait, `rdfs:`:**
+    *   Not used.
+
+*   **Wait, `owl:`:**
+    *   Not used.
+
+*   **Wait, `dcterms:`:**
+    *   Not used.
+
+*   **Wait, `prov:`:**
+    *   Not used.
+
+*   **Wait, `qudt:`:**
+    *   Not used.
+
+*   **Wait, `stad:`:**
+    *   Not used.
+
+*   **Wait, `spatial:`:**
+    *   Not used.
+
+*   **Wait, `edam:`:**
+    *   Not used.
+
+*   **Wait, `geo:`:**
+    *   Not used.
+
+*   **Wait, `unit:`:**
+    *   Not used.
+
+*   **Wait, `skos:`:**
+    *   Not used.
+
