@@ -1,0 +1,201 @@
+*   Goal: Find treatment processes that have a full-scale study reporting at least 90% removal for *each* of the distinct PFAS detected at the private drinking-water well with the most distinct PFAS detected.
+    *   Constraints:
+        *   Private drinking-water well: `coso:ofFeatureType me_egad:featureType.PWSW`.
+        *   Detected: `coso:measurementValue` is a number.
+        *   Most distinct PFAS: The well(s) with the maximum count of distinct `coso:ofDSSToxSubstance`.
+        *   Treatment Process: `ext:TreatmentProcess`.
+        *   Full-scale study: `ext:scale` where label is "Full" (or linked to `ext:Full`).
+        *   At least 90% removal: `ext:removalValue >= 90` and `ext:removalType = "Percent Removal"`.
+    *   Logical structure:
+        1.  Find the well(s) with the maximum number of distinct PFAS.
+        2.  For those wells, find substances they have.
+        3.  Filter processes that satisfy the ">= 90% full-scale" condition for *all* those substances.
+
+    *   The error "error at 23:1: expected ENCODE_FOR_URI" usually occurs when a subquery is used in a way the parser doesn't like, or there's a syntax error in the `FILTER` or `SELECT` blocks.
+    *   Looking at the previous query:
+        ```sparql
+        FILTER(?cnt = (
+          SELECT (MAX(?cnt_max) AS ?m)
+          WHERE { ... }
+        ))
+        ```
+    *   Wait, SPARQL 1.1 does *not* allow a subquery directly inside a `FILTER` like that. Subqueries must be in the `WHERE` clause (though they can be joined).
+    *   Correct way to find the maximum is usually to calculate counts in a subquery, then find the max of those counts, and then filter.
+
+    *   *Step 1: Find the max count of distinct PFAS among private wells.*
+        ```sparql
+        {
+          SELECT (MAX(?cnt) AS ?maxCnt)
+          WHERE {
+            SELECT ?well (COUNT(DISTINCT ?s) AS ?cnt)
+            WHERE {
+              ?well coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?well ;
+                 coso:ofDSSToxSubstance ?s ;
+                 coso:hasResult ?r .
+              ?r coso:measurementValue ?v .
+              FILTER(isNumber(?v))
+            }
+            GROUP BY ?well
+          }
+        }
+        ```
+    *   *Step 2: Find wells that have this max count.*
+        ```sparql
+        {
+          SELECT ?well
+          WHERE {
+            ?well coso:ofFeatureType me_egad:featureType.PWSW .
+            {
+              SELECT ?well (COUNT(DISTINCT ?s) AS ?cnt)
+              WHERE {
+                ?well coso:ofFeatureType me_egad:featureType.PWSW .
+                ?o coso:observedAtSamplePoint ?well ;
+                     coso:ofDSSToxSubstance ?s ;
+                     coso:hasResult ?r .
+                ?r coso:measurementValue ?v .
+                FILTER(isNumber(?v))
+              }
+              GROUP BY ?well
+            }
+            # We need ?maxCnt here from the outer scope
+          }
+        }
+        ```
+        Wait, I can combine these. Let's use a subquery to get the counts, and then filter them against the maximum.
+
+    *   *Correct logic for "most distinct PFAS":*
+        ```sparql
+        {
+          SELECT ?well
+          WHERE {
+            {
+              SELECT ?well (COUNT(DISTINCT ?s) AS ?cnt)
+              WHERE {
+                ?well coso:ofFeatureType me_egad:featureType.PWSW .
+                ?o coso:observedAtSamplePoint ?well ;
+                   coso:ofDSSToxSubstance ?s ;
+                   coso:hasResult ?r .
+                ?r coso:measurementValue ?v .
+                FILTER(isNumber(?v))
+              }
+              GROUP BY ?well
+            }
+            {
+              SELECT (MAX(?cnt_max) AS ?maxCnt)
+              WHERE {
+                SELECT ?w_max (COUNT(DISTINCT ?s_max) AS ?cnt_max)
+                WHERE {
+                  ?w_max coso:ofFeatureType me_egad:featureType.PWSW .
+                  ?o_max coso:observedAtSamplePoint ?w_max ;
+                       coso:ofDSSToxSubstance ?s_max ;
+                       coso:hasResult ?r_max .
+                  ?r_max coso:measurementValue ?v_max .
+                  FILTER(isNumber(?v_max))
+                }
+                GROUP BY ?w_max
+              }
+            }
+            FILTER(?cnt = ?maxCnt)
+          }
+        }
+        ```
+
+    *   *Step 3: Universal quantification for processes.*
+        For a chosen `?well`, we want `?processName` such that for every `?sub` detected at `?well`, there is a TDB result `?removal` for that `?sub` and `?process` with `scale="Full"` and `removalValue >= 90`.
+
+        ```sparql
+        ?process a ext:TreatmentProcess .
+        ?process rdfs:label ?processName .
+        FILTER NOT EXISTS {
+           # substance detected at well
+           ?obs coso:observedAtSamplePoint ?well ;
+                coso:ofDSSToxSubstance ?sub ;
+                coso:hasResult ?res .
+           ?res coso:measurementValue ?val .
+           FILTER(isNumber(?val))
+
+           # BUT this substance is NOT handled by this process with 90%+ full-scale
+           FILTER NOT EXISTS {
+             ?removal ext:treatmentProcess ?process ;
+                      ext:formOfContaminant ?sub ;
+                      ext:scale ?scale ;
+                      ext:removalValue ?rv ;
+                      ext:removalType ?rt .
+             ?scale rdfs:label "Full" .
+             FILTER(?rt = "Percent Removal" && ?rv >= 90)
+           }
+        }
+        ```
+
+    *   Prefixes included.
+    *   `?well` is the variable for the well.
+    *   `?processName` is the returned variable.
+    *   `DISTINCT` used to handle ties in wells.
+
+    Wait, there is a potential issue with `ext:scale ?scale`. In the example data, `ext:scale` is used as an object property pointing to a resource like `data:scale.Full`, and that resource has `rdfs:label "Full"`. This matches my logic.
+
+    Let's double check the "most distinct PFAS" logic again.
+    If I use two subqueries in the `WHERE` clause:
+    Subquery 1: `SELECT ?well ?cnt ... GROUP BY ?well`
+    Subquery 2: `SELECT (MAX(?cnt_max) AS ?maxCnt) ...`
+    Then `FILTER(?cnt = ?maxCnt)`
+    This is valid SPARQL 1.1.
+
+    *   Private drinking-water well: `coso:ofFeatureType me_egad:featureType.PWSW`. Correct.
+    *   Detected: `coso:measurementValue` is a number. Correct.
+    *   Distinct PFAS: `COUNT(DISTINCT ?s)` where `?s` is `coso:ofDSSToxSubstance`. Correct.
+    *   Process: `ext:TreatmentProcess`. Correct.
+    *   Full-scale: `ext:scale` has label "Full". Correct.
+    *   90% removal: `ext:removalValue >= 90` and `ext:removalType = "Percent Removal"`. Correct.
+    *   "For each of those PFAS": `FILTER NOT EXISTS { ... PFAS detected ... FILTER NOT EXISTS { ... treatment result ... } }`. Correct.
+
+    Check if there is any other way to get the "most distinct PFAS" well.
+    I could use `ORDER BY DESC(?cnt) LIMIT 1`, but the prompt says "If several wells tie, the answer covers each of them." `LIMIT 1` would not work. The `MAX` approach is necessary.
+
+    Wait, a small detail: `?sub` in SAWGraph is a DSSTox URI. In TDB, `ext:formOfContaminant` also links to a substance. The extension ontology says:
+    `ext:formOfContaminant rdf:type owl:ObjectProperty ; rdfs:range ext:Substance .`
+    And the data shows `ext:formOfContaminant <http://w3id.org/DSSTox/v1/DTXSID3031860>`.
+    Since both the SAWGraph `coso:ofDSSToxSubstance` and TDB `ext:formOfContaminant` use DSSTox URIs, the join `ext:formOfContaminant ?sub` where `?sub` comes from `coso:ofDSSToxSubstance` is correct.
+
+    One last check on the "most distinct" logic:
+    ```sparql
+    {
+      SELECT ?well
+      WHERE {
+        {
+          SELECT ?well (COUNT(DISTINCT ?s) AS ?cnt)
+          WHERE {
+            ?well coso:ofFeatureType me_egad:featureType.PWSW .
+            ?o coso:observedAtSamplePoint ?well ;
+               coso:ofDSSToxSubstance ?s ;
+               coso:hasResult ?r .
+            ?r coso:measurementValue ?v .
+            FILTER(isNumber(?v))
+          }
+          GROUP BY ?well
+        }
+        {
+          SELECT (MAX(?cnt_max) AS ?maxCnt)
+          WHERE {
+            {
+              SELECT ?w_max (COUNT(DISTINCT ?s_max) AS ?cnt_max)
+              WHERE {
+                ?w_max coso:ofFeatureType me_egad:featureType.PWSW .
+                ?o_max coso:observedAtSamplePoint ?w_max ;
+                     coso:ofDSSToxSubstance ?s_max ;
+                     coso:hasResult ?r_max .
+                ?r_max coso:measurementValue ?v_max .
+                FILTER(isNumber(?v_max))
+              }
+              GROUP BY ?w_max
+            }
+          }
+        }
+        FILTER(?cnt = ?maxCnt)
+      }
+    }
+    ```
+    Is the `MAX` subquery nested correctly?
+    `SELECT (MAX(?cnt_max) AS ?maxCnt) WHERE { SELECT ?w_max (COUNT(DISTINCT ?s_max) AS ?cnt_max) ... GROUP BY ?w_max }`
+    Yes, this is a standard way to get a global max in SPARQL.

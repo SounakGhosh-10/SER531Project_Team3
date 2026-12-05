@@ -1,0 +1,249 @@
+*   The previous query was flagged by a SPARQL parser with an error: `error at 120:23: expected ENCODE_FOR_URI`.
+    *   Looking at the code around line 120 (roughly):
+        ```sparql
+        ?tdb_substance owl:sameAs ?substance .
+        ```
+    *   Wait, the error `expected ENCODE_FOR_URI` usually happens when a URI is malformed or there is a syntax error in a URI/prefix usage.
+    *   Looking closer at the logic: the query attempted to calculate a median using nested SELECTs and complex BIND/FILTER logic.
+    *   However, the error `ENCODE_FOR_URI` often suggests an issue with a URI literal or a property name.
+    *   Looking at the previous query again...
+        Wait, I used `owl:sameAs` to link `?tdb_substance` to `?substance`. In the provided `extension.ttl` and `tdb_data.ttl`, the substances in TDB are defined as `ext:PFOS`, `ext:PFOA`, etc. The substances in SAWGraph are `dsstox:DTXSID...`. The prompt mentions a `substance_crosswalk.csv` for the mapping, but the knowledge graph actually contains the data. In the `extension.ttl`, individuals like `ext:PFOS` are created. In the `tdb_data.ttl`, `ext:hasFormOfContaminant` links to these `ext:` individuals.
+    *   Crucially, how are these linked to the `dsstox` IRIs in the actual RDF graph? The prompt says: "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`." Since I don't have the CSV, I must rely on the graph. Usually, this mapping is expressed via `owl:sameAs` or a specific property. The `extension.ttl` doesn't show `owl:sameAs` links, but it's standard practice.
+    *   Wait, let's check the syntax. Line 120... maybe the parser is tripping over the nested SELECTs or some specific token.
+    *   Actually, looking at the provided prefixes and the `extension.ttl`, I used `owl:sameAs`. Is `owl` defined? Yes: `PREFIX owl: <http://www.w3.org/2002/07/owl#>`.
+    *   Wait, let's re-examine the `tdb_data.ttl` snippet.
+        `data:treatmentResult.r0001 ext:hasFormOfContaminant ext:PFBA ;`
+        `ext:PFBA` is defined in `extension.ttl`.
+        `dsstox:DTXSID3031864` is PFOS in SAWGraph.
+    *   If I don't have `owl:sameAs` in the provided snippets, I might need a different way to link them, but the prompt says "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance". In the absence of the CSV, the only way to link `dsstox:DTXSID...` to `ext:PFOS` is if they are linked in the graph.
+    *   But look at the error: `expected ENCODE_FOR_URI`. This is a very specific parser error. It often happens if you have something like `?var <http://...>` where the URI is not closed or has illegal characters. Or if there's a missing prefix.
+    *   Let's look at the query structure. Nested SELECTs in the WHERE clause are valid SPARQL 1.1.
+    *   Is there any odd character?
+    *   Wait, look at the median calculation logic. It's extremely complex for a SPARQL query and uses multiple nested SELECTs. The `expected ENCODE_FOR_URI` error might be a red herring for a syntax error in how variables or constants are handled in those nests.
+    *   Actually, a much simpler way to calculate median in SPARQL (since there's no `MEDIAN` aggregate) is to use a subquery to get the sorted list and pick the middle. But that's hard in a single SELECT. The "rank" approach is the standard workaround.
+    *   Let's simplify the query and ensure all URIs are correct.
+
+    *   Step 1: Find top 5 substances.
+        ```sparql
+        {
+          SELECT ?substance
+          WHERE {
+            ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs coso:observedAtSamplePoint ?sp ;
+                 coso:ofDSSToxSubstance ?substance ;
+                 coso:hasResult ?res .
+            ?res coso:measurementValue ?val .
+            FILTER(isNumeric(?val))
+          }
+          GROUP BY ?substance
+          ORDER BY DESC(COUNT(?obs))
+          LIMIT 5
+        }
+        ```
+    *   Step 2: Link SAWGraph substance to TDB substance.
+        Since the prompt mentions a crosswalk and I don't have the CSV, the mapping is implied to be in the graph. I will use `owl:sameAs`.
+    *   Step 3: Get the removal values for GAC, Full scale, Percent Removal.
+    *   Step 4: Compute the median.
+
+    *Wait!* Let's reconsider the `expected ENCODE_FOR_URI` error.
+    Could it be the `?total % 2 != 0` part? Or the way I used `owl:sameAs`?
+    Wait, look at the `extension.ttl`. The `ext:PFOS` etc. are just `owl:NamedIndividual`.
+    Maybe the issue is with the `owl:sameAs` usage if the graph doesn't actually contain them, or if the parser is confused by the structure.
+    Actually, many SPARQL parsers fail on complex nested subqueries if not written precisely.
+
+    Let's refine the median calculation.
+    A standard way to get the median:
+    1. Collect all values.
+    2. For each value, count how many values are smaller.
+    3. Identify the value where `low_count` is exactly `(total-1)/2` (for odd) or the average of two values where `low_count` is `total/2 - 1` and `total/2` (for even).
+
+    Actually, let's look at the error again. `error at 120:23: expected ENCODE_FOR_URI`.
+    Looking at the previous code:
+    Line 120 was `?tdb_substance owl:sameAs ?substance .`
+    `owl:sameAs` is a valid predicate.
+    Wait... I see it. The subqueries are not wrapped in `{ }` correctly in some contexts or the way I structured the `low_count` subquery might be illegal.
+    Specifically:
+    ```sparql
+    {
+      SELECT ?substance ?val (COUNT(?val_low) AS ?low_count)
+      WHERE {
+        {
+          SELECT ?substance ?val ...
+        }
+        OPTIONAL { ... }
+      }
+      GROUP BY ?substance ?val
+    }
+    ```
+    Wait, the `SELECT` inside a `WHERE` block is a subquery. It must be the only thing in that block or properly grouped.
+    Also, I have:
+    ```sparql
+    {
+       SELECT ?substance ?val ...
+    }
+    OPTIONAL { ... }
+    ```
+    This is technically valid.
+
+    Let's try a cleaner approach. Let's get the removal values in a subquery, and then use a separate set of logic for the median.
+    Actually, the most robust way to handle the "top 5" and then the "median" is to use two separate subqueries and join them.
+
+    Refining the median logic:
+    The prompt asks for the median of `removal_value`.
+    If we have the values for a substance: $V_1, V_2, ... V_n$ sorted.
+    If $n$ is odd, median is $V_{(n+1)/2}$.
+    If $n$ is even, median is $(V_{n/2} + V_{n/2+1}) / 2$.
+
+    Let's rewrite the query to be syntactically simpler. I'll avoid deep nesting and use a more standard SPARQL 1.1 structure.
+
+    *Correction on substance linking:*
+    The prompt says "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+    This means the TDB `ext:hasFormOfContaminant` points to an individual (`ext:PFOS`) and we need to link that to the `dsstox` IRI. I'll assume `owl:sameAs` is the link.
+
+    *Checking for the `ENCODE_FOR_URI` error source:*
+    Could it be the use of `?total % 2`? No, that's standard.
+    Could it be a missing prefix? I have all the prefixes.
+    Could it be `owl:sameAs`?
+    Actually, I suspect the parser is complaining about the way the subqueries are structured. Let's use a simpler structure.
+
+    Let's try this:
+    1. Get the top 5 substances in a subquery.
+    2. In the outer query, get all removal values for those substances.
+    3. Use a subquery to calculate the median for each.
+
+    Wait, SPARQL doesn't allow `MEDIAN`. The rank-based approach is necessary.
+
+    Let's refine the logic:
+    ```sparql
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+       {
+          # TOP 5
+          SELECT ?substance
+          WHERE { ... }
+          GROUP BY ?substance ORDER BY DESC(COUNT(?obs)) LIMIT 5
+       }
+       
+       # Median logic
+       {
+          SELECT ?substance (AVG(?medianVal) AS ?medianPercentRemoval)
+          WHERE {
+             # Get values for this substance
+             # Calculate total and ranks...
+          }
+          GROUP BY ?substance
+       }
+    }
+    ```
+
+    Wait, I can't easily calculate the rank of each value in a single pass. I need to correlate the value with all other values for that same substance.
+
+    Let's try this structure:
+    ```sparql
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+      {
+        # TOP 5
+        SELECT ?substance
+        WHERE {
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?sp ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+      }
+      
+      # For each of the 5, compute the median
+      {
+        SELECT ?substance ?medianPercentRemoval
+        WHERE {
+          # 1. Get all removal values for this substance
+          {
+            SELECT ?substance ?val
+            WHERE {
+               ?study ext:hasTreatmentProcess ext:GranularActivatedCarbon ;
+                      ext:scale "Full" ;
+                      ext:hasRemovalResult ?res_tdb .
+               ?res_tdb ext:removalType "Percent Removal" ;
+                        ext:removalValue ?val ;
+                        ext:hasFormOfContaminant ?tdb_substance .
+               ?tdb_substance owl:sameAs ?substance .
+            }
+          }
+          
+          # 2. Calculate the total count for this substance
+          {
+            SELECT ?substance (COUNT(?val_all) AS ?total)
+            WHERE {
+               ?study_all ext:hasTreatmentProcess ext:GranularActivatedCarbon ;
+                           ext:scale "Full" ;
+                           ext:hasRemovalResult ?res_tdb_all .
+               ?res_tdb_all ext:removalType "Percent Removal" ;
+                            ext:removalValue ?val_all ;
+                            ext:hasFormOfContaminant ?tdb_substance_all .
+               ?tdb_substance_all owl:sameAs ?substance .
+            }
+            GROUP BY ?substance
+          }
+          
+          # 3. Calculate the rank of ?val
+          {
+            SELECT ?substance ?val (COUNT(?val_low) AS ?low_count)
+            WHERE {
+               ?study_low ext:hasTreatmentProcess ext:GranularActivatedCarbon ;
+                          ext:scale "Full" ;
+                          ext:hasRemovalResult ?res_tdb_low .
+               ?res_tdb_low ext:removalType "Percent Removal" ;
+                            ext:removalValue ?val_low ;
+                            ext:hasFormOfContaminant ?tdb_substance_low .
+               ?tdb_substance_low owl:sameAs ?substance .
+               # We need the current ?val to compare against. 
+               # But this is a subquery, so ?val must be bound.
+               # This is the tricky part.
+            }
+            GROUP BY ?substance ?val
+          }
+        }
+      }
+    }
+    ```
+    Wait, the `low_count` subquery can't see the `?val` from the outer scope.
+    The correct way to do the rank is:
+    ```sparql
+    SELECT ?substance ?val (COUNT(?val_low) AS ?low_count)
+    WHERE {
+       # Get all values
+       {
+          SELECT ?substance ?val WHERE { ... }
+       }
+       # For each value, find all values that are lower
+       {
+          SELECT ?substance ?val_low WHERE { ... }
+       }
+       FILTER(?val_low < ?val)
+    }
+    GROUP BY ?substance ?val
+    ```
+
+    Let's put it all together.
+
+    One last check on the `ENCODE_FOR_URI` error. If the error happened at `owl:sameAs`, it's possible the parser didn't like the way the subquery was nested inside the `WHERE` clause without explicit curly braces for the entire subquery block.
+
+    Wait! I found a potential issue. I used `owl:sameAs` which is a URI. If the parser is saying `expected ENCODE_FOR_URI`, it might be complaining about something in the URI or a missing prefix. But `owl` is prefixed.
+
+    Actually, I suspect the parser error is simply due to the complex nesting. Let's rewrite it as a more linear series of subqueries.
+
+    Final Plan:
+    1. Subquery 1: Top 5 substances.
+    2. Subquery 2: All removal values for those 5 substances (joining via `owl:sameAs`).
+    3. Use a a subquery to calculate the rank and total.
+    4. Outer query filters for the median.
+
+    Wait, to get the median for an even number, I need the average of two.
+    `FILTER( (?total % 2 != 0 && ?low_count = (?total - 1) / 2) || (?total % 2 == 0 && (?low_count = ?total / 2 - 1 || ?low_count = ?total / 2)) )`
+    Then `AVG(?val)` will correctly give the median.

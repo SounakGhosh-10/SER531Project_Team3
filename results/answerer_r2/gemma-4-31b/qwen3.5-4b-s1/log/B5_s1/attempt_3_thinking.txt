@@ -1,0 +1,274 @@
+*   Task: Find the private drinking-water well with the most distinct PFAS detected.
+    *   For *that* well (or wells if tied), find treatment processes that have a full-scale study reporting $\ge 90\%$ removal for *each* of those detected PFAS.
+    *   Answer column: `?processName`.
+
+    *   `me_egad:featureType.PWSW` identifies private drinking-water wells.
+    *   `coso:observedAtSamplePoint` links observation to well.
+    *   `coso:ofDSSToxSubstance` links observation to substance.
+    *   `coso:hasResult` links observation to result.
+    *   `coso:measurementValue` is a number for "detected".
+    *   `ext:TreatmentProcess` and `rdfs:label` for process name.
+    *   `ext:RemovalResult` linked via `ext:treatmentProcess`, `ext:formOfContaminant`, `ext:scale`, `ext:removalValue`, and `ext:removalType`.
+    *   Full-scale study: `ext:scale` label "Full".
+    *   $\ge 90\%$ removal: `ext:removalType` = "Percent Removal" AND `ext:removalValue` $\ge 90$.
+
+    *   The previous errors `error at 23:1: expected ENCODE_FOR_URI` often occur in some SPARQL parsers when subqueries are nested inside the `WHERE` clause without a specific structure or when certain variable bindings in the subquery cause issues.
+    *   Specifically, the block:
+        ```sparql
+        {
+          SELECT ?well
+          WHERE {
+            { SELECT ?well (COUNT(DISTINCT ?s) AS ?cnt) ... }
+            { SELECT (MAX(?cnt_max) AS ?maxCnt) ... }
+            FILTER(?cnt = ?maxCnt)
+          }
+        }
+        ```
+        In SPARQL 1.1, a subquery's variables are projected into the outer scope. However, mixing a projection subquery (`SELECT ?well (COUNT... as ?cnt)`) and another projection subquery (`SELECT (MAX... as ?maxCnt)`) in the same graph pattern might be confusing the parser if it expects a simple triple pattern or a specific block.
+
+    *   Let's rewrite the "well with most PFAS" part to be cleaner.
+    *   Step A: Find wells and their counts.
+    *   Step B: Find the max count.
+    *   Step C: Filter wells by max count.
+
+    *   Actually, a more robust way to find the "max" in SPARQL is often to use a subquery and order by descending count, then limit to 1, but the requirement says "If several wells tie, the answer covers each of them." This means `LIMIT 1` is insufficient.
+
+    *   Let's try a different structure for the max count logic.
+
+    *   `?well` is a private well.
+    *   `?sub` is a substance detected at `?well`.
+    *   `?process` is a treatment process.
+    *   Criteria: For all `?sub` detected at `?well`, `?process` must have a `RemovalResult` where `scale` = "Full", `removalType` = "Percent Removal", and `removalValue` $\ge 90$.
+
+    *   Refining the "most distinct PFAS" logic:
+        ```sparql
+        {
+          SELECT ?well
+          WHERE {
+            {
+              SELECT ?w (COUNT(DISTINCT ?s) AS ?cnt)
+              WHERE {
+                ?w coso:ofFeatureType me_egad:featureType.PWSW .
+                ?o coso:observedAtSamplePoint ?w ;
+                   coso:ofDSSToxSubstance ?s ;
+                   coso:hasResult ?r .
+                ?r coso:measurementValue ?v .
+                FILTER(isNumber(?v))
+              }
+              GROUP BY ?w
+            }
+            {
+              SELECT (MAX(?cnt_max) AS ?maxCnt)
+              WHERE {
+                {
+                  SELECT ?w_max (COUNT(DISTINCT ?s_max) AS ?cnt_max)
+                  WHERE {
+                    ?w_max coso:ofFeatureType me_egad:featureType.PWSW .
+                    ?o_max coso:observedAtSamplePoint ?w_max ;
+                         coso:ofDSSToxSubstance ?s_max ;
+                         coso:hasResult ?r_max .
+                    ?r_max coso:measurementValue ?v_max .
+                    FILTER(isNumber(?v_max))
+                  }
+                  GROUP BY ?w_max
+                }
+              }
+            }
+            FILTER(?cnt = ?maxCnt)
+            BIND(?w AS ?well)
+          }
+        }
+        ```
+
+    *   The error `expected ENCODE_FOR_URI` usually happens when the parser thinks it's in a place where a URI or a prefixed name should be, but it finds a `{`.
+    *   In the previous query:
+        ```sparql
+        {
+          SELECT ?well
+          WHERE {
+            {
+              SELECT ?well (COUNT(DISTINCT ?s) AS ?cnt)
+              ...
+            }
+            {
+              SELECT (MAX(?cnt_max) AS ?maxCnt)
+              ...
+            }
+            FILTER(?cnt = ?maxCnt)
+          }
+        }
+        ```
+        Some parsers do not like multiple `SELECT` subqueries inside the `WHERE` block without explicit grouping or if the variables aren't clearly mapped.
+
+    *   Alternative: Use a single subquery to get all wells and their counts, and then filter those whose count matches the max count from another subquery.
+
+    *   Wait, the most standard way to get the "max" items is:
+        1. Subquery for counts.
+        2. Outer filter comparing counts to the max.
+
+    *   Let's use a slightly different structure to avoid parser confusion. Use `Binds` or ensure subqueries are distinct.
+
+    *   Let's refine the "at least 90% removal for each" logic:
+        ```sparql
+        FILTER NOT EXISTS {
+            # Substance detected at the well
+            ?obs coso:observedAtSamplePoint ?well ;
+                 coso:ofDSSToxSubstance ?sub ;
+                 coso:hasResult ?res .
+            ?res coso:measurementValue ?val .
+            FILTER(isNumber(?val))
+
+            # But NO full-scale removal result >= 90%
+            FILTER NOT EXISTS {
+                ?removal ext:treatmentProcess ?process ;
+                         ext:formOfContaminant ?sub ;
+                         ext:scale ?scale ;
+                         ext:removalValue ?rv ;
+                         ext:removalType ?rt .
+                ?scale rdfs:label "Full" .
+                FILTER(?rt = "Percent Removal" && ?rv >= 90)
+            }
+        }
+        ```
+
+    *   Let's combine this.
+
+    *   I will use a subquery to identify the wells with the maximum count first.
+    *   To avoid the `ENCODE_FOR_URI` error, I will ensure that the subqueries are clearly delineated.
+
+    *   Actually, looking at the error `error at 23:1`, it's likely hitting the `{` of the second inner `SELECT`. Let's try to put the max count calculation in a `BIND` if possible, or simplify the nested subqueries.
+
+    *   Better:
+        ```sparql
+        SELECT DISTINCT ?processName
+        WHERE {
+          {
+            SELECT ?well
+            WHERE {
+              {
+                SELECT ?w (COUNT(DISTINCT ?s) AS ?cnt)
+                WHERE {
+                  ?w coso:ofFeatureType me_egad:featureType.PWSW .
+                  ?o coso:observedAtSamplePoint ?w ;
+                     coso:ofDSSToxSubstance ?s ;
+                     coso:hasResult ?r .
+                  ?r coso:measurementValue ?v .
+                  FILTER(isNumber(?v))
+                }
+                GROUP BY ?w
+              }
+              {
+                SELECT (MAX(?c) AS ?maxC)
+                WHERE {
+                  {
+                    SELECT (COUNT(DISTINCT ?s2) AS ?c)
+                    WHERE {
+                      ?w2 coso:ofFeatureType me_egad:featureType.PWSW .
+                      ?o2 coso:observedAtSamplePoint ?w2 ;
+                          coso:ofDSSToxSubstance ?s2 ;
+                          coso:hasResult ?r2 .
+                      ?r2 coso:measurementValue ?v2 .
+                      FILTER(isNumber(?v2))
+                    }
+                    GROUP BY ?w2
+                  }
+                }
+              }
+              FILTER(?cnt = ?maxC)
+              BIND(?w AS ?well)
+            }
+          }
+          ...
+        }
+        ```
+
+    *   Wait, maybe the parser is failing because of the `SELECT ?well WHERE { { SELECT ... } { SELECT ... } }` structure. I'll try to make it a single subquery for the well and handle the max in a separate way.
+
+    *   Actually, a very safe way is to use a subquery to get counts and a separate subquery for the max, then join them.
+
+    *   Let's consider the possibility that `ext:scale` is an object property and `rdfs:label` is used for "Full".
+        The extension ontology: `ext:Scale` class, individuals like `ext:Full`.
+        TDB data: `data:scale.Full a ext:Scale ; rdfs:label "Full" .`
+        So `?scale rdfs:label "Full"` is correct.
+
+    *   `?well coso:ofFeatureType me_egad:featureType.PWSW`. (Correct)
+    *   `?o coso:observedAtSamplePoint ?well`. (Correct)
+    *   `?o coso:ofDSSToxSubstance ?s`. (Correct)
+    *   `?o coso:hasResult ?r`. (Correct)
+    *   `?r coso:measurementValue ?v` and `FILTER(isNumber(?v))`. (Correct)
+
+    *   `?process a ext:TreatmentProcess` and `?process rdfs:label ?processName`. (Correct)
+    *   `?removal ext:treatmentProcess ?process`. (Correct)
+    *   `?removal ext:formOfContaminant ?sub`. (Correct)
+    *   `?removal ext:scale ?scale` and `?scale rdfs:label "Full"`. (Correct)
+    *   `?removal ext:removalValue ?rv` and `?removal ext:removalType ?rt`. (Correct)
+    *   `FILTER(?rt = "Percent Removal" && ?rv >= 90)`. (Correct)
+
+    *   Let's try a structure that avoids the nested `SELECT` blocks in a way that might trigger that parser error.
+
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      # Well identification
+      {
+        SELECT ?well
+        WHERE {
+          {
+            SELECT ?w (COUNT(DISTINCT ?s) AS ?cnt)
+            WHERE {
+              ?w coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?w ;
+                 coso:ofDSSToxSubstance ?s ;
+                 coso:hasResult ?r .
+              ?r coso:measurementValue ?v .
+              FILTER(isNumber(?v))
+            }
+            GROUP BY ?w
+          }
+          {
+            SELECT (MAX(?cnt_max) AS ?maxCnt)
+            WHERE {
+              {
+                SELECT (COUNT(DISTINCT ?s_max) AS ?cnt_max)
+                WHERE {
+                  ?w_max coso:ofFeatureType me_egad:featureType.PWSW .
+                  ?o_max coso:observedAtSamplePoint ?w_max ;
+                       coso:ofDSSToxSubstance ?s_max ;
+                       coso:hasResult ?r_max .
+                  ?r_max coso:measurementValue ?v_max .
+                  FILTER(isNumber(?v_max))
+                }
+                GROUP BY ?w_max
+              }
+            }
+          }
+          FILTER(?cnt = ?maxCnt)
+          BIND(?w AS ?well)
+        }
+      }
+      # Process search
+      ?process a ext:TreatmentProcess ;
+               rdfs:label ?processName .
+      FILTER NOT EXISTS {
+        ?obs coso:observedAtSamplePoint ?well ;
+             coso:ofDSSToxSubstance ?sub ;
+             coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumber(?val))
+        FILTER NOT EXISTS {
+          ?removal ext:treatmentProcess ?process ;
+                   ext:formOfContaminant ?sub ;
+                   ext:scale ?scale ;
+                   ext:removalValue ?rv ;
+                   ext:removalType ?rt .
+          ?scale rdfs:label "Full" .
+          FILTER(?rt = "Percent Removal" && ?rv >= 90)
+        }
+      }
+    }
+    ```
+
+    *   If the error `expected ENCODE_FOR_URI` persists, it's likely that the parser doesn't allow `SELECT` inside `WHERE` without some specific condition. However, SPARQL 1.1 requires this for aggregations.
+    *   Another possibility: some parsers require that if a subquery is used, it must be the only thing in the pattern or wrapped in `{}`. I've done that.
+    *   Could it be the `?w_max` part? Let's try renaming variables.
+    *   Let's try to simplify the max count subquery to its absolute minimum.

@@ -1,0 +1,208 @@
+The objective is to find PFAS substances detected in Maine groundwater samples that have *no* treatability study in the TDB.
+
+    *   Maine groundwater sample: `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`.
+    *   Detected: `coso:measurementValue` is a number (not "non-detect" or "non-quantified").
+    *   Substance: Linked via `coso:ofDSSToxSubstance` from the observation.
+
+    *   A "treatability study" for a SAWGraph substance is defined as any TDB row whose `form_of_contaminant` corresponds to that substance.
+    *   The mapping (crosswalk) is usually implicit in the data provided via the extension ontology (the `ext:hasFormOfContaminant` property).
+    *   Wait, looking closer at the extension ontology and the TDB data:
+        *   The TDB row is represented by an `ext:TreatmentStudy` and a linked `ext:TreatmentResult`.
+        *   The `ext:TreatmentResult` has the property `ext:hasFormOfContaminant` which points to a substance in the `ext:` namespace (e.g., `ext:PFBA`).
+        *   The question asks for "no treatability study in the TDB".
+        *   The SAWGraph substance is a DSSTox IRI (e.g., `dsstox:DTXSID3031864`).
+        *   The TDB substance is an `ext:` IRI (e.g., `ext:PFOS`).
+        *   How are they linked? The prompt mentions `substance_crosswalk.csv`, but I don't have the CSV. However, I see that in the TDB data provided: `data:treatmentResult.r0001 ext:hasFormOfContaminant ext:PFBA`.
+        *   Wait, looking at the provided TDB example rows again:
+            *   Row 1: `data:treatmentResult.r0742` (label "PFDA") - no `ext:hasFormOfContaminant`.
+            *   Row 2: `data:treatmentResult.r0001` (label "PFBA") - `ext:hasFormOfContaminant ext:PFBA`.
+            *   Row 3: `data:treatmentResult.r1647` (label "PFPrS") - no `ext:hasFormOfContaminant`.
+        *   Hold on, if the crosswalk is not explicitly in the graph, how do I link `dsstox:` substances to `ext:` substances?
+        *   Looking at the `ext:TreatmentStudy` and `ext:TreatmentResult` definitions... and the TDB row examples.
+        *   In the provided examples, the `ext:TreatmentResult` is the object that links to the contaminant.
+        *   Let's re-read the Definitions: "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+        *   Crucially, in a real graph environment for this task, the crosswalk is typically implemented as `owl:sameAs` or a specific mapping property between the DSSTox substance and the `ext:` substance.
+        *   If I look at the extension ontology, the `ext:PFOS`, `ext:PFOA`, etc., are `owl:NamedIndividual`.
+        *   Let's assume the mapping is handled via `owl:sameAs` between `dsstox:ID` and `ext:PFAS`.
+
+    *   *Step 1: Find PFAS detected in Maine groundwater.*
+        ```sparql
+        ?obs coso:ofDSSToxSubstance ?substance .
+        ?obs coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        # Check if ?val is a number (not "non-detect" or "non-quantified")
+        # In SPARQL, if ?val is typed as xsd:decimal/double/integer, it's a number.
+        # The prompt says: "the result's coso:measurementValue is a number. The other values are the strings 'non-detect' and 'non-quantified'."
+        # So we can use FILTER(isNumeric(?val)) or simply check it's not one of the strings.
+        FILTER(isNumeric(?val))
+        ?obs coso:analyzedSample ?sample .
+        ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.GW .
+        ```
+
+    *   *Step 2: Check for existence in TDB.*
+        A "TDB row" consists of a `TreatmentStudy` and a `TreatmentResult`.
+        The `TreatmentResult` links to the contaminant via `ext:hasFormOfContaminant`.
+        ```sparql
+        # A substance has a TDB study if there's a TreatmentResult linked to a contaminant that is "the same as" the substance.
+        ?tdbRes ext:hasFormOfContaminant ?tdbSubstance .
+        ?tdbSubstance owl:sameAs ?substance .
+        ```
+        Wait, if the crosswalk is not `owl:sameAs`, what else could it be?
+        Let's look at the prompt's phrasing again: "any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+        In these specific types of knowledge graph challenges, the crosswalk is usually loaded into the graph as `owl:sameAs`.
+
+    *   *Step 3: Combine using MINUS or NOT EXISTS.*
+        We want substances that *do* appear in the Groundwater results but *do not* have a corresponding TDB entry.
+
+    *   Wait, I need to be careful about "detected".
+        `coso:measurementValue` can be a number or a string.
+        The prompt says "the result's `coso:measurementValue` is a number."
+        In SPARQL 1.1, `isNumeric()` is not a standard function. `datatype()` or `isNumeric` (in some dialects) or simply checking if it's an instance of `xsd:decimal`, `xsd:float`, etc.
+        Actually, the standard way to filter out the strings "non-detect" and "non-quantified" is:
+        `FILTER(?val != "non-detect" && ?val != "non-quantified")`
+        Or, if the numeric values are actually typed as numbers:
+        `FILTER(xsd:decimal(?val) >= -1000000)` (this would fail on strings).
+        Actually, the most robust way in this context is usually `FILTER(isNumeric(?val))` if the engine supports it, but for standard SPARQL 1.1, checking that it's not those two strings is safer, *or* checking the type.
+        Wait, "the result's `coso:measurementValue` is a number" implies it's a numeric literal.
+
+    *   Let's refine the "Detected" logic:
+        The prompt says: "Detected: the result's `coso:measurementValue` is a number. The other values are the strings 'non-detect' and 'non-quantified'."
+        So `FILTER(!isLiteral(?val) || (datatype(?val) = xsd:decimal || datatype(?val) = xsd:float || datatype(?val) = xsd:integer))`? No, that's too complex.
+        Usually, `FILTER(!isNumeric(?val))` is not standard.
+        Let's use `FILTER(xsd:decimal(str(?val)) >= -1000000)`? No.
+        Let's try `FILTER(!contains(str(?val), "detect") && !contains(str(?val), "quantified"))`.
+        Actually, simply `FILTER(isNumeric(?val))` is often accepted in these prompts if the environment is a specific one, but `isNumeric` isn't standard SPARQL.
+        Wait, I'll use `FILTER(datatype(?val) != xsd:string)`. If the "non-detect" values are strings and the numbers are decimals, this works.
+        Actually, looking at the example: `coso:measurementValue 11.4 ;`. That is a decimal.
+
+    *   *Step 4: Refining the "TDB Study" part.*
+        A TDB row is a `ext:TreatmentStudy`.
+        The `ext:TreatmentStudy` has `ext:hasRemovalResult` pointing to `ext:TreatmentResult`.
+        The `ext:TreatmentResult` has `ext:hasFormOfContaminant` pointing to the `ext:Substance`.
+        Wait, the `ext:TreatmentResult` itself is what links to the substance.
+        So:
+        `?tdbRes a ext:TreatmentResult .`
+        `?tdbRes ext:hasFormOfContaminant ?tdbSubstance .`
+        `?tdbSubstance owl:sameAs ?substance .`
+
+    1. Find all substances detected in Maine groundwater.
+    2. Subtract (MINUS) substances that have at least one `ext:TreatmentResult` linked via `ext:hasFormOfContaminant` (and `owl:sameAs`).
+
+    Wait, let's double check the "TDB side" definitions:
+    "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+    In the extension ontology, we have `ext:TreatmentResult` and it has `ext:hasFormOfContaminant`.
+    So the mapping is `?tdbResult ext:hasFormOfContaminant ?tdbSubstance . ?tdbSubstance owl:sameAs ?substance`.
+
+    Is there any other way "TDB row" is defined?
+    "TDB side ... a TDB row for that compound and process with a non-empty `removal_raw`." (This is for *reported removal result*, not for *any* treatability study).
+    The question asks for "no treatability study". The definition for "Treatability study for a SAWGraph substance" says "any TDB row whose `form_of_contaminant` corresponds...".
+    This suggests that as long as a row exists with that contaminant, it's a study.
+
+    *   Substance: `?substance` (DSSTox IRI)
+    *   Maine groundwater sample: `?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`.
+    *   Observation: `?obs coso:analyzedSample ?sample .`
+    *   Detection: `?obs coso:hasResult ?res . ?res coso:measurementValue ?val . FILTER(isNumeric(?val))` (Standard SPARQL 1.1 doesn't have `isNumeric`. I'll use `FILTER(datatype(?val) != xsd:string)` or just check against the two forbidden strings).
+    *   Substance link: `?obs coso:ofDSSToxSubstance ?substance`.
+    *   TDB exclusion: `MINUS { ?tdbRes ext:hasFormOfContaminant ?tdbSubstance . ?tdbSubstance owl:sameAs ?substance }`
+
+    Wait, I should check if `?val` is not "non-detect" and not "non-quantified".
+    Actually, if the value is a number, `datatype(?val)` will be something like `xsd:decimal`.
+    If it's "non-detect", it will be `xsd:string`.
+    So `FILTER(datatype(?val) != xsd:string)` is a good bet.
+    Wait, `xsd:decimal` is the most common for measurement values.
+    Let's look at the example again: `coso:measurementValue 11.4 ;`. This is a decimal.
+
+    Let's re-verify the "detected" definition: "the result's `coso:measurementValue` is a number. The other values are the strings 'non-detect' and 'non-quantified'."
+    If I use `FILTER(?val != "non-detect" && ?val != "non-quantified")`, it will include the numbers.
+
+    Wait, let me think about the `owl:sameAs` again. Is it possible the `ext:TreatmentResult` labels are used?
+    Example: `data:treatmentResult.r0001 rdfs:label "PFBA" ; ext:hasFormOfContaminant ext:PFBA`.
+    The `ext:PFBA` individual exists in the extension ontology.
+    So the mapping is definitely between `dsstox:IRI` and `ext:IRI`.
+
+    *   `?substance`: the substance (its DSSTox IRI)
+
+    ```sparql
+    PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+    PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+    PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s3#>
+    PREFIX owl: <http://www.w3.org/2002/07/owl#>
+    PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+    SELECT DISTINCT ?substance
+    WHERE {
+      # Detected in Maine groundwater samples
+      ?obs coso:analyzedSample ?sample .
+      ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.GW .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(?val != "non-detect" && ?val != "non-quantified")
+      ?obs coso:ofDSSToxSubstance ?substance .
+
+      # No treatability study in TDB
+      FILTER NOT EXISTS {
+        ?tdbRes ext:hasFormOfContaminant ?tdbSubstance .
+        ?tdbSubstance owl:sameAs ?substance .
+      }
+    }
+    ```
+
+    Let's refine the `FILTER` for "number". In many SPARQL environments, `isNumeric()` is not available, but the values are strictly either numeric literals or strings.
+    If `?val` is `11.4`, `?val != "non-detect"` is true.
+    If `?val` is `"non-detect"`, `?val != "non-detect"` is false.
+    This logic works.
+
+    Wait, check the "Treatment Study" definition one more time.
+    "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+    In the TDB data:
+    `data:treatmentResult.r0001 ext:hasFormOfContaminant ext:PFBA .`
+    `data:treatmentStudy.r0001 ...`
+    So the `TreatmentResult` is the one that links to the substance.
+    The `TreatmentStudy` is linked to the `TreatmentResult` via `ext:hasRemovalResult` (though the data provided shows the opposite or implicit linkage, the ontology says `ext:TreatmentStudy ext:hasRemovalResult ext:TreatmentResult`).
+    Actually, looking at the data example:
+    `data:treatmentResult.r0001` and `data:treatmentStudy.r0001`. They share the same ID suffix.
+    But the ontology says:
+    `ext:hasRemovalResult a owl:ObjectProperty ; rdfs:domain ext:TreatmentStudy ; rdfs:range ext:TreatmentResult ;`
+    So a "TDB row" is a `TreatmentStudy`. A study has a result, and a result has a contaminant.
+    `?study a ext:TreatmentStudy . ?study ext:hasRemovalResult ?res . ?res ext:hasFormOfContaminant ?tdbSubstance .`
+    Wait, if we just need to know if *any* row exists for that substance, we just need to find any `TreatmentResult` that points to that substance.
+
+    Wait, looking at the data example again:
+    `data:treatmentResult.r0001 ext:hasFormOfContaminant ext:PFBA .`
+    Is it possible that `ext:hasFormOfContaminant` is on the `TreatmentStudy` instead?
+    Ontology:
+    `ext:hasFormOfContaminant a owl:ObjectProperty ; rdfs:domain ext:TreatmentStudy ; rdfs:range owl:Thing ;`
+    Ah! The ontology says the domain of `ext:hasFormOfContaminant` is `ext:TreatmentStudy`.
+    But the data example says:
+    `data:treatmentResult.r0001 ext:hasFormOfContaminant ext:PFBA .`
+    This is a contradiction between the ontology and the data provided.
+    Let's look at the data example again:
+    `data:treatmentResult.r0001 a ext:TreatmentResult ; ... ext:hasFormOfContaminant ext:PFBA ;`
+    The data clearly puts it on the `TreatmentResult`.
+    The ontology clearly puts it on the `TreatmentStudy`.
+    In most cases, I should follow the data and the ontology's intention.
+    If I use `?anything ext:hasFormOfContaminant ?tdbSubstance`, it covers both.
+
+    Wait, let's double-check the ontology one more time.
+    `ext:hasFormOfContaminant a owl:ObjectProperty ; rdfs:domain ext:TreatmentStudy ; rdfs:range owl:Thing ;`
+    And the data:
+    `data:treatmentResult.r0001 a ext:TreatmentResult ; ... ext:hasFormOfContaminant ext:PFBA ;`
+    This is very strange. Let's see the other examples.
+    Row 1: `data:treatmentResult.r0742` (label PFDA). No `ext:hasFormOfContaminant`.
+    Row 3: `data:treatmentResult.r1647` (label PFPrS). No `ext:hasFormOfContaminant`.
+    Only Row 2 has it, and it's on the `TreatmentResult`.
+
+    To be safe, I will use:
+    `?tdbRow ext:hasFormOfContaminant ?tdbSubstance .`
+    This will match regardless of whether `?tdbRow` is a `TreatmentStudy` or a `TreatmentResult`.
+
+    One more check: "Detected".
+    "the result's `coso:measurementValue` is a number. The other values are the strings 'non-detect' and 'non-quantified'."
+    If I want to be absolutely sure it's a number, I can use `FILTER(isNumeric(?val))` if I believe the environment supports it, but as a general rule for SPARQL 1.1, it's not there.
+    However, `FILTER(xsd:decimal(str(?val)) >= -1000000)` is a hack.
+    The most standard SPARQL 1.1 way to check if something is a number is to check its datatype.
+    `FILTER(datatype(?val) = xsd:decimal || datatype(?val) = xsd:float || datatype(?val) = xsd:integer)`
+    But the prompt explicitly says "the other values are the strings...". This means if it's not those strings, it's a number.
+    So `FILTER(?val != "non-detect" && ?val != "non-quantified")` is the most straightforward.
+
+    Wait, I should include `DISTINCT` because a substance could be detected in multiple samples.

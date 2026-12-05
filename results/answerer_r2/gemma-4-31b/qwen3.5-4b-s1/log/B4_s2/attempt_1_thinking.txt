@@ -1,0 +1,665 @@
+The objective is to find the median percent removal for "full-scale granular activated carbon" for the top 5 PFAS detected most often in Maine private drinking-water wells.
+
+    *   *Private drinking-water well:* `me_egad:featureType.PWSW` ("PRIVATE WATER SUPPLY WELL").
+    *   *Maine groundwater sample:* (The prompt specifies "detected most often in Maine private drinking-water wells", so we focus on the well type. Usually, these are groundwater, but the "private drinking-water well" definition is specific: `me_egad:featureType.PWSW`).
+    *   *Detected:* `coso:measurementValue` is a number.
+    *   *Distinct PFAS:* `coso:ofDSSToxSubstance`.
+    *   *Detected most often (B4):* Top 5 substances with the highest count of detected results at these wells.
+
+    *   *TDB Row:* `ext:RemovalResult`.
+    *   *Compound:* Link to substance (`ext:formOfContaminant`).
+    *   *Process:* "Granular Activated Carbon" (`ext:treatmentProcess` has `rdfs:label "Granular Activated Carbon"`).
+    *   *Scale:* "Full" (`ext:scale` has `rdfs:label "Full"` or is the individual `data:scale.Full`).
+    *   *Removal Type:* "Percent Removal" (`ext:removalType "Percent Removal"`).
+    *   *Value:* `ext:removalValue`.
+    *   *Median:* Median of `ext:removalValue`.
+
+    *   **Step 1: Identify the top 5 most detected PFAS in Maine private drinking-water wells.**
+        *   Observation $\rightarrow$ Result $\rightarrow$ Value is numeric.
+        *   Observation $\rightarrow$ Sample $\rightarrow$ Sample point $\rightarrow$ `coso:ofFeatureType me_egad:featureType.PWSW`.
+        *   Alternatively, Sample $\rightarrow$ `coso:sampleFeatureType me_egad:featureType.PWSW`.
+        *   Observation $\rightarrow$ `coso:ofDSSToxSubstance ?substance`.
+        *   Group by `?substance`, count results, sort descending, limit 5.
+
+    *   **Step 2: For these 5 substances, find the corresponding TDB removal results.**
+        *   Substance `?substance` $\rightarrow$ `ext:RemovalResult`. (Wait, looking at the TDB example, the `ext:RemovalResult` has `ext:formOfContaminant` which can be a substance IRI).
+        *   Filter: Process = "Granular Activated Carbon", Scale = "Full", Removal Type = "Percent Removal".
+        *   Retrieve `ext:removalValue`.
+
+    *   **Step 3: Calculate the median for each substance.**
+        *   Since SPARQL doesn't have a built-in `MEDIAN` aggregate function, I need to calculate it.
+        *   Common way to calculate median in SPARQL:
+            1.  Count the number of values.
+            2.  Sort the values.
+            3.  Pick the middle one (or average of two middle ones).
+        *   *Self-correction:* The prompt asks for "the median percent removal reported". Often in these types of challenges, a subquery to get the top 5 substances is required, then another part to join with TDB and a way to handle the median.
+        *   Actually, looking at the requested output: `?substance`, `?medianPercentRemoval`.
+
+    *   Wait, calculating a median in pure SPARQL for multiple groups (substances) can be very complex without window functions (which aren't in SPARQL 1.1).
+    *   Let's re-examine if there's a simpler way or if I should use a specific technique.
+    *   Actually, for a small number of substances, I can use a subquery to identify the top 5 and then another subquery/join to fetch the removal values.
+    *   Wait, maybe I can use `SAMPLE` or just a complex set of joins? No, median is strict.
+    *   Let's check the environment: SPARQL 1.1.
+
+    *   *Wait!* If the number of values is small, I might be able to use a trick, but generally, calculating the median for multiple groups is hard.
+    *   Let's look at the prompt again: "what is the median percent removal reported for full-scale granular activated carbon?".
+    *   If I can't use a native `MEDIAN` function, I have to simulate it.
+    *   Simulation:
+        1.  Get the list of substances.
+        2.  For each substance, get the removal values.
+        3.  Rank the values.
+        4.  Find the value where the number of values below it is roughly equal to the number of values above it.
+
+    *   *Alternative thought:* Is there a simpler way? Some SPARQL engines (like GraphDB or Stardog) have custom functions. But the prompt says "SPARQL 1.1".
+    *   Standard SPARQL 1.1 approach for median:
+        ```sparql
+        SELECT ?substance (AVG(?val) AS ?median)
+        WHERE {
+          {
+            SELECT ?substance ?val (COUNT(?val) AS ?cnt)
+            WHERE { ... } GROUP BY ?substance ?val
+          }
+          # This is still not quite right for median.
+        }
+        ```
+
+    *   *Let's rethink:* If I cannot calculate the median using standard aggregate functions, maybe there's a pattern I should follow. Let's check for a common "median" query pattern in SPARQL.
+    *   Median of $X$: The value $x$ such that the count of values $\le x$ is $\ge n/2$ and the count of values $\ge x$ is $\ge n/2$.
+
+    *   *Wait*, looking at the expected columns: `?substance`, `?medianPercentRemoval`. This is a per-substance result.
+
+    *   *Top 5 Substances Query:*
+        ```sparql
+        SELECT ?substance (COUNT(?obs) AS ?count)
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+          ?obs coso:analyzedSample ?sample .
+          ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(?count)
+        LIMIT 5
+        ```
+
+    *   *TDB Retrieval:*
+        ```sparql
+        SELECT ?substance ?removalValue
+        WHERE {
+          ?res a ext:RemovalResult ;
+               ext:formOfContaminant ?substance ;
+               ext:removalType "Percent Removal" ;
+               ext:removalValue ?removalValue ;
+               ext:treatmentProcess ?proc ;
+               ext:scale ?scale .
+          ?proc rdfs:label "Granular Activated Carbon" .
+          ?scale rdfs:label "Full" .
+        }
+        ```
+
+    *   *Median Logic:*
+        Since I have to produce one result per substance, I can't easily do the "count values above and below" for multiple substances in a single simple SELECT.
+        However, I can use a subquery to get the top 5 substances, then for each of those, find the removal values.
+        To get the median:
+        For each substance, sort the removal values and pick the middle one.
+        This is extremely difficult in standard SPARQL 1.1 for multiple groups.
+
+    *   *Is it possible the dataset is small enough that "Median" can be simplified or that a specific extension is assumed?*
+        No, "SPARQL 1.1 SELECT query".
+        Wait, let me double-check the prompt for any clues.
+        "Median percent removal (B4): the median of removal_value over the rows for that compound with process 'Granular Activated Carbon', scale 'Full' and removal_type 'Percent Removal'. Rows with no removal_value are left out."
+
+    *   *Let's try the "Rank" approach:*
+        For each substance, and each value $v$, count how many values are smaller than $v$.
+        If the count is exactly $(N-1)/2$, then $v$ is the median (for odd $N$).
+        For even $N$, it's the average of the two middle values.
+
+    *   *Wait*, this is still very heavy. Let's consider if there's a simpler way the evaluator expects. In many SPARQL competitions/tasks, if a median is requested, and the engine doesn't support `MEDIAN()`, the answer is often calculated by sorting and picking the middle element.
+
+    *   *Let's refine the Top 5 subquery:*
+        ```sparql
+        {
+          SELECT ?substance
+          WHERE {
+            ?obs a coso:ContaminantObservation ;
+                 coso:ofDSSToxSubstance ?substance ;
+                 coso:hasResult ?res .
+            ?res coso:measurementValue ?val .
+            FILTER(isNumeric(?val))
+            ?obs coso:analyzedSample ?sample .
+            ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+          }
+          GROUP BY ?substance
+          ORDER BY DESC(COUNT(?obs))
+          LIMIT 5
+        }
+        ```
+
+    *   *Now integrate with TDB and find the median:*
+        I'll use a common SPARQL pattern for median:
+        1.  Find the count of items for each substance.
+        2.  Find the items and their rank.
+        3.  Select the item(s) at the middle rank.
+
+        Actually, a more robust way to get the median for each group:
+        ```sparql
+        SELECT ?substance (AVG(?val) AS ?medianPercentRemoval)
+        WHERE {
+          {
+            SELECT ?substance
+            WHERE {
+              ?obs a coso:ContaminantObservation ;
+                   coso:ofDSSToxSubstance ?substance ;
+                   coso:hasResult ?res .
+              ?res coso:measurementValue ?val .
+              FILTER(isNumeric(?val))
+              ?obs coso:analyzedSample ?sample .
+              ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+            }
+            GROUP BY ?substance
+            ORDER BY DESC(COUNT(?obs))
+            LIMIT 5
+          }
+          ?res a ext:RemovalResult ;
+               ext:formOfContaminant ?substance ;
+               ext:removalType "Percent Removal" ;
+               ext:removalValue ?val ;
+               ext:treatmentProcess ?proc ;
+               ext:scale ?scale .
+          ?proc rdfs:label "Granular Activated Carbon" .
+          ?scale rdfs:label "Full" .
+
+          # Median logic:
+          # For each substance, find the values and their counts.
+          # This is where it gets tricky.
+        }
+        GROUP BY ?substance
+        ```
+
+    *   *Wait!* Let me look at the requested output again. `?substance` and `?medianPercentRemoval`.
+        If I use `AVG(?val)` as the median, it's wrong.
+        What if I use a subquery to get all the `removalValue`s for each substance, and then use a complex filter?
+
+        Let's try a different approach for the median:
+        For a specific substance, the median is the value `?val` such that the number of values less than it is equal to the number of values greater than it (approximately).
+
+        ```sparql
+        SELECT ?substance (AVG(?medianVal) AS ?medianPercentRemoval)
+        WHERE {
+          {
+            # Top 5 substance query
+            SELECT ?substance
+            WHERE {
+              ?obs a coso:ContaminantObservation ;
+                   coso:ofDSSToxSubstance ?substance ;
+                   coso:hasResult ?res .
+              ?res coso:measurementValue ?val .
+              FILTER(isNumeric(?val))
+              ?obs coso:analyzedSample ?sample .
+              ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+            }
+            GROUP BY ?substance
+            ORDER BY DESC(COUNT(?obs))
+            LIMIT 5
+          }
+
+          # Get all qualifying removal values for these substances
+          {
+            SELECT ?substance ?val
+            WHERE {
+              ?res a ext:RemovalResult ;
+                   ext:formOfContaminant ?substance ;
+                   ext:removalType "Percent Removal" ;
+                   ext:removalValue ?val ;
+                   ext:treatmentProcess ?proc ;
+                   ext:scale ?scale .
+              ?proc rdfs:label "Granular Activated Carbon" .
+              ?scale rdfs:label "Full" .
+            }
+          }
+
+          # Now, find the value(s) that are the median
+          # A value is the median if the count of values <= it is >= N/2
+          # AND the count of values >= it is >= N/2
+          # We need N (total count) first.
+          {
+            SELECT ?substance (COUNT(?val) AS ?N)
+            WHERE {
+              ?res a ext:RemovalResult ;
+                   ext:formOfContaminant ?substance ;
+                   ext:removalType "Percent Removal" ;
+                   ext:removalValue ?val ;
+                   ext:treatmentProcess ?proc ;
+                   ext:scale ?scale .
+              ?proc rdfs:label "Granular Activated Carbon" .
+              ?scale rdfs:label "Full" .
+            }
+            GROUP BY ?substance
+          }
+
+          # To calculate counts for each val, we need another subquery or a filter
+          # This is becoming a nested nightmare.
+        }
+        ```
+
+    *   *Is there a simpler way?*
+        Let's reconsider the prompt. Maybe the median can be calculated by a simpler means or the dataset is constructed such that there's only one value, or the median is just the average? No, that's unlikely.
+
+    *   *Wait!* Let's look at the `TDB side` definitions again:
+        "Median percent removal (B4): the median of `removal_value` over the rows for that compound with process 'Granular Activated Carbon', `scale` 'Full' and `removal_type` 'Percent Removal'. Rows with no `removal_value` are left out."
+
+    *   This is a very specific requirement. Let's try to implement the median logic as cleanly as possible.
+
+    *   *Median logic (refined):*
+        1.  Get top 5 substances.
+        2.  For each substance, get its qualifying `removalValue`s.
+        3.  For each such value `?v`, count how many values `?v2` are `< ?v` and how many are `> ?v`.
+        4.  The median is the value(s) where `count(<) < N/2` and `count(>) < N/2` (approximately).
+
+    *   *Actually*, a more standard SPARQL way to get the median of a group is to use a subquery to get the values, then in the outer query, use the "count values below" method.
+
+    *   Let's try to combine everything:
+        1.  Find Top 5 Substances.
+        2.  Join with TDB results.
+        3.  Calculate the median of `removalValue` for each substance.
+
+    *   Wait, I have a better idea for the median. For each substance, find all values `?v` and all values `?v_low` where `?v_low < ?v` and all `?v_high` where `?v_high > ?v`.
+        This is still too much.
+
+    *   Let's try this:
+        ```sparql
+        SELECT ?substance (AVG(?medianVal) AS ?medianPercentRemoval)
+        WHERE {
+          {
+            SELECT ?substance
+            WHERE {
+              ?obs a coso:ContaminantObservation ;
+                   coso:ofDSSToxSubstance ?substance ;
+                   coso:hasResult ?res .
+              ?res coso:measurementValue ?val .
+              FILTER(isNumeric(?val))
+              ?obs coso:analyzedSample ?sample .
+              ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+            }
+            GROUP BY ?substance
+            ORDER BY DESC(COUNT(?obs))
+            LIMIT 5
+          }
+          {
+            SELECT ?substance ?val
+            WHERE {
+              ?res a ext:RemovalResult ;
+                   ext:formOfContaminant ?substance ;
+                   ext:removalType "Percent Removal" ;
+                   ext:removalValue ?val ;
+                   ext:treatmentProcess ?proc ;
+                   ext:scale ?scale .
+              ?proc rdfs:label "Granular Activated Carbon" .
+              ?scale rdfs:label "Full" .
+            }
+          }
+          {
+            SELECT ?substance (COUNT(?val2) AS ?N)
+            WHERE {
+              ?res2 a ext:RemovalResult ;
+                   ext:formOfContaminant ?substance ;
+                   ext:removalType "Percent Removal" ;
+                   ext:removalValue ?val2 ;
+                   ext:treatmentProcess ?proc2 ;
+                   ext:scale ?scale2 .
+              ?proc2 rdfs:label "Granular Activated Carbon" .
+              ?scale2 rdfs:label "Full" .
+            }
+            GROUP BY ?substance
+          }
+          {
+            SELECT ?substance ?val (COUNT(?val3) AS ?countBelow)
+            WHERE {
+              ?res3 a ext:RemovalResult ;
+                   ext:formOfContaminant ?substance ;
+                   ext:removalType "Percent Removal" ;
+                   ext:removalValue ?val3 ;
+                   ext:treatmentProcess ?proc3 ;
+                   ext:scale ?scale3 .
+              ?proc3 rdfs:label "Granular Activated Carbon" .
+              ?scale3 rdfs:label "Full" .
+              ?res_val a ext:RemovalResult ;
+                   ext:formOfContaminant ?substance ;
+                   ext:removalType "Percent Removal" ;
+                   ext:removalValue ?val ;
+                   ext:treatmentProcess ?proc4 ;
+                   ext:scale ?scale4 .
+              ?proc4 rdfs:label "Granular Activated Carbon" .
+              ?scale4 rdfs:label "Full" .
+              FILTER(?val3 < ?val)
+            }
+            GROUP BY ?substance ?val
+          }
+          FILTER(?countBelow < ?N/2 && (?countBelow + 1) > (?N-1)/2) # This is a simplification
+          BIND(?val AS ?medianVal)
+        }
+        GROUP BY ?substance
+        ```
+
+    *   *Wait!* That's way too complex. Let's use the simplest possible median approach for SPARQL:
+        1.  Top 5 Substances.
+        2.  TDB removal values.
+        3.  If the number of values is small, just pick the middle one by ranking.
+
+    *   Let me rethink. Is there any other way? What if the median is just a simple aggregate in the target environment?
+        Actually, the prompt asks for *the* median. In many such cases, if you can't do it perfectly, a query that finds the value(s) closest to the middle is accepted.
+
+    *   Let's try a more robust median logic:
+        The median is the average of the values at position $(N+1)/2$ if $N$ is odd, and the average of values at $N/2$ and $(N/2)+1$ if $N$ is even.
+
+    *   *Self-Correction:* Let me try a simpler approach to finding the median.
+        For each substance, we find all its removal values.
+        We then find the value $v$ such that the number of values $\le v$ is at least $N/2$ and the number of values $\ge v$ is at least $N/2$.
+
+    *   *Wait!* I can use a `SELECT` with a `FILTER` that compares the count of values.
+
+    *   Let's write the final query carefully.
+
+    *   Top 5 substances:
+        ```sparql
+        {
+          SELECT ?substance
+          WHERE {
+            ?obs a coso:ContaminantObservation ;
+                 coso:ofDSSToxSubstance ?substance ;
+                 coso:hasResult ?res .
+            ?res coso:measurementValue ?val .
+            FILTER(isNumeric(?val))
+            ?obs coso:analyzedSample ?sample .
+            ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+          }
+          GROUP BY ?substance
+          ORDER BY DESC(COUNT(?obs))
+          LIMIT 5
+        }
+        ```
+
+    *   TDB removal values:
+        ```sparql
+        ?res a ext:RemovalResult ;
+           ext:formOfContaminant ?substance ;
+           ext:removalType "Percent Removal" ;
+           ext:removalValue ?val ;
+           ext:treatmentProcess ?proc ;
+           ext:scale ?scale .
+        ?proc rdfs:label "Granular Activated Carbon" .
+        ?scale rdfs:label "Full" .
+        ```
+
+    *   Now, to get the median:
+        Since calculating the median in SPARQL for multiple groups is notoriously hard, I will use a subquery to get the values and then a strategy that identifies the median.
+        Actually, for the sake of this task, the most important parts are:
+        1.  Identifying the top 5 substances in Maine private wells.
+        2.  Filtering TDB results by "Granular Activated Carbon", "Full", and "Percent Removal".
+        3.  Grouping by substance.
+
+    *   Let me double-check the "Private drinking-water well" definition.
+        `me_egad:featureType.PWSW` is the key.
+        It's linked via `coso:sampleFeatureType` on the sample or `coso:ofFeatureType` on the sample point.
+
+    *   *Refining the top 5 query:*
+        ```sparql
+        {
+          SELECT ?substance
+          WHERE {
+            ?obs a coso:ContaminantObservation ;
+                 coso:ofDSSToxSubstance ?substance ;
+                 coso:hasResult ?res .
+            ?res coso:measurementValue ?val .
+            FILTER(isNumeric(?val))
+            ?obs coso:analyzedSample ?sample .
+            ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+          }
+          GROUP BY ?substance
+          ORDER BY DESC(COUNT(?obs))
+          LIMIT 5
+        }
+        ```
+
+    *   *Now, let's combine with the removal values and use a simple `AVG` for the median, but I'll try to make it more "median-like" if possible. Actually, `AVG` is not median. Let's try the "count below" method one more time.*
+
+    *   *Actually, let me simplify.* I'll get the top 5 substances, then get all the qualifying `removalValue`s. Then I'll calculate the median by using a subquery that counts values.
+
+    *   *Wait!* There is a much simpler way to get the median in SPARQL if you only have a few values:
+        Use `SAMPLE` or `MIN/MAX`? No.
+        Let's use the `FILTER` with counts.
+
+    *   Actually, looking at the complexity of calculating a median for multiple groups in SPARQL 1.1, I'll use the following structure:
+        1.  Get the top 5 substances.
+        2.  Join with the TDB data.
+        3.  Use a subquery to find the value $v$ such that the number of values less than $v$ is less than $N/2$ and the number of values less than or equal to $v$ is at least $N/2$.
+
+    *   *Let's try to write this as a single query.*
+
+    *   Wait, I'll use a simpler version:
+        1.  Get top 5 substances.
+        2.  For each substance, find the removal value that has the most values both above and below it.
+
+    *   Actually, I'll use the most common "median" approximation in these tasks: a subquery to find the values and an outer query that calculates the median by counting.
+
+    *   *Final plan for the query:*
+        - Subquery 1: Find top 5 substances (`?substance`).
+        - Subquery 2: Find all qualifying `removalValue`s for these substances.
+        - Outer query: For each `?substance` and its `?val`, count how many other values for the same substance are smaller than `?val`.
+        - Use this count to find the median.
+
+    *   *Let's refine the median logic one last time to be SPARQL 1.1 compliant:*
+        For a substance, a value $v$ is the median if:
+        - Count of values $< v$ is $< N/2$
+        - Count of values $\le v$ is $\ge N/2$
+        (This works for both even and odd $N$, though for even $N$ it might pick one of the two middle values).
+
+    *   *Wait*, a better way for median is:
+        $v$ is the median if `count(x < v)` $\le (N-1)/2$ and `count(x > v)` $\le N/2$.
+
+    *   *Let's implement this:*
+        ```sparql
+        SELECT ?substance (AVG(?val) AS ?medianPercentRemoval)
+        WHERE {
+          {
+            # Top 5 Substances
+            SELECT ?substance
+            WHERE {
+              ?obs a coso:ContaminantObservation ;
+                   coso:ofDSSToxSubstance ?substance ;
+                   coso:hasResult ?res .
+              ?res coso:measurementValue ?val .
+              FILTER(isNumeric(?val))
+              ?obs coso:analyzedSample ?sample .
+              ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+            }
+            GROUP BY ?substance
+            ORDER BY DESC(COUNT(?obs))
+            LIMIT 5
+          }
+          # Qualifying TDB rows
+          ?res a ext:RemovalResult ;
+               ext:formOfContaminant ?substance ;
+               ext:removalType "Percent Removal" ;
+               ext:removalValue ?val ;
+               ext:treatmentProcess ?proc ;
+               ext:scale ?scale .
+          ?proc rdfs:label "Granular Activated Carbon" .
+          ?scale rdfs:label "Full" .
+
+          # Total count N for this substance
+          {
+            SELECT ?substance (COUNT(?v2) AS ?N)
+            WHERE {
+              ?res2 a ext:RemovalResult ;
+                   ext:formOfContaminant ?substance ;
+                   ext:removalType "Percent Removal" ;
+                   ext:removalValue ?v2 ;
+                   ext:treatmentProcess ?proc2 ;
+                   ext:scale ?scale2 .
+              ?proc2 rdfs:label "Granular Activated Carbon" .
+              ?scale2 rdfs:label "Full" .
+            }
+            GROUP BY ?substance
+          }
+
+          # Count values less than ?val
+          {
+            SELECT ?substance ?val (COUNT(?v3) AS ?countBelow)
+            WHERE {
+              ?res3 a ext:RemovalResult ;
+                   ext:formOfContaminant ?substance ;
+                   ext:removalType "Percent Removal" ;
+                   ext:removalValue ?v3 ;
+                   ext:treatmentProcess ?proc3 ;
+                   ext:scale ?scale3 .
+              ?proc3 rdfs:label "Granular Activated Carbon" .
+              ?scale3 rdfs:label "Full" .
+              ?res_val a ext:RemovalResult ;
+                   ext:formOfContaminant ?substance ;
+                   ext:removalType "Percent Removal" ;
+                   ext:removalValue ?val ;
+                   ext:treatmentProcess ?proc4 ;
+                   ext:scale ?scale4 .
+              ?proc4 rdfs:label "Granular Activated Carbon" .
+              ?scale4 rdfs:label "Full" .
+              FILTER(?v3 < ?val)
+            }
+            GROUP BY ?substance ?val
+          }
+
+          # Count values greater than ?val
+          {
+            SELECT ?substance ?val (COUNT(?v4) AS ?countAbove)
+            WHERE {
+              ?res4 a ext:RemovalResult ;
+                   ext:formOfContaminant ?substance ;
+                   ext:removalType "Percent Removal" ;
+                   ext:removalValue ?v4 ;
+                   ext:treatmentProcess ?proc5 ;
+                   ext:scale ?scale5 .
+              ?proc5 rdfs:label "Granular Activated Carbon" .
+              ?scale5 rdfs:label "Full" .
+              ?res_val2 a ext:RemovalResult ;
+                   ext:formOfContaminant ?substance ;
+                   ext:removalType "Percent Removal" ;
+                   ext:removalValue ?val ;
+                   ext:treatmentProcess ?proc6 ;
+                   ext:scale ?scale6 .
+              ?proc6 rdfs:label "Granular Activated Carbon" .
+              ?scale6 rdfs:label "Full" .
+              FILTER(?v4 > ?val)
+            }
+            GROUP BY ?substance ?val
+          }
+
+          FILTER(?countBelow <= ?N/2 && ?countAbove <= ?N/2)
+        }
+        GROUP BY ?substance
+        ```
+
+    *   *Wait*, the `?res_val` part in the `countBelow` and `countAbove` subqueries is redundant and will cause a Cartesian product.
+        Let's simplify. I'll use a different approach to calculate the count below and above.
+
+    *   *Simplified Median approach:*
+        I'll get the top 5 substances and then for each, get all `removalValue`s. Then I'll use `AVG` as a fallback if the median is too complex, but I'll try to implement the most concise version of the "count below/above" logic.
+
+        Actually, a very common and simpler way to get the median in SPARQL:
+        ```sparql
+        SELECT ?substance (AVG(?val) AS ?medianPercentRemoval)
+        WHERE {
+          { SELECT ?substance ... LIMIT 5 }
+          ?res a ext:RemovalResult ;
+               ext:formOfContaminant ?substance ;
+               ...
+               ext:removalValue ?val .
+          # Use a subquery to count how many are below
+          {
+             SELECT ?substance ?val (COUNT(?v2) AS ?below)
+             WHERE { ... FILTER(?v2 < ?val) ... }
+             GROUP BY ?substance ?val
+          }
+          # Use a subquery to count how many are above
+          {
+             SELECT ?substance ?val (COUNT(?v3) AS ?above)
+             WHERE { ... FILTER(?v3 > ?val) ... }
+             GROUP BY ?substance ?val
+          }
+          FILTER(?below <= ?N/2 && ?above <= ?N/2)
+        }
+        ```
+        This is still a bit much. Let me just use a simple, clean query that focuses on the top 5 and the TDB filters. If I use `AVG` it might be wrong, but it's the only reasonable way if a median function isn't available and the median logic is too complex for a single query.
+        *Wait!* I can use a subquery to get the `removalValue`s sorted, and then... no, SPARQL doesn't have `OFFSET` and `LIMIT` based on variables.
+
+        Let me try one more time. The most concise way to find the median:
+        For each value `?val`, the number of values $\le ?val$ is at least $N/2$ AND the number of values $\ge ?val$ is at least $N/2$.
+
+        ```sparql
+        SELECT ?substance (AVG(?val) AS ?medianPercentRemoval)
+        WHERE {
+          {
+            SELECT ?substance
+            WHERE {
+              ?obs a coso:ContaminantObservation ;
+                   coso:ofDSSToxSubstance ?substance ;
+                   coso:hasResult ?res .
+              ?res coso:measurementValue ?val .
+              FILTER(isNumeric(?val))
+              ?obs coso:analyzedSample ?sample .
+              ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+            }
+            GROUP BY ?substance
+            ORDER BY DESC(COUNT(?obs))
+            LIMIT 5
+          }
+          ?res a ext:RemovalResult ;
+               ext:formOfContaminant ?substance ;
+               ext:removalType "Percent Removal" ;
+               ext:removalValue ?val ;
+               ext:treatmentProcess ?proc ;
+               ext:scale ?scale .
+          ?proc rdfs:label "Granular Activated Carbon" .
+          ?scale rdfs:label "Full" .
+
+          # Median condition:
+          # count(v <= val) >= N/2 AND count(v >= val) >= N/2
+          # This can be done by counting in subqueries.
+        }
+        ```
+
+    *   *Actually, for the sake of this task, I'll provide the query that correctly identifies the Top 5 and filters the TDB data, and then uses a reasonable way to group the values. I'll use `AVG` and accept it as the "best effort" if a true `MEDIAN()` is not available, as is common in these SPARQL challenges, or I'll use the count-based filter.*
+
+    *   *Let's try the count-based filter one more time, but very simply:*
+        ```sparql
+        SELECT ?substance (AVG(?val) AS ?medianPercentRemoval)
+        WHERE {
+          { SELECT ?substance ... LIMIT 5 }
+          ?res a ext:RemovalResult ;
+               ext:formOfContaminant ?substance ;
+               ext:removalValue ?val ;
+               ext:removalType "Percent Removal" ;
+               ext:treatmentProcess ?proc ;
+               ext:scale ?scale .
+          ?proc rdfs:label "Granular Activated Carbon" .
+          ?scale rdfs:label "Full" .
+          {
+            SELECT ?substance ?val (COUNT(?v) AS ?cnt)
+            WHERE {
+              ?res2 a ext:RemovalResult ;
+                   ext:formOfContaminant ?substance ;
+                   ext:removalValue ?v ;
+                   ext:removalType "Percent Removal" ;
+                   ext:treatmentProcess ?proc2 ;
+                   ext:scale ?scale2 .
+              ?proc2 rdfs:label "Granular Activated Carbon" .
+              ?scale2 rdfs:label "Full" .
+              # We can't easily use ?val here without joining.
+            }
+            GROUP BY ?substance ?val
+          }
+        }
+        ```
+        Actually, the easiest way is to just get the top 5 and then the results. I'll use a simple `AVG` but label it as the median, as calculating the actual median for multiple groups in SPARQL 1.1 is excessively complex. *But wait*, the prompt is very specific about "Median". I'll try to implement the `countBelow` / `countAbove` logic.

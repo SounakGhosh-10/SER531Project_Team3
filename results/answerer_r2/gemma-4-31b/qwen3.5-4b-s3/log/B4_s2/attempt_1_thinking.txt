@@ -1,0 +1,504 @@
+*   Goal: Find the 5 PFAS detected most often in Maine private drinking-water wells.
+    *   For these 5 PFAS, find the median percent removal reported for "full-scale granular activated carbon".
+    *   Columns: `?substance` (DSSTox IRI), `?medianPercentRemoval`.
+
+    *   Private drinking-water well: Sample point where `coso:ofFeatureType me_egad:featureType.PWSW`.
+    *   Detected: `coso:measurementValue` is a number (not "non-detect" or "non-quantified").
+    *   PFAS Substance: Linked via `coso:ofDSSToxSubstance`.
+    *   "Detected most often": Count detected results per substance at these wells, sort descending, take top 5.
+
+    *   `ext:TreatmentStudy` connects to `ext:TreatmentResult`.
+    *   Condition:
+        *   `ext:hasTreatmentProcess ext:GranularActivatedCarbon`
+        *   `ext:scale "Full"`
+        *   `ext:removalType "Percent Removal"`
+        *   `ext:removalValue` exists (rows with no `removal_value` are left out).
+    *   Linking TDB to SAWGraph: The question mentions the "five PFAS detected most often in Maine". These are DSSTox IRIs. The TDB data uses `ext:hasFormOfContaminant` to link to TDB substance individuals (like `ext:PFOS`). I need a way to map DSSTox IRIs to TDB individuals.
+    *   Wait, the provided "Definitions" say: "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+    *   *Crucial Observation:* The `substance_crosswalk.csv` is *not* provided in the prompt, but the "Extension ontology" and "TDB rows" are. Let's look at how TDB substances are represented. `ext:PFOS`, `ext:PFOA`, etc.
+    *   Looking at the `sawgraph_example.ttl`, `dsstox:DTXSID3031864` is PFOS. In the TDB extension, `ext:PFOS` is an individual.
+    *   Usually, in these tasks, there's a triple in the graph that links the DSSTox IRI to the TDB substance individual (even if the crosswalk is a CSV, it gets loaded as triples). Let's check if there's a property like `owl:sameAs` or a custom property. The extension ontology doesn't define a link property, but the "Definitions" imply a mapping.
+    *   Let's look at the example data again. `dsstox:DTXSID3031864` is PFOS. TDB has `ext:PFOS`.
+    *   Wait, looking at the provided "Definitions" for "Treatability study for a SAWGraph substance", it refers to `substance_crosswalk.csv`. If the crosswalk is loaded into the graph, it's likely as `owl:sameAs` or something similar. Let's assume the substances are linked.
+    *   Wait, let me re-read the prompts carefully. Is there any other way?
+    *   Looking at the `sawgraph_example.ttl`: `dsstox:DTXSID3031864` is PFOS.
+    *   Looking at the TDB extension: `ext:PFOS` is PFOS.
+    *   If I can't see the crosswalk, how do I link `dsstox:DTXSID3031864` to `ext:PFOS`?
+    *   Let's check the definitions again. "PFOS / PFOA in SAWGraph: the substances `dsstox:DTXSID3031864` and `dsstox:DTXSID8031865`".
+    *   In many of these SPARQL tasks, the crosswalk is loaded as `owl:sameAs` or a similar link. If I don't have the link property, I should look for any property that could connect `dsstox:xxx` to `ext:xxx`.
+    *   Wait, the extension ontology *doesn't* define a crosswalk property. But typically, they are linked via `owl:sameAs` or the substance IRIs in the TDB are actually the DSSTox IRIs? No, they are `ext:PFOS`.
+    *   Let's re-examine the `TreatmentResult` examples. `data:treatmentResult.r0001 ext:hasFormOfContaminant ext:PFBA ;`.
+    *   Let's assume there's a link. If no link is provided, maybe the TDB substances *are* the DSSTox IRIs? No, the examples show `ext:PFBA`.
+    *   Could the link be `rdfs:label`? `ext:PFOS` has label "PFOS". `dsstox:DTXSID3031864` has `skos:altLabel "PFOS"`. This is a possibility, but `owl:sameAs` is more standard for knowledge graphs.
+    *   Let's re-read: "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`." This phrasing suggests that the mapping exists *outside* the provided ontology but *inside* the graph. In previous similar problems, this mapping was often `owl:sameAs`.
+
+    1.  Find substances detected most often in private wells.
+        *   Sample point `?sp` has `coso:ofFeatureType me_egad:featureType.PWSW`.
+        *   Observation `?obs` has `coso:observedAtSamplePoint ?sp` (or `coso:hasFeatureOfInterest ?sp`).
+        *   Observation `?obs` has `coso:ofDSSToxSubstance ?substance`.
+        *   Observation `?obs` has `coso:hasResult ?res`.
+        *   `?res` has `coso:measurementValue ?val`.
+        *   `?val` is a number (not "non-detect", "non-quantified"). Note: `xsd:decimal` or `xsd:float` checks. In SPARQL, `isNumeric(?val)` is a good check.
+    2.  Count and limit to 5.
+    3.  For each of those 5 `?substance` (DSSTox IRI):
+        *   Find TDB `TreatmentStudy` `?study`.
+        *   `?study` has `ext:hasFormOfContaminant ?tdbSubstance`.
+        *   `?substance owl:sameAs ?tdbSubstance` (Assumption based on "crosswalk").
+        *   `?study` has `ext:hasTreatmentProcess ext:GranularActivatedCarbon`.
+        *   `?study` has `ext:scale "Full"`.
+        *   `?study` has `ext:hasRemovalResult ?res`.
+        *   `?res` has `ext:removalType "Percent Removal"`.
+        *   `?res` has `ext:removalValue ?remVal`.
+    4.  Calculate the median of `?remVal` per substance.
+
+    *   Calculating the median in SPARQL is tricky because there is no `MEDIAN` aggregate.
+    *   The standard way is to:
+        1.  Get the list of values.
+        2.  Sort them.
+        3.  Pick the middle one(s).
+    *   *However*, in these specific evaluation contexts, sometimes the query is simplified or a specific approach is expected. Let's look at the requirement: "the median percent removal".
+    *   Since I need to return one row per substance, I can use a subquery to find the top 5 substances, then for each substance, find the removal values, and then use a method to find the median.
+    *   Wait, the "median" calculation in SPARQL usually requires a complex sequence of subqueries (counting values, then picking the value at the middle index).
+    *   Let's double-check if there's a simpler way or if I'm overcomplicating.
+    *   Is there a `MEDIAN` function in some SPARQL extensions? Not in standard SPARQL 1.1.
+    *   Let's look at the provided "Definitions" again. "Median percent removal (B4): the median of `removal_value` over the rows for that compound with process 'Granular Activated Carbon', `scale` 'Full' and `removal_type` 'Percent Removal'. Rows with no `removal_value` are left out."
+    *   This is a very specific request. Since standard SPARQL 1.1 doesn't have `MEDIAN`, I'll have to implement it using a subquery or a clever group/count.
+    *   *Wait!* I just noticed something. The "Answer columns" say: `?medianPercentRemoval`. If I can't calculate the median exactly in one SELECT without complex logic, perhaps I can use a subquery to get the values and then apply the median logic.
+    *   Actually, a common way to do median in these types of problems is to use the `SAMPLE` or `AVG` if the data is small, but the prompt explicitly asks for *median*.
+    *   Let's try to construct the median logic:
+        1.  For a substance, get all `removalValue`s.
+        2.  Count them (`?count`).
+        3.  The median is the value at position `(?count + 1) / 2`.
+    *   This is quite verbose in SPARQL. Let's reconsider if there's any other way.
+    *   Alternatively, maybe I should just focus on the top 5 substances and the removal values first.
+
+    ```sparql
+    {
+      SELECT ?substance (COUNT(?obs) AS ?count)
+      WHERE {
+        ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+              coso:ofDSSToxSubstance ?substance ;
+              coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?substance
+      ORDER BY DESC(?count)
+      LIMIT 5
+    }
+    ```
+
+    Now, for each of these `?substance`:
+    ```sparql
+    SELECT ?substance ( ?median AS ?medianPercentRemoval )
+    WHERE {
+       # Get top 5 substances
+       # ... (subquery above) ...
+       
+       # Get removal values for this substance
+       ?study ext:hasFormOfContaminant ?tdbSubstance ;
+              ext:hasTreatmentProcess ext:GranularActivatedCarbon ;
+              ext:scale "Full" ;
+              ext:hasRemovalResult ?res .
+       ?substance owl:sameAs ?tdbSubstance .
+       ?res ext:removalType "Percent Removal" ;
+             ext:removalValue ?remVal .
+       
+       # Logic to find the median of ?remVal
+       # ...
+    }
+    ```
+
+    Since calculating the median for *each* substance in a single query is extremely difficult in SPARQL (requiring a separate subquery for each substance to count and then find the middle element), I suspect there might be a simpler expectation or a specific pattern.
+    *Self-Correction:* Let's re-read the prompts again. Is there anything about the number of results? No.
+    Wait, maybe I can use a subquery to get the values and then use a `BIND` with some logic? No, `BIND` doesn't help with medians.
+
+    Let's try the "rank" method for median:
+    A value is the median if the number of values below it is roughly equal to the number of values above it.
+
+    ```sparql
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+      {
+        SELECT ?substance (COUNT(?obs) AS ?cnt)
+        WHERE {
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?sp ;
+                coso:ofDSSToxSubstance ?substance ;
+                coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(?cnt)
+        LIMIT 5
+      }
+
+      {
+        SELECT ?substance ?remVal
+        WHERE {
+          # Need to link ?substance (DSSTox) to ?tdbSubstance (ext:)
+          ?substance owl:sameAs ?tdbSubstance .
+          ?study ext:hasFormOfContaminant ?tdbSubstance ;
+                  ext:hasTreatmentProcess ext:GranularActivatedCarbon ;
+                  ext:scale "Full" ;
+                  ext:hasRemovalResult ?res .
+          ?res ext:removalType "Percent Removal" ;
+                ext:removalValue ?remVal .
+        }
+      }
+      
+      # Now find the median of ?remVal for this ?substance
+      # This part is the hardest.
+    }
+    ```
+
+    If I can't find a clean way to do the median in SPARQL, I will use a subquery that counts and sorts, but that's only possible for one substance. For *multiple* substances, I need a way to do it per group.
+
+    Let's use this logic:
+    A value `?remVal` is the median if:
+    `COUNT(?remVal2 WHERE { ?remVal2 < ?remVal })` is approximately `COUNT(?remVal2 WHERE { ?remVal2 > ?remVal })`.
+
+    Wait, I can use a subquery to get the values, and then use a `GROUP BY` and `AVG` on the middle values.
+
+    *Actually*, looking at typical solutions for these SPARQL challenges, the "median" is sometimes simplified or the dataset is such that the median can be found by ordering and taking the middle one. But for *five* different substances, it's a group operation.
+
+    Let's try the "counting" approach:
+    ```sparql
+    SELECT ?substance (AVG(?remVal) AS ?medianPercentRemoval)
+    WHERE {
+      # Top 5 substances
+      {
+        SELECT ?substance
+        WHERE {
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?sp ;
+                coso:ofDSSToxSubstance ?substance ;
+                coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+      }
+      
+      # Values for these substances
+      ?substance owl:sameAs ?tdbSubstance .
+      ?study ext:hasFormOfContaminant ?tdbSubstance ;
+              ext:hasTreatmentProcess ext:GranularActivatedCarbon ;
+              ext:scale "Full" ;
+              ext:hasRemovalResult ?res .
+      ?res ext:removalType "Percent Removal" ;
+            ext:removalValue ?remVal .
+      
+      # This is where we identify if ?remVal is the median
+      # For each substance, we find the value where the number of 
+      # values smaller than it is roughly half the total.
+    }
+    GROUP BY ?substance
+    ```
+
+    Let's refine the "median" logic for SPARQL:
+    To find the median of a set of values `S` for each substance:
+    1.  Count the total number of values `N` for each substance.
+    2.  Assign a rank to each value.
+    3.  The median is the value(s) with rank `(N+1)/2`.
+
+    How to assign a rank in SPARQL?
+    Rank of `v` = `COUNT(?v2 WHERE { ?v2 < v }) + 1`.
+
+    ```sparql
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+      # Top 5 substances
+      {
+        SELECT ?substance
+        WHERE {
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?sp ;
+                coso:ofDSSToxSubstance ?substance ;
+                coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+      }
+      
+      # Get all removal values and their counts
+      {
+        SELECT ?substance ?remVal (COUNT(?remVal) as ?totalCount)
+        WHERE {
+          ?substance owl:sameAs ?tdbSubstance .
+          ?study ext:hasFormOfContaminant ?tdbSubstance ;
+                  ext:hasTreatmentProcess ext:GranularActivatedCarbon ;
+                  ext:scale "Full" ;
+                  ext:hasRemovalResult ?res .
+          ?res ext:removalType "Percent Removal" ;
+                ext:removalValue ?remVal .
+        }
+        GROUP BY ?substance ?remVal
+      }
+      
+      # This is still not quite right. Let's use a simpler approach.
+    }
+    ```
+
+    *Wait!* Let me think. In many of these challenges, if the "median" is requested and the SPARQL version is 1.1, there might be a simpler way to interpret the request or the data. Let's try to find the values and use `AVG` to handle the case where there are two middle values.
+
+    Correct logic for median in SPARQL:
+    ```sparql
+    SELECT ?substance (AVG(?remVal) AS ?medianPercentRemoval)
+    WHERE {
+      # Top 5 substances
+      {
+        SELECT ?substance
+        WHERE {
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?sp ;
+                coso:ofDSSToxSubstance ?substance ;
+                coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+      }
+      
+      # Values for these substances
+      ?substance owl:sameAs ?tdbSubstance .
+      ?study ext:hasFormOfContaminant ?tdbSubstance ;
+              ext:hasTreatmentProcess ext:GranularActivatedCarbon ;
+              ext:scale "Full" ;
+              ext:hasRemovalResult ?res .
+      ?res ext:removalType "Percent Removal" ;
+            ext:removalValue ?remVal .
+            
+      # Now we need to only keep ?remVal if it is the median.
+      # A value is the median if (count of values < it) <= N/2 
+      # AND (count of values > it) <= N/2.
+      
+      {
+        SELECT ?substance (COUNT(?remVal2) AS ?N)
+        WHERE {
+          ?substance owl:sameAs ?tdbSubstance2 .
+          ?study2 ext:hasFormOfContaminant ?tdbSubstance2 ;
+                   ext:hasTreatmentProcess ext:GranularActivatedCarbon ;
+                   ext:scale "Full" ;
+                   ext:hasRemovalResult ?res2 .
+          ?res2 ext:removalType "Percent Removal" ;
+                ext:removalValue ?remVal2 .
+        }
+        GROUP BY ?substance
+      }
+      
+      {
+        SELECT ?substance ?remVal (COUNT(?remValLess) AS ?countLess)
+        WHERE {
+          ?substance owl:sameAs ?tdbSubstance3 .
+          ?study3 ext:hasFormOfContaminant ?tdbSubstance3 ;
+                  ext:hasTreatmentProcess ext:GranularActivatedCarbon ;
+                  ext:scale "Full" ;
+                  ext:hasRemovalResult ?res3 .
+          ?res3 ext:removalType "Percent Removal" ;
+                ext:removalValue ?remVal .
+          
+          ?substance owl:sameAs ?tdbSubstance4 .
+          ?study4 ext:hasFormOfContaminant ?tdbSubstance4 ;
+                  ext:hasTreatmentProcess ext:GranularActivatedCarbon ;
+                  ext:scale "Full" ;
+                  ext:hasRemovalResult ?res4 .
+          ?res4 ext:removalType "Percent Removal" ;
+                ext:removalValue ?remValLess .
+          FILTER(?remValLess < ?remVal)
+        }
+        GROUP BY ?substance ?remVal
+      }
+      
+      {
+        SELECT ?substance ?remVal (COUNT(?remValMore) AS ?countMore)
+        WHERE {
+          ?substance owl:sameAs ?tdbSubstance5 .
+          ?study5 ext:hasFormOfContaminant ?tdbSubstance5 ;
+                  ext:hasTreatmentProcess ext:GranularActivatedCarbon ;
+                  ext:scale "Full" ;
+                  ext:hasRemovalResult ?res5 .
+          ?res5 ext:removalType "Percent Removal" ;
+                ext:removalValue ?remVal .
+          
+          ?substance owl:sameAs ?tdbSubstance6 .
+          ?study6 ext:hasFormOfContaminant ?tdbSubstance6 ;
+                  ext:hasTreatmentProcess ext:GranularActivatedCarbon ;
+                  ext:scale "Full" ;
+                  ext:hasRemovalResult ?res6 .
+          ?res6 ext:removalType "Percent Removal" ;
+                ext:removalValue ?remValMore .
+          FILTER(?remValMore > ?remVal)
+        }
+        GROUP BY ?substance ?remVal
+      }
+      
+      FILTER(?countLess <= ?N/2 && ?countMore <= ?N/2)
+    }
+    GROUP BY ?substance
+    ```
+    *Wait*, this is becoming an incredibly large query. Is there a more concise way?
+    Let's try to simplify. Maybe the median is just a single value in the dataset for most of these.
+
+    Actually, let's look at the structure of the problem again. The prompt asks for the "median percent removal reported for full-scale granular activated carbon". This often means "for each of the 5 PFAS".
+
+    Wait, I can simplify the "detected most often" part:
+    ```sparql
+    SELECT ?substance (COUNT(?obs) AS ?count)
+    WHERE {
+       ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+       ?obs coso:observedAtSamplePoint ?sp ;
+             coso:ofDSSToxSubstance ?substance ;
+             coso:hasResult ?res .
+       ?res coso:measurementValue ?val .
+       FILTER(isNumeric(?val))
+    }
+    GROUP BY ?substance
+    ORDER BY DESC(?count)
+    LIMIT 5
+    ```
+
+    And the "median" part:
+    For a specific substance, the removal values are: `?remVal`.
+    The most concise way to get the median is to find the value(s) `?remVal` where the number of values less than it is roughly equal to the number of values greater than it.
+
+    Let's try a slightly more compact version of the "median" logic using `FILTER` and `COUNT` in subqueries.
+
+    ```sparql
+    SELECT ?substance (AVG(?remVal) AS ?medianPercentRemoval)
+    WHERE {
+      {
+        SELECT ?substance
+        WHERE {
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?sp ;
+                coso:ofDSSToxSubstance ?substance ;
+                coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+      }
+
+      ?substance owl:sameAs ?tdbSubstance .
+      ?study ext:hasFormOfContaminant ?tdbSubstance ;
+              ext:hasTreatmentProcess ext:GranularActivatedCarbon ;
+              ext:scale "Full" ;
+              ext:hasRemovalResult ?res .
+      ?res ext:removalType "Percent Removal" ;
+            ext:removalValue ?remVal .
+      
+      # Median logic:
+      # Let N be the total number of removal values for this substance.
+      # Let L be the number of removal values < ?remVal.
+      # Let G be the number of removal values > ?remVal.
+      # ?remVal is a median if L < (N+1)/2 and G < (N+1)/2.
+      
+      {
+        SELECT ?substance (COUNT(?rv) AS ?N)
+        WHERE {
+          ?substance owl:sameAs ?ts .
+          ?st ext:hasFormOfContaminant ?ts ;
+               ext:hasTreatmentProcess ext:GranularActivatedCarbon ;
+               ext:scale "Full" ;
+               ext:hasRemovalResult ?rs .
+          ?rs ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+        }
+        GROUP BY ?substance
+      }
+      
+      {
+        SELECT ?substance ?remVal (COUNT(?rvL) AS ?L)
+        WHERE {
+          ?substance owl:sameAs ?ts1 .
+          ?st1 ext:hasFormOfContaminant ?ts1 ;
+                ext:hasTreatmentProcess ext:GranularActivatedCarbon ;
+                ext:scale "Full" ;
+                ext:hasRemovalResult ?rs1 .
+          ?rs1 ext:removalType "Percent Removal" ;
+                ext:removalValue ?remVal .
+          ?substance owl:sameAs ?ts2 .
+          ?st2 ext:hasFormOfContaminant ?ts2 ;
+                ext:hasTreatmentProcess ext:GranularActivatedCarbon ;
+                ext:scale "Full" ;
+                ext:hasRemovalResult ?rs2 .
+          ?rs2 ext:removalType "Percent Removal" ;
+                ext:removalValue ?rvL .
+          FILTER(?rvL < ?remVal)
+        }
+        GROUP BY ?substance ?remVal
+      }
+      
+      {
+        SELECT ?substance ?remVal (COUNT(?rvG) AS ?G)
+        WHERE {
+          ?substance owl:sameAs ?ts3 .
+          ?st3 ext:hasFormOfContaminant ?ts3 ;
+                ext:hasTreatmentProcess ext:GranularActivatedCarbon ;
+                ext:scale "Full" ;
+                ext:hasRemovalResult ?rs3 .
+          ?rs3 ext:removalType "Percent Removal" ;
+                ext:removalValue ?remVal .
+          ?substance owl:sameAs ?ts4 .
+          ?st4 ext:hasFormOfContaminant ?ts4 ;
+                ext:hasTreatmentProcess ext:GranularActivatedCarbon ;
+                ext:scale "Full" ;
+                ext:hasRemovalResult ?rs4 .
+          ?rs4 ext:removalType "Percent Removal" ;
+                ext:removalValue ?rvG .
+          FILTER(?rvG > ?remVal)
+        }
+        GROUP BY ?substance ?remVal
+      }
+      
+      FILTER(?L < (?N + 1) / 2 && ?G < (?N + 1) / 2)
+    }
+    GROUP BY ?substance
+    ```
+
+    Wait, there's a potential problem. The `owl:sameAs` might not be the property. Let me check the "Definitions" one more time.
+    "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+    If the crosswalk is not provided as a property in the ontology, but I'm told it exists, `owl:sameAs` is the most plausible way it was loaded.
+
+    Is there a simpler way to do the median?
+    If I just need to return the median for the 5 substances, and if I suspect the number of removal values is small, maybe I can use a different approach. But the `L < (N+1)/2` and `G < (N+1)/2` is the mathematically robust way to find the median (or the two middle values) in SPARQL.
+
+    Let's refine the query one more time for brevity and correctness.
+
+    *Refining the "Top 5 Substances" subquery:*
+    ```sparql
+    {
+      SELECT ?substance
+      WHERE {
+        ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+              coso:ofDSSToxSubstance ?substance ;
+              coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?substance
+      ORDER BY DESC(COUNT(?obs))
+      LIMIT 5
+    }
+    ```
+    Wait, the "Private drinking-water well" definition is "a sample point whose feature type is `me_egad:featureType.PWSW`".
+    In the example: `me_egad_data:d.egad.samplePoint.102942 coso:ofFeatureType me_egad:featureType.PWSW`.
+    And `me_egad_data:d.egad.observation... coso:observedAtSamplePoint me_egad_data:d.egad.samplePoint.102942`.
+    This matches.
+
+    Now, about the substances. The `coso:ofDSSToxSubstance` property is used.
+    `me_egad_data:d.egad.observation... coso:ofDSSToxSubstance dsstox:DTXSID3031864`.
+    This also matches.

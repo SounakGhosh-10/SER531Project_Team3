@@ -199,16 +199,21 @@ def section_b(graphs, never):
                 missing.append([short(g), q, m.get("label"), "; ".join(m["missing"])])
     for g in never:
         rows.append([short(g), "no graph to compare"] + [""] * (len(QB) + 4))
-    saw = (jload(os.path.join(VS, "qwen3.5-27b-r2-s1.json")) or {}).get("B_sawgraph_only_queries")
+    saw, saw_on = None, None
+    for g in graphs:                                           # the one build S1 to S3 were run on
+        saw = (jload(os.path.join(VS, g + ".json")) or {}).get("B_sawgraph_only_queries")
+        if saw:
+            saw_on = g
+            break
     if saw:
         s_line = ("S1, S2 and S3 ask about SAWGraph only. Their gold queries use no TDB term, so the query text is the same for every build "
-                  "and nothing is rewritten. They were run once, on `qwen3.5-27b-r2-s1`: "
+                  f"and nothing is rewritten. They were run once, on `{saw_on}`: "
                   + "; ".join(f"{q} {saw['questions'][q]['execution']['status']}, {saw['questions'][q]['execution'].get('rows')} rows, "
                               f"exact match {saw['questions'][q]['score']['exact']}" for q in ("S1", "S2", "S3") if q in saw["questions"])
                   + ". The SAWGraph part of the graph is the same file for every build, so the result is the same for all of them.")
     else:
         s_line = ("S1, S2 and S3 ask about SAWGraph only. Their gold queries use no TDB term, so the query text is the same for every build. "
-                  "The one run on `qwen3.5-27b-r2-s1` has not finished yet.")
+                  "The one run (on a single build) has not finished yet.")
     P = ["## B. Rewritten gold queries", "",
          "The gold query of each question that touches the TDB data (T1 to T4, B1 to B5) is rewritten for the build by "
          "`slm/port_query.py`: every human term is replaced by the build's term that carries the same TDB column or the same link, as "

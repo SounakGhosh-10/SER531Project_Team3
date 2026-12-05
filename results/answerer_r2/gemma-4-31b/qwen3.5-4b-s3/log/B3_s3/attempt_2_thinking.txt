@@ -1,0 +1,94 @@
+*   The error is `error at 49:24: expected ENCODE_FOR_URI`.
+    *   Looking at the provided query:
+        Line 49: `?industry fio:subcodeOf* naics:322 .`
+    *   The issue is likely `naics:322`. In SPARQL, a prefix followed by a colon and then a number (like `naics:322`) is not a valid IRI unless the numeric part is correctly handled or the prefix is used with a literal. However, standard URI syntax for prefixes allows alphanumeric characters. But `322` starts with a digit. According to SPARQL spec, the local name (the part after the colon) must start with a letter or certain characters, or it must be an encoded URI. Actually, the local name can start with a digit in some contexts, but many parsers struggle with prefix:numeric.
+    *   Wait, the prefix `naics` is `http://w3id.org/fio/v1/naics#`. So `naics:322` would expand to `http://w3id.org/fio/v1/naics#322`.
+    *   Actually, the problem is that `322` as a local name is often problematic in some SPARQL parsers because it looks like a number. The correct way to reference a URI that doesn't follow the standard "starts with a letter" rule for local names is to use the full IRI or `IRI("...")`.
+
+    *   `naics:322` -> `<http://w3id.org/fio/v1/naics#322>`
+
+    *   Question: "Which PFAS detected in surface water downstream of a paper manufacturing facility have no full-scale treatability study in the TDB?"
+    *   Paper manufacturing facility: `fio:ofIndustry` is NAICS 322 or subcode.
+    *   Downstream:
+        1. Facility $\in$ S2 cell (L13).
+        2. S2 cell $\in$ `kwg-ont:sfCrosses` flow path.
+        3. Flow path $\xrightarrow{hyf:downstreamFlowPath*}$ flow path.
+        4. Flow path $\in$ `kwg-ont:sfCrosses` S2 cell.
+        5. Sample point $\in$ S2 cell.
+    *   Surface water: `coso:sampleOfMaterialType me_egad:sampleMaterialType.SW`.
+    *   Detected: `coso:measurementValue` is a number.
+    *   No full-scale study: No `ext:TreatmentStudy` with `ext:scale "Full"` for that substance.
+
+    *   `?cellSamp kwg-ont:sfWithin ?samplePoint .`
+    *   Wait, the definition says: "The sample point lies in a cell crossed by that flow path...".
+    *   Correct logic: `?flowPath2 kwg-ont:sfCrosses ?cellSamp .` and `?samplePoint kwg-ont:sfWithin ?cellSamp .` (The sample point is *within* the cell, not the cell is within the sample point).
+
+    *   The prompt says: "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+    *   Since I don't have the crosswalk CSV but the data example shows `ext:hasFormOfContaminant ext:PFBA` and `ext:PFBA` as an individual, and the result `data:treatmentResult.r0001` has `ext:hasFormOfContaminant ext:PFBA`, I should link `?substance` (the DSSTox IRI) to the TDB representation.
+    *   Wait, looking at the example data provided in the prompt: `data:treatmentResult.r0001` has `ext:hasFormOfContaminant ext:PFBA`. `ext:PFBA` is an individual. `?substance` is `dsstox:DTXSID...`.
+    *   The prompt doesn't give the crosswalk, but usually, these substances are linked via `owl:sameAs` or just as the object of `ext:hasFormOfContaminant`. If the TDB is loaded as the extension ontology describes, the `ext:hasFormOfContaminant` property points to the compound.
+    *   If the crosswalk isn't explicitly provided as triples, I must assume the mapping is handled via the IRIs or a shared property. Let's check the `ext:hasFormOfContaminant` domain/range. `ext:hasFormOfContaminant` is `ext:TreatmentStudy` $\rightarrow$ `owl:Thing`.
+    *   In `tdb_data.ttl`: `data:treatmentResult.r0001 ext:hasFormOfContaminant ext:PFBA`.
+    *   Actually, in the provided `tdb_data.ttl` example, `ext:hasFormOfContaminant` is on the `ext:TreatmentResult`, not the `ext:TreatmentStudy`?
+    *   Let's re-read the ontology: `ext:hasFormOfContaminant` domain is `ext:TreatmentStudy`.
+    *   Let's re-read the data example: `data:treatmentResult.r0001 a ext:TreatmentResult ; ... ext:hasFormOfContaminant ext:PFBA`.
+    *   The data example contradicts the ontology (domain is `ext:TreatmentStudy`, but used on `ext:TreatmentResult`). I should check both or use a property path.
+    *   Path: `?study (ext:hasFormOfContaminant|ext:hasRemovalResult/ext:hasFormOfContaminant) ?tdbSubstance`.
+
+    *   `?facility kwg-ont:sfWithin ?cellFac .`
+    *   `?cellFac kwg-ont:sfCrosses ?flowPath1 .`
+    *   `?flowPath1 hyf:downstreamFlowPath* ?flowPath2 .`
+    *   `?flowPath2 kwg-ont:sfCrosses ?cellSamp .`
+    *   `?samplePoint kwg-ont:sfWithin ?cellSamp .`
+
+    *   `naics:322` $\rightarrow$ `<http://w3id.org/fio/v1/naics#322>`
+
+    *   The definition of "No full-scale treatability study" says: "the substance has no such row with `scale` "Full". A substance with no TDB rows at all also counts."
+    *   This means: Find the substances detected downstream. Then filter out those that *do* have a full-scale study.
+
+    ```sparql
+    SELECT DISTINCT ?substance
+    WHERE {
+      # 1. Facilities and industries
+      ?facility fio:ofIndustry ?industry .
+      ?industry fio:subcodeOf* <http://w3id.org/fio/v1/naics#322> .
+
+      # 2. Downstream logic
+      ?facility kwg-ont:sfWithin ?cellFac .
+      ?cellFac kwg-ont:sfCrosses ?flowPath1 .
+      ?flowPath1 hyf:downstreamFlowPath* ?flowPath2 .
+      ?flowPath2 kwg-ont:sfCrosses ?cellSamp .
+      ?samplePoint kwg-ont:sfWithin ?cellSamp .
+
+      # 3. Surface water detection
+      ?obs coso:observedAtSamplePoint ?samplePoint .
+      ?obs coso:analyzedSample ?sample .
+      ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumber(?val))
+      ?obs coso:ofDSSToxSubstance ?substance .
+
+      # 4. Filter out those with full-scale studies
+      FILTER NOT EXISTS {
+        ?tdbStudy a ext:TreatmentStudy ;
+                  ext:scale "Full" .
+        ?tdbStudy (ext:hasFormOfContaminant|ext:hasRemovalResult/ext:hasFormOfContaminant) ?tdbSubstance .
+        # Mapping between SAWGraph substance (DSSTox) and TDB substance
+        # Without the crosswalk table in triples, the most likely link is owl:sameAs or equality.
+        # Many datasets link these using owl:sameAs.
+        { ?tdbSubstance owl:sameAs ?substance } UNION { ?tdbSubstance = ?substance }
+      }
+    }
+    ```
+
+    *   `?samplePoint kwg-ont:sfWithin ?cellSamp .` (Sample point is in the cell). Correct.
+    *   `?cellSamp kwg-ont:sfWithin ?samplePoint .` (Cell is in the sample point). Incorrect.
+    *   The prompt says: "The sample point lies in a cell crossed by that flow path...". So `?samplePoint kwg-ont:sfWithin ?cellSamp` is the way.
+
+    *   Check if `ext:TreatmentStudy` and `ext:TreatmentResult` are correctly used.
+    *   Ontology: `ext:hasRemovalResult` links `ext:TreatmentStudy` to `ext:TreatmentResult`.
+    *   Example data: `data:treatmentResult.r0001 ext:hasFormOfContaminant ext:PFBA`.
+    *   So `?tdbStudy ext:hasRemovalResult ?res . ?res ext:hasFormOfContaminant ?tdbSubstance .`
+
+    *   `naics:322` is definitely the cause of the "expected ENCODE_FOR_URI" error in many strict parsers because it starts with a digit. Replacing it with `<http://w3id.org/fio/v1/naics#322>` is the safe bet.

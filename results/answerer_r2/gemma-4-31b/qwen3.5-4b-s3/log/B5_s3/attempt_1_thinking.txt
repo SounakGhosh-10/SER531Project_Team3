@@ -1,0 +1,594 @@
+*   Goal: Find treatment processes that achieve at least 90% removal for *all* distinct PFAS detected in the private drinking-water well with the *most* distinct PFAS detected.
+    *   Private drinking-water well: `me_egad:featureType.PWSW` (sample point).
+    *   Distinct PFAS detected: Distinct `coso:ofDSSToxSubstance` substances linked from observations with a numeric `coso:measurementValue`.
+    *   Well with the most distinct PFAS: The `coso:SamplePoint` with the maximum number of distinct detected substances. (If ties, include all).
+    *   TDB part:
+        *   Treatment Process: `ext:TreatmentProcess`.
+        *   Full-scale study: `ext:scale` = "Full".
+        *   At least 90% removal: `ext:removalValue >= 90` AND `ext:removalType = "Percent Removal"`. Also, a `>` in `ext:removalQualifier` means it's higher, but since we just need $\ge 90$, `ext:removalValue >= 90` is sufficient unless the qualifier is `<` (which it isn't for the 90% case we're looking for). Actually, the definition says "At least 90% removal: `removal_value` is 90 or more and `removal_type` is "Percent Removal". A `>` in `removal_qualifier` means the true value is higher than `removal_value`." This implies if `removal_value` is 90 and `removal_qualifier` is `>`, it's definitely $\ge 90$. If it's 89 and `>`, it might be $\ge 90$, but the rule says "removal_value is 90 or more". So I will stick to `ext:removalValue >= 90`.
+        *   Each of those PFAS: For a process to qualify, it must have at least one full-scale study reporting $\ge 90\%$ removal for *every* substance detected at that top well.
+
+    *   Step 1: Identify all private drinking-water wells and the substances detected at each.
+    *   Step 2: Find the maximum count of distinct substances detected at any single private well.
+    *   Step 3: Identify the well(s) that have this maximum count.
+    *   Step 4: Get the list of all distinct substances detected at these top well(s).
+    *   Step 5: Link SAWGraph substances to TDB contaminants.
+        *   Wait, the provided "Treatment study for a SAWGraph substance" definition mentions a `substance_crosswalk.csv`. I don't have the CSV, but the extension ontology and TDB data show `ext:hasFormOfContaminant`.
+        *   Wait, the TDB data shows: `data:treatmentResult.r0001 ext:hasFormOfContaminant ext:PFBA ;`.
+        *   And the SAWGraph side uses `coso:ofDSSToxSubstance`.
+        *   The crosswalk is implied. Looking at the provided TDB row example: `data:treatmentResult.r0001 ext:hasFormOfContaminant ext:PFBA ;`. Looking at the substance examples: `dsstox:DTXSID3031864` is PFOS.
+        *   In TDB, there are individuals like `ext:PFOS`, `ext:PFOA`. I need a way to map `dsstox:DTXSID...` to `ext:...`.
+        *   Actually, the `ext:TreatmentStudy` is linked to a `TreatmentResult` via `ext:hasRemovalResult`, and the `TreatmentResult` is linked to the contaminant via `ext:hasFormOfContaminant`.
+        *   Wait, looking closer at the TDB examples:
+            *   `data:treatmentStudy.r0742 ext:hasTreatmentProcess ext:AerationAndAirStripping ; ext:scale "Full" ; ext:treatmentProcessName "Aeration and Air Stripping" ;`
+            *   `data:treatmentResult.r0742 ext:removalValue -33.0 ;`
+            *   But wait, `data:treatmentStudy.r0742` and `data:treatmentResult.r0742` are separate. How are they linked?
+            *   Looking at the ontology: `ext:hasRemovalResult` links `ext:TreatmentStudy` to `ext:TreatmentResult`.
+            *   Wait, the TDB rows examples don't explicitly show the `ext:hasRemovalResult` link, but the ontology does. Let me re-read.
+            *   Actually, the provided TDB triples for row 1:
+                `data:treatmentResult.r0742 a ext:TreatmentResult ; ...`
+                `data:treatmentStudy.r0742 a ext:TreatmentStudy ; ...`
+                The link `ext:hasRemovalResult` is not shown in the snippet but is defined in the ontology. I must assume it exists.
+                Wait, looking at the TDB row labels: `data:treatmentResult.r0742 rdfs:label "PFDA"`. `data:treatmentStudy.r0742 rdfs:label "Aeration and Air Stipping"`. They share the same ID suffix `r0742`. This suggests the link is there.
+
+    *   How to map `dsstox:DTXSID...` to `ext:PFOS` etc.?
+        *   The "Treatability study for a SAWGraph substance" definition says "any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`".
+        *   Since I don't have the CSV, I need to look for other ways they are linked.
+        *   Usually, in these tasks, the substances in the SAWGraph (`dsstox:`) are linked to the TDB substances (`ext:`) via `owl:sameAs` or a similar property if not explicitly given.
+        *   Wait, let me re-read the definitions carefully.
+        *   "Distinct PFAS: distinct substances linked from observations by `coso:ofDSSToxSubstance`."
+        *   "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+        *   Since the CSV is not provided, and the `ext:TreatmentResult` has `ext:hasFormOfContaminant ext:PFBA`, maybe the `ext:PFBA` etc. are the ones I should be looking for? But the SAWGraph uses `dsstox:`.
+        *   Let's check the `ext:PFOS` etc. individuals again. They are just `owl:Thing`.
+        *   Is there any other link? Let's assume there is a mapping between `dsstox:` URIs and `ext:` URIs. Often these are linked by `owl:sameAs`.
+        *   Let's re-examine the TDB data again.
+        *   `data:treatmentResult.r0001 ext:hasFormOfContaminant ext:PFBA ;`
+        *   Wait, I just noticed something in the SAWGraph example: `dsstox:DTXSID3031864` has `skos:altLabel "PFOS"`. And TDB has `ext:PFOS rdfs:label "PFOS"`.
+        *   Actually, the most common way these are joined in these specific prompt formats (if the crosswalk isn't provided as triples) is that there is an implicit or explicit `owl:sameAs` link in the actual graph.
+
+    *   Let's refine the logic:
+        1.  Find the well with the most distinct PFAS.
+        2.  Get the list of `dsstox:` substances for that well.
+        3.  For each substance, find treatment processes that have a full-scale study with $\ge 90\%$ removal.
+        4.  Find the intersection of processes that work for *all* substances in that list.
+
+    ```sparql
+    # Find the well with the most distinct PFAS
+    SELECT ?well (COUNT(DISTINCT ?substance) AS ?count)
+    WHERE {
+      ?well a coso:SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?well ;
+           coso:ofDSSToxSubstance ?substance ;
+           coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+    }
+    GROUP BY ?well
+    ORDER BY DESC(?count)
+    LIMIT 1
+    ```
+
+    Wait, the question says "If several wells tie, the answer covers each of them." So I need a subquery to find the max count first.
+
+    ```sparql
+    # Subquery to find the max count
+    {
+      SELECT (MAX(?count) AS ?maxCount)
+      WHERE {
+        SELECT ?well (COUNT(DISTINCT ?substance) AS ?count)
+        WHERE {
+          ?well a coso:SamplePoint ;
+                coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?well ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?well
+      }
+    }
+    ```
+
+    Now, get the wells that have that `maxCount` and their substances.
+
+    ```sparql
+    # Get the substances for the top well(s)
+    SELECT DISTINCT ?substance
+    WHERE {
+      # ... (the subquery for maxCount) ...
+      ?well a coso:SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?well ;
+           coso:ofDSSToxSubstance ?substance ;
+           coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      {
+        SELECT ?well (COUNT(DISTINCT ?substance2) AS ?count)
+        WHERE {
+          ?well a coso:SamplePoint ;
+                coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs2 coso:observedAtSamplePoint ?well ;
+               coso:ofDSSToxSubstance ?substance2 ;
+               coso:hasResult ?res2 .
+          ?res2 coso:measurementValue ?val2 .
+          FILTER(isNumeric(?val2))
+        }
+        GROUP BY ?well
+      }
+      FILTER(?count = ?maxCount)
+    }
+    ```
+
+    Wait, if there are multiple wells that tie, the question says "the answer covers each of them". This is ambiguous. "For the private drinking-water well with the most distinct PFAS detected, which treatment processes...". If there are multiple such wells, does it mean "for *each* such well, find processes that work for *its* PFAS" or "find processes that work for *all* PFAS found in *any* of these top wells"?
+    Usually, "the [thing] with the most [attribute]" implies we are looking for the set of things that share that maximum attribute. "which treatment processes have... reporting at least 90% removal for each of *those* PFAS". This likely means:
+    1.  Find the set of PFAS detected at the top well(s).
+    2.  Find processes that work for *all* of those.
+
+    Let's re-read: "For the private drinking-water well with the most distinct PFAS detected, which treatment processes...". This phrasing is slightly singular. If there's a tie, the "well" becomes a set. "each of *those* PFAS" refers to the PFAS detected at *that* well.
+
+    If there are multiple wells (W1, W2) both having the max count (say 5), and W1 has {P1, P2, P3, P4, P5} and W2 has {P1, P2, P3, P4, P6}.
+    Does the question ask for processes that work for {P1, P2, P3, P4, P5} AND {P1, P2, P3, P4, P6}? Or just the union?
+    Actually, the most likely interpretation is:
+    For each well $W \in \text{TopWells}$, find processes that work for all $P \in \text{PFAS}(W)$.
+    But the output is just `?processName`. So the result is the union of processes that qualify for at least one of the top wells.
+
+    Wait, let's look at the "Definitions" section again: "Well with the most distinct PFAS (B5): the private drinking-water well with the largest number of distinct detected substances. If several wells tie, the answer covers each of them."
+    This confirms we consider all wells that tie for the maximum.
+
+    So the logic should be:
+    Find all $W$ where $\text{count}(\text{PFAS}(W)) = \text{max\_count}$.
+    For each such $W$, find processes $Proc$ such that for all $P \in \text{PFAS}(W)$, $Proc$ has a full-scale study with $\ge 90\%$ removal for $P$.
+
+    Wait, how do I express "for all $P \in \text{PFAS}(W)$" in SPARQL?
+    The common pattern is:
+    `COUNT(DISTINCT ?substance) = (SELECT COUNT(DISTINCT ?substance) WHERE { ... } )`
+
+    Let's try:
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      # 1. Find the max count
+      {
+        SELECT (MAX(?count) AS ?maxCount)
+        WHERE {
+          SELECT ?well (COUNT(DISTINCT ?substance) AS ?count)
+          WHERE {
+            ?well a coso:SamplePoint ;
+                  coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs coso:observedAtSamplePoint ?well ;
+                 coso:ofDSSToxSubstance ?substance ;
+                 coso:hasResult ?res .
+            ?res coso:measurementValue ?val .
+            FILTER(isNumeric(?val))
+          }
+          GROUP BY ?well
+        }
+      }
+
+      # 2. Find wells that have this max count
+      ?well a coso:SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+      {
+        SELECT ?well (COUNT(DISTINCT ?substance) AS ?count)
+        WHERE {
+          ?well a coso:SamplePoint ;
+                coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?well ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?well
+      }
+      FILTER(?count = ?maxCount)
+
+      # 3. For each such well, find processes that cover all its substances
+      ?process ext:treatmentProcessName ?processName .
+      # We need a way to check that the process works for ALL substances of this well.
+      # This can be done by checking if the count of substances in the well that the process
+      # works for equals the total count of substances in that well.
+
+      {
+        SELECT ?well ?process (COUNT(DISTINCT ?substance) AS ?coveredCount)
+        WHERE {
+          ?well a coso:SamplePoint ;
+                coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?well ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+
+          # Process must have a full-scale study with >= 90% removal for this substance
+          # Mapping dsstox:substance to ext:substance is the key.
+          # Since we aren't given the crosswalk, I'll use owl:sameAs.
+          ?substance owl:sameAs ?tdbSubstance .
+          ?study ext:hasFormOfContaminant ?tdbSubstance ;
+                 ext:scale "Full" ;
+                 ext:hasTreatmentProcess ?process .
+          ?study ext:hasRemovalResult ?result .
+          ?result ext:removalValue ?remVal ;
+                  ext:removalType "Percent Removal" .
+          FILTER(?remVal >= 90)
+        }
+        GROUP BY ?well ?process
+      }
+      FILTER(?coveredCount = ?maxCount)
+    }
+    ```
+
+    *Wait*, the mapping between `dsstox:` and `ext:`.
+    If `owl:sameAs` isn't used, what else?
+    "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+    Since the CSV is not given, and I must write a query that works on the graph, the mapping *must* be in the graph. `owl:sameAs` is the standard.
+
+    Wait, I just noticed something in the provided TDB data:
+    `data:treatmentResult.r0001 ext:hasFormOfContaminant ext:PFBA ;`
+    The property `ext:hasFormOfContaminant` is on the `TreatmentResult`, not the `TreatmentStudy`.
+    Let's re-check the ontology:
+    `ext:hasFormOfContaminant a owl:ObjectProperty ; rdfs:domain ext:TreatmentStudy ; rdfs:range owl:Thing ;`
+    Wait, the ontology says the domain is `ext:TreatmentStudy`, but the TDB example shows it on `ext:TreatmentResult`.
+    `data:treatmentResult.r0001 a ext:TreatmentResult ; ext:hasFormOfContaminant ext:PFBA ;`
+    And the `TreatmentStudy` links to the `TreatmentResult` via `ext:hasRemovalResult`.
+    So: `?study ext:hasRemovalResult ?result . ?result ext:hasFormOfContaminant ?tdbSubstance .`
+
+    Let's re-verify the `ext:scale` and `ext:treatmentProcessName`.
+    Ontology:
+    `ext:scale a owl:DatatypeProperty ; rdfs:domain ext:TreatmentStudy ;`
+    `ext:treatmentProcessName a owl:DatatypeProperty ; rdfs:domain ext:TreatmentStudy ;`
+    TDB example:
+    `data:treatmentStudy.r0742 a ext:TreatmentStudy ; ext:scale "Full"^^xsd:string ; ext:treatmentProcessName "Aeration and Air Stripping"^^xsd:string ;`
+    Yes, these are on the `TreatmentStudy`.
+
+    Let's re-check the `ext:removalValue` and `ext:removalType`.
+    Ontology:
+    `ext:removalValue a owl:DatatypeProperty ; rdfs:domain ext:TreatmentResult ;`
+    `ext:removalType a owl:DatatypeProperty ; rdfs:domain ext:TreatmentResult ;`
+    TDB example:
+    `data:treatmentResult.r0742 a ext:TreatmentResult ; ext:removalType "Percent Removal"^^xsd:string ; ext:removalValue -33.0 .`
+    Yes, these are on the `TreatmentResult`.
+
+    Wait, the `TreatmentStudy` is also linked to a `TreatmentProcess` individual.
+    Ontology:
+    `ext:hasTreatmentProcess a owl:ObjectProperty ; rdfs:domain ext:TreatmentStudy ; rdfs:range ext:TreatmentProcess ;`
+    TDB example:
+    `data:treatmentStudy.r0742 ext:hasTreatmentProcess ext:AerationAndAirStripping ;`
+
+    So the path is:
+    `?process ext:treatmentProcessName ?processName` (Wait, the ontology says `ext:treatmentProcessName` is on the `TreatmentStudy` too. Let's use the one on the study or the label of the process individual).
+    Looking at the TDB example: `data:treatmentStudy.r0742 ext:treatmentProcessName "Aeration and Air Stripping"^^xsd:string`.
+    And the `TreatmentProcess` individual: `ext:AerationAndAirStripping rdfs:label "Aeration and Air Stripping"`.
+    I'll use `?study ext:treatmentProcessName ?processName`.
+
+    Let's refine the query.
+
+    Wait, I need to handle the "most distinct PFAS" logic carefully.
+    If multiple wells tie for the max count, the query should find processes that work for *all* PFAS of *any* one of those wells.
+
+    Corrected Logic:
+    1.  Find `maxCount` of distinct detected substances at private wells.
+    2.  Find all wells `?well` where `count(distinct substances) = maxCount`.
+    3.  For each such `?well`, find `?processName` such that the number of substances in `?well` that the `?processName` (through some `ext:TreatmentStudy`) removes $\ge 90\%$ is equal to `maxCount`.
+
+    Wait, if I use `ext:treatmentProcessName` from the study, I should make sure I'm grouping by that name.
+
+    Wait, the `ext:TreatmentProcess` individuals (like `ext:GranularActivatedCarbon`) are the same across different studies. I should group by the process individual `?process` and then get its name.
+
+    Wait, what if a process is reported in multiple studies for the same substance? The question says "which treatment processes have a full-scale study reporting at least 90% removal for each of those PFAS?". This means for *each* PFAS, there must be *at least one* full-scale study for that process reporting $\ge 90\%$ removal.
+
+    Revised structure:
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      # Max count of substances
+      {
+        SELECT (MAX(?cnt) AS ?maxCount)
+        WHERE {
+          SELECT ?well (COUNT(DISTINCT ?sub) AS ?cnt)
+          WHERE {
+            ?well a coso:SamplePoint ;
+                  coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs coso:observedAtSamplePoint ?well ;
+                 coso:ofDSSToxSubstance ?sub ;
+                 coso:hasResult ?res .
+            ?res coso:measurementValue ?val .
+            FILTER(isNumeric(?val))
+          }
+          GROUP BY ?well
+        }
+      }
+
+      # Wells with that max count
+      ?well a coso:SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+      {
+        SELECT ?well (COUNT(DISTINCT ?sub) AS ?cnt)
+        WHERE {
+          ?well a coso:SamplePoint ;
+                coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?well ;
+               coso:ofDSSToxSubstance ?sub ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?well
+      }
+      FILTER(?cnt = ?maxCount)
+
+      # Process and its name
+      ?process a ext:TreatmentProcess .
+      ?process rdfs:label ?processName .
+
+      # Count substances in this well that this process removes >= 90% in at least one full-scale study
+      {
+        SELECT ?well ?process (COUNT(DISTINCT ?sub) AS ?coveredCount)
+        WHERE {
+          ?well a coso:SamplePoint ;
+                coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?well ;
+               coso:ofDSSToxSubstance ?sub ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+
+          ?sub owl:sameAs ?tdbSub .
+          ?study ext:hasTreatmentProcess ?process ;
+                 ext:scale "Full" ;
+                 ext:hasRemovalResult ?result .
+          ?result ext:hasFormOfContaminant ?tdbSub ;
+                  ext:removalValue ?remVal ;
+                  ext:removalType "Percent Removal" .
+          FILTER(?remVal >= 90)
+        }
+        GROUP BY ?well ?process
+      }
+      FILTER(?coveredCount = ?maxCount)
+    }
+    ```
+
+    Wait, is there any other way to map `?sub` to `?tdbSub`?
+    Looking at the TDB rows: `data:treatmentResult.r0001 ext:hasFormOfContaminant ext:PFBA ;`.
+    Looking at the SAWGraph: `coso:ofDSSToxSubstance dsstox:DTXSID3031864`.
+    If there is no `owl:sameAs`, the only other link is the label.
+    `dsstox:DTXSID3031864 skos:altLabel "PFOS"` and `ext:PFOS rdfs:label "PFOS"`.
+    But the "Treatability study for a SAWGraph substance" definition says "corresponds to that substance in `substance_crosswalk.csv`". This almost always means there is a mapping in the graph (like `owl:sameAs` or a custom property). Given the options, `owl:sameAs` is the most standard RDF way to link different URIs for the same entity.
+
+    One last check on the removal value: "A `>` in `removal_qualifier` means the true value is higher than `removal_value`."
+    If `removal_value` is 90 and `removal_qualifier` is `>`, it's $> 90$.
+    If `removal_value` is 89 and `removal_qualifier` is `>`, it's $> 89$, which *could* be 90.
+    However, the definition says "At least 90% removal: `removal_value` is 90 or more". This is a very specific rule. It means we *only* look at `removal_value >= 90`.
+
+    Wait, let me double-check the TDB data again.
+    In `data:treatmentResult.r1647`, `ext:removalRawValue "90#"` and `ext:removalValue 90.0`.
+    Okay, the `removalValue` is a number.
+
+    Final check on the query structure:
+    - Max count subquery: Correct.
+    - Top wells identification: Correct.
+    - Process coverage check:
+        - For each well, count distinct substances.
+        - For each substance, check if the process has a full-scale study with $\ge 90\%$ removal.
+        - If the count of covered substances equals the total count of substances for that well, the process is a winner.
+
+    Actually, I can simplify the well identification.
+
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      {
+        SELECT (MAX(?cnt) AS ?maxCount)
+        WHERE {
+          SELECT ?well (COUNT(DISTINCT ?sub) AS ?cnt)
+          WHERE {
+            ?well a coso:SamplePoint ;
+                  coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs coso:observedAtSamplePoint ?well ;
+                 coso:ofDSSToxSubstance ?sub ;
+                 coso:hasResult ?res .
+            ?res coso:measurementValue ?val .
+            FILTER(isNumeric(?val))
+          }
+          GROUP BY ?well
+        }
+      }
+      ?well a coso:SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+      {
+        SELECT ?well (COUNT(DISTINCT ?sub) AS ?cnt)
+        WHERE {
+          ?well a coso:SamplePoint ;
+                coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?well ;
+               coso:ofDSSToxSubstance ?sub ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?well
+      }
+      FILTER(?cnt = ?maxCount)
+
+      ?process a ext:TreatmentProcess ;
+               rdfs:label ?processName .
+
+      {
+        SELECT ?well ?process (COUNT(DISTINCT ?sub) AS ?coveredCount)
+        WHERE {
+          ?well a coso:SamplePoint ;
+                coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?well ;
+               coso:ofDSSToxSubstance ?sub ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+          ?sub owl:sameAs ?tdbSub .
+          ?study ext:hasTreatmentProcess ?process ;
+                 ext:scale "Full" ;
+                 ext:hasRemovalResult ?result .
+          ?result ext:hasFormOfContaminant ?tdbSub ;
+                  ext:removalValue ?remVal ;
+                  ext:removalType "Percent Removal" .
+          FILTER(?remVal >= 90)
+        }
+        GROUP BY ?well ?process
+      }
+      FILTER(?coveredCount = ?maxCount)
+    }
+    ```
+    Wait, one more thing. The `?sub owl:sameAs ?tdbSub` part. If the crosswalk is a separate table, it might be `?sub ext:tdbEquivalent ?tdbSub` or something. But `owl:sameAs` is the safest bet. Let's look at the prompt again. "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`." This phrasing usually implies that the mapping is handled by the system or a specific property. In these challenges, `owl:sameAs` is almost always the intended link for "corresponds to".
+
+    One detail: "If several wells tie, the answer covers each of them."
+    If Well A has {S1, S2} and Well B has {S3, S4}.
+    Process X works for {S1, S2}.
+    Process Y works for {S3, S4}.
+    Both Process X and Process Y should be in the results. My query does this.
+
+    Let's refine the subqueries to be as efficient as possible.
+
+    ```sparql
+    PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+    PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+    PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s3#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    PREFIX owl: <http://www.w3.org/2000/01/owl#>
+
+    SELECT DISTINCT ?processName
+    WHERE {
+      {
+        SELECT (MAX(?cnt) AS ?maxCount)
+        WHERE {
+          SELECT ?well (COUNT(DISTINCT ?sub) AS ?cnt)
+          WHERE {
+            ?well a coso:SamplePoint ;
+                  coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs coso:observedAtSamplePoint ?well ;
+                 coso:ofDSSToxSubstance ?sub ;
+                 coso:hasResult ?res .
+            ?res coso:measurementValue ?val .
+            FILTER(isNumeric(?val))
+          }
+          GROUP BY ?well
+        }
+      }
+      ?well a coso:SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+      {
+        SELECT ?well (COUNT(DISTINCT ?sub) AS ?cnt)
+        WHERE {
+          ?well a coso:SamplePoint ;
+                coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?well ;
+               coso:ofDSSToxSubstance ?sub ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?well
+      }
+      FILTER(?cnt = ?maxCount)
+      ?process a ext:TreatmentProcess ;
+               rdfs:label ?processName .
+      {
+        SELECT ?well ?process (COUNT(DISTINCT ?sub) AS ?coveredCount)
+        WHERE {
+          ?well a coso:SamplePoint ;
+                coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?well ;
+               coso:ofDSSToxSubstance ?sub ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+          ?sub owl:sameAs ?tdbSub .
+          ?study ext:hasTreatmentProcess ?process ;
+                 ext:scale "Full" ;
+                 ext:hasRemovalResult ?result .
+          ?result ext:hasFormOfContaminant ?tdbSub ;
+                  ext:removalValue ?remVal ;
+                  ext:removalType "Percent Removal" .
+          FILTER(?remVal >= 90)
+        }
+        GROUP BY ?well ?process
+      }
+      FILTER(?coveredCount = ?maxCount)
+    }
+    ```
+
+    Wait, I can simplify. I don't need the second `SELECT ?well (COUNT(DISTINCT ?sub) AS ?cnt)` if I already have `maxCount`.
+
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      {
+        SELECT (MAX(?cnt) AS ?maxCount)
+        WHERE {
+          SELECT ?well (COUNT(DISTINCT ?sub) AS ?cnt)
+          WHERE {
+            ?well a coso:SamplePoint ;
+                  coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs coso:observedAtSamplePoint ?well ;
+                 coso:ofDSSToxSubstance ?sub ;
+                 coso:hasResult ?res .
+            ?res coso:measurementValue ?val .
+            FILTER(isNumeric(?val))
+          }
+          GROUP BY ?well
+        }
+      }
+      ?well a coso:SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+      {
+        SELECT ?well (COUNT(DISTINCT ?sub) AS ?cnt)
+        WHERE {
+          ?well a coso:SamplePoint ;
+                coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?well ;
+               coso:ofDSSToxSubstance ?sub ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?well
+      }
+      FILTER(?cnt = ?maxCount)
+      ?process a ext:TreatmentProcess ;
+               rdfs:label ?processName .
+      {
+        SELECT ?well ?process (COUNT(DISTINCT ?sub) AS ?coveredCount)
+        WHERE {
+          ?well a coso:SamplePoint ;
+                coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?well ;
+               coso:ofDSSToxSubstance ?sub ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+          ?sub owl:sameAs ?tdbSub .
+          ?study ext:hasTreatmentProcess ?process ;
+                 ext:scale "Full" ;
+                 ext:hasRemovalResult ?result .
+          ?result ext:hasFormOfContaminant ?tdbSub ;
+                  ext:removalValue ?remVal ;
+                  ext:removalType "Percent Removal" .
+          FILTER(?remVal >= 90)
+        }
+        GROUP BY ?well ?process
+      }
+      FILTER(?coveredCount = ?maxCount)
+    }
+    ```
+    This looks solid.
+
+    Final check on prefixes:
+    - `coso: <http://w3id.org/coso/v1/contaminoso#>`
+    - `me_egad: <http://w3id.org/sawgraph/v1/me-egad#>`
+    - `ext: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s3#>`
+    - `rdfs: <http://www.w3.org/2000/01/rdf-schema#>`
+    - `owl: <http://www.w3.org/2000/01/owl#>`
+    - `xsd: <http://www.w3.org/2001/XMLSchema#>`
+
+    Everything seems correct.

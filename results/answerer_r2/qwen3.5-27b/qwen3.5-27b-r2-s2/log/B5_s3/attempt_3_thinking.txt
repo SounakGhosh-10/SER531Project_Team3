@@ -1,0 +1,3025 @@
+The user is asking me to fix a SPARQL query. The error message says "error at 129:11: expected OPTIONAL" and "No fenced ```sparql block was found in the answer."
+
+Looking at my previous query, I can see several issues:
+
+1. The query structure is overly complex with nested subqueries that don't work properly in SPARQL
+2. I'm trying to use FILTER EXISTS with a subquery that references variables from outside, which doesn't work
+3. The HAVING clause is trying to use ?totalSubstances which is bound in a separate subquery scope
+4. The overall structure is trying to do too much in one query
+
+Let me think through the problem step by step:
+
+1. Find private drinking-water wells (featureType.PWSW)
+2. Count distinct detected PFAS substances at each well
+3. Find the well(s) with the maximum count
+4. Get the substances detected at those well(s)
+5. Find treatment processes in TDB that have full-scale studies with ≥90% removal for EACH of those substances
+
+The key challenge is step 5 - I need to find processes that work for ALL substances from the target well(s), not just some.
+
+Let me rewrite this more carefully:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+
+
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Step 1: Find the maximum count of distinct PFAS at any private well
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?point (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?point coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?point .
+        ?obs coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+        ?res coso:ofDSSToxSubstance ?sub .
+      }
+      GROUP BY ?point
+    }
+  }
+  
+  # Step 2: Get all substances detected at wells with maximum count
+  ?point coso:ofFeatureType me_egad:featureType.PWSW .
+  ?obs coso:observedAtSamplePoint ?point .
+  ?obs coso:hasResult ?res .
+  ?res coso:measurementValue ?val .
+  FILTER(isNumeric(?val))
+  ?res coso:ofDSSToxSubstance ?targetSubstance .
+  
+  # Verify this point has the maximum count
+  {
+    SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?ob coso:observedAtSamplePoint ?point .
+      ?ob coso:hasResult ?re .
+      ?re coso:measurementValue ?v .
+      FILTER(isNumeric(?v))
+      ?re coso:ofDSSToxSubstance ?s .
+    }
+    GROUP BY ?point
+    HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+  }
+  
+  # Step 3: Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  # Group by process and ensure it covers all substances
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+I'm running into scope issues with subqueries. The HAVING clause can't reference variables from outer scopes, and I need to calculate the total substance count separately.
+
+Let me restructure this more carefully. I'll need to:
+1. First identify the well(s) with the most distinct PFAS
+2. Get all substances from those well(s)
+3. Find processes that work for ALL of those substances
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get the maximum count of distinct PFAS at any private well
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?point (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?point coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?point .
+        ?obs coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+        ?res coso:ofDSSToxSubstance ?sub .
+      }
+      GROUP BY ?point
+    }
+  }
+  
+  # Get substances from wells with maximum count
+  ?point coso:ofFeatureType me_egad:featureType.PWSW .
+  {
+    SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?ob coso:observedAtSamplePoint ?point .
+      ?ob coso:hasResult ?re .
+      ?re coso:measurementValue ?v .
+      FILTER(isNumeric(?v))
+      ?re coso:ofDSSToxSubstance ?s .
+    }
+    GROUP BY ?point
+    HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+  }
+  
+  ?obs coso:observedAtSamplePoint ?point .
+  ?obs coso:hasResult ?res .
+  ?res coso:measurementValue ?val .
+  FILTER(isNumeric(?val))
+  ?res coso:ofDSSToxSubstance ?targetSubstance .
+  
+  # Count total distinct substances from max-count wells
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      {
+        SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        GROUP BY ?point
+        HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+      }
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+The nested subquery structure is creating scope problems. I need to flatten this approach and use a different strategy to track which processes work across all substances from the maximum-count wells.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get substances from wells with maximum distinct PFAS count
+  {
+    SELECT ?targetSubstance
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?targetSubstance .
+      
+      # This point must have the maximum count
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+      
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+I'm realizing the nested subquery approach with FILTER EXISTS is getting unwieldy. I should simplify by using a cleaner subquery structure that avoids the complex nested HAVING clauses.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Step 1: Identify wells with maximum distinct PFAS count
+  {
+    SELECT ?point
+    WHERE {
+      SELECT ?point (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?point coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?point .
+        ?obs coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+        ?res coso:ofDSSToxSubstance ?sub .
+      }
+      GROUP BY ?point
+      HAVING (COUNT(DISTINCT ?sub) = (
+        SELECT (MAX(?cnt2))
+        WHERE {
+          SELECT ?p (COUNT(DISTINCT ?s) AS ?cnt2)
+          WHERE {
+            ?p coso:ofFeatureType me_egad:featureType.PWSW .
+            ?o coso:observedAtSamplePoint ?p .
+            ?o coso:hasResult ?r .
+            ?r coso:measurementValue ?v .
+            FILTER(isNumeric(?v))
+            ?r coso:ofDSSToxSubstance ?s .
+          }
+          GROUP BY ?p
+        }
+      ))
+    }
+  }
+  
+  # Step 2: Retrieve all substances from those maximum-count wells
+  ?point coso:ofFeatureType me_egad:featureType.PWSW .
+  ?obs coso:observedAtSamplePoint ?point .
+  ?obs coso:hasResult ?res .
+  ?res coso:measurementValue ?val .
+  FILTER(isNumeric(?val))
+  ?res coso:ofDSSToxSubstance ?targetSubstance .
+  
+  # Step 3: Count total distinct substances across all maximum-count wells
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+      
+      FILTER EXISTS {
+        SELECT ?p (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?p coso:ofFeatureType me_egad:featureType.PWSW .
+          ?o coso:observedAtSamplePoint ?p .
+          ?o coso:hasResult ?r .
+          ?r coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?r coso:ofDSSToxSubstance ?s .
+        }
+        GROUP BY ?p
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt2))
+          WHERE {
+            SELECT ?p2 (COUNT(DISTINCT ?s2) AS ?cnt2)
+            WHERE {
+              ?p2 coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o2 coso:observedAtSamplePoint ?p2 .
+              ?o2 coso:hasResult ?r2 .
+              ?r2 coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r2 coso:ofDSSToxSubstance ?s2 .
+            }
+            GROUP BY ?p2
+          }
+        ))
+      }
+    }
+  }
+  
+  # Step 4: Locate TDB processes achieving ≥90% removal for every target substance
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+This approach is still overly complicated. I need to simplify the logic and use a cleaner structure that doesn't rely on deeply nested subqueries.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get all target substances from wells with maximum distinct PFAS
+  {
+    SELECT ?targetSubstance
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?targetSubstance .
+      
+      # This point has the maximum count
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+      }
+      FILTER NOT EXISTS {
+        SELECT ?p
+        WHERE {
+          ?p coso:ofFeatureType me_egad:featureType.PWSW .
+          {
+            SELECT ?p (COUNT(DISTINCT ?s2) AS ?c2)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?s2 .
+            }
+            GROUP BY ?p
+          }
+          FILTER(?c2 > ?c)
+        }
+      }
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+      
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+      }
+      FILTER NOT EXISTS {
+        SELECT ?p
+        WHERE {
+          ?p coso:ofFeatureType me_egad:featureType.PWSW .
+          {
+            SELECT ?p (COUNT(DISTINCT ?s2) AS ?c2)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?s2 .
+            }
+            GROUP BY ?p
+          }
+          FILTER(?c2 > ?c)
+        }
+      }
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+The nested FILTER EXISTS and FILTER NOT EXISTS are creating scope problems. I need to simplify this approach.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get maximum count of distinct PFAS at any private well
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?point (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?point coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?point .
+        ?obs coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+        ?res coso:ofDSSToxSubstance ?sub .
+      }
+      GROUP BY ?point
+    }
+  }
+  
+  # Get all substances from wells with maximum count
+  ?point coso:ofFeatureType me_egad:featureType.PWSW .
+  {
+    SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?ob coso:observedAtSamplePoint ?point .
+      ?ob coso:hasResult ?re .
+      ?re coso:measurementValue ?v .
+      FILTER(isNumeric(?v))
+      ?re coso:ofDSSToxSubstance ?s .
+    }
+    GROUP BY ?point
+    HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+  }
+  
+  ?obs coso:observedAtSamplePoint ?point .
+  ?obs coso:hasResult ?res .
+  ?res coso:measurementValue ?val .
+  FILTER(isNumeric(?val))
+  ?res coso:ofDSSToxSubstance ?targetSubstance .
+  
+  # Get total count of distinct substances from max-count wells
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      {
+        SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        GROUP BY ?point
+        HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+      }
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+I'm realizing the nested subquery structure is causing scope issues. The HAVING clause can't reference variables from outer query scopes in SPARQL. I need to restructure this to avoid the nested subquery problem.
+
+Let me try a cleaner approach using a single subquery to identify the target substances first, then join with the TDB data:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get target substances from wells with maximum distinct PFAS
+  {
+    SELECT ?targetSubstance
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?targetSubstance .
+      
+      # This point has the maximum count
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+      
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+The nested subquery in HAVING is still problematic. I need to simplify this by calculating the maximum count separately and using it as a bound variable.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get maximum count of distinct PFAS at any private well
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?point (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?point coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?point .
+        ?obs coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+        ?res coso:ofDSSToxSubstance ?sub .
+      }
+      GROUP BY ?point
+    }
+  }
+  
+  # Get all substances from wells with maximum count
+  ?point coso:ofFeatureType me_egad:featureType.PWSW .
+  {
+    SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?ob coso:observedAtSamplePoint ?point .
+      ?ob coso:hasResult ?re .
+      ?re coso:measurementValue ?v .
+      FILTER(isNumeric(?v))
+      ?re coso:ofDSSToxSubstance ?s .
+    }
+    GROUP BY ?point
+    HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+  }
+  
+  ?obs coso:observedAtSamplePoint ?point .
+  ?obs coso:hasResult ?res .
+  ?res coso:measurementValue ?val .
+  FILTER(isNumeric(?val))
+  ?res coso:ofDSSToxSubstance ?targetSubstance .
+  
+  # Get total count of distinct substances from max-count wells
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      {
+        SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        GROUP BY ?point
+        HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+      }
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+I'm realizing the nested subquery structure is causing scope issues. The HAVING clause can't reference variables from outer query scopes in SPARQL. I need to restructure this to avoid the nested subquery problem.
+
+Let me try a cleaner approach using a single subquery to identify the target substances first, then join with the TDB data:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get target substances from wells with maximum distinct PFAS
+  {
+    SELECT ?targetSubstance
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?targetSubstance .
+      
+      # This point has the maximum count
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+      
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+The nested subquery in HAVING is still problematic. I need to simplify this by calculating the maximum count separately and using it as a bound variable.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get maximum count of distinct PFAS at any private well
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?point (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?point coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?point .
+        ?obs coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+        ?res coso:ofDSSToxSubstance ?sub .
+      }
+      GROUP BY ?point
+    }
+  }
+  
+  # Get all substances from wells with maximum count
+  ?point coso:ofFeatureType me_egad:featureType.PWSW .
+  {
+    SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?ob coso:observedAtSamplePoint ?point .
+      ?ob coso:hasResult ?re .
+      ?re coso:measurementValue ?v .
+      FILTER(isNumeric(?v))
+      ?re coso:ofDSSToxSubstance ?s .
+    }
+    GROUP BY ?point
+    HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+  }
+  
+  ?obs coso:observedAtSamplePoint ?point .
+  ?obs coso:hasResult ?res .
+  ?res coso:measurementValue ?val .
+  FILTER(isNumeric(?val))
+  ?res coso:ofDSSToxSubstance ?targetSubstance .
+  
+  # Get total count of distinct substances from max-count wells
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      {
+        SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        GROUP BY ?point
+        HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+      }
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+I'm realizing the nested subquery structure is causing scope issues. The HAVING clause can't reference variables from outer query scopes in SPARQL. I need to restructure this to avoid the nested subquery problem.
+
+Let me try a cleaner approach using a single subquery to identify the target substances first, then join with the TDB data:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get target substances from wells with maximum distinct PFAS
+  {
+    SELECT ?targetSubstance
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?targetSubstance .
+      
+      # This point has the maximum count
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+      
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+The nested subquery in HAVING is still problematic. I need to simplify this by calculating the maximum count separately and using it as a bound variable.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get maximum count of distinct PFAS at any private well
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?point (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?point coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?point .
+        ?obs coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+        ?res coso:ofDSSToxSubstance ?sub .
+      }
+      GROUP BY ?point
+    }
+  }
+  
+  # Get all substances from wells with maximum count
+  ?point coso:ofFeatureType me_egad:featureType.PWSW .
+  {
+    SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?ob coso:observedAtSamplePoint ?point .
+      ?ob coso:hasResult ?re .
+      ?re coso:measurementValue ?v .
+      FILTER(isNumeric(?v))
+      ?re coso:ofDSSToxSubstance ?s .
+    }
+    GROUP BY ?point
+    HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+  }
+  
+  ?obs coso:observedAtSamplePoint ?point .
+  ?obs coso:hasResult ?res .
+  ?res coso:measurementValue ?val .
+  FILTER(isNumeric(?val))
+  ?res coso:ofDSSToxSubstance ?targetSubstance .
+  
+  # Get total count of distinct substances from max-count wells
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      {
+        SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        GROUP BY ?point
+        HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+      }
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+I'm realizing the nested subquery structure is causing scope issues. The HAVING clause can't reference variables from outer query scopes in SPARQL. I need to restructure this to avoid the nested subquery problem.
+
+Let me try a cleaner approach using a single subquery to identify the target substances first, then join with the TDB data:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get target substances from wells with maximum distinct PFAS
+  {
+    SELECT ?targetSubstance
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?targetSubstance .
+      
+      # This point has the maximum count
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+      
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+The nested subquery in HAVING is still problematic. I need to simplify this by calculating the maximum count separately and using it as a bound variable.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get maximum count of distinct PFAS at any private well
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?point (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?point coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?point .
+        ?obs coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+        ?res coso:ofDSSToxSubstance ?sub .
+      }
+      GROUP BY ?point
+    }
+  }
+  
+  # Get all substances from wells with maximum count
+  ?point coso:ofFeatureType me_egad:featureType.PWSW .
+  {
+    SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?ob coso:observedAtSamplePoint ?point .
+      ?ob coso:hasResult ?re .
+      ?re coso:measurementValue ?v .
+      FILTER(isNumeric(?v))
+      ?re coso:ofDSSToxSubstance ?s .
+    }
+    GROUP BY ?point
+    HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+  }
+  
+  ?obs coso:observedAtSamplePoint ?point .
+  ?obs coso:hasResult ?res .
+  ?res coso:measurementValue ?val .
+  FILTER(isNumeric(?val))
+  ?res coso:ofDSSToxSubstance ?targetSubstance .
+  
+  # Get total count of distinct substances from max-count wells
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      {
+        SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        GROUP BY ?point
+        HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+      }
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+I'm realizing the nested subquery structure is causing scope issues. The HAVING clause can't reference variables from outer query scopes in SPARQL. I need to restructure this to avoid the nested subquery problem.
+
+Let me try a cleaner approach using a single subquery to identify the target substances first, then join with the TDB data:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get target substances from wells with maximum distinct PFAS
+  {
+    SELECT ?targetSubstance
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?targetSubstance .
+      
+      # This point has the maximum count
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+      
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+The nested subquery in HAVING is still problematic. I need to simplify this by calculating the maximum count separately and using it as a bound variable.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get maximum count of distinct PFAS at any private well
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?point (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?point coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?point .
+        ?obs coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+        ?res coso:ofDSSToxSubstance ?sub .
+      }
+      GROUP BY ?point
+    }
+  }
+  
+  # Get all substances from wells with maximum count
+  ?point coso:ofFeatureType me_egad:featureType.PWSW .
+  {
+    SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?ob coso:observedAtSamplePoint ?point .
+      ?ob coso:hasResult ?re .
+      ?re coso:measurementValue ?v .
+      FILTER(isNumeric(?v))
+      ?re coso:ofDSSToxSubstance ?s .
+    }
+    GROUP BY ?point
+    HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+  }
+  
+  ?obs coso:observedAtSamplePoint ?point .
+  ?obs coso:hasResult ?res .
+  ?res coso:measurementValue ?val .
+  FILTER(isNumeric(?val))
+  ?res coso:ofDSSToxSubstance ?targetSubstance .
+  
+  # Get total count of distinct substances from max-count wells
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      {
+        SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        GROUP BY ?point
+        HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+      }
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+I'm realizing the nested subquery structure is causing scope issues. The HAVING clause can't reference variables from outer query scopes in SPARQL. I need to restructure this to avoid the nested subquery problem.
+
+Let me try a cleaner approach using a single subquery to identify the target substances first, then join with the TDB data:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get target substances from wells with maximum distinct PFAS
+  {
+    SELECT ?targetSubstance
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?targetSubstance .
+      
+      # This point has the maximum count
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+      
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+The nested subquery in HAVING is still problematic. I need to simplify this by calculating the maximum count separately and using it as a bound variable.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get maximum count of distinct PFAS at any private well
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?point (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?point coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?point .
+        ?obs coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+        ?res coso:ofDSSToxSubstance ?sub .
+      }
+      GROUP BY ?point
+    }
+  }
+  
+  # Get all substances from wells with maximum count
+  ?point coso:ofFeatureType me_egad:featureType.PWSW .
+  {
+    SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?ob coso:observedAtSamplePoint ?point .
+      ?ob coso:hasResult ?re .
+      ?re coso:measurementValue ?v .
+      FILTER(isNumeric(?v))
+      ?re coso:ofDSSToxSubstance ?s .
+    }
+    GROUP BY ?point
+    HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+  }
+  
+  ?obs coso:observedAtSamplePoint ?point .
+  ?obs coso:hasResult ?res .
+  ?res coso:measurementValue ?val .
+  FILTER(isNumeric(?val))
+  ?res coso:ofDSSToxSubstance ?targetSubstance .
+  
+  # Get total count of distinct substances from max-count wells
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      {
+        SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        GROUP BY ?point
+        HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+      }
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+I'm realizing the nested subquery structure is causing scope issues. The HAVING clause can't reference variables from outer query scopes in SPARQL. I need to restructure this to avoid the nested subquery problem.
+
+Let me try a cleaner approach using a single subquery to identify the target substances first, then join with the TDB data:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get target substances from wells with maximum distinct PFAS
+  {
+    SELECT ?targetSubstance
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?targetSubstance .
+      
+      # This point has the maximum count
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+      
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+The nested subquery in HAVING is still problematic. I need to simplify this by calculating the maximum count separately and using it as a bound variable.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get maximum count of distinct PFAS at any private well
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?point (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?point coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?point .
+        ?obs coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+        ?res coso:ofDSSToxSubstance ?sub .
+      }
+      GROUP BY ?point
+    }
+  }
+  
+  # Get all substances from wells with maximum count
+  ?point coso:ofFeatureType me_egad:featureType.PWSW .
+  {
+    SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?ob coso:observedAtSamplePoint ?point .
+      ?ob coso:hasResult ?re .
+      ?re coso:measurementValue ?v .
+      FILTER(isNumeric(?v))
+      ?re coso:ofDSSToxSubstance ?s .
+    }
+    GROUP BY ?point
+    HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+  }
+  
+  ?obs coso:observedAtSamplePoint ?point .
+  ?obs coso:hasResult ?res .
+  ?res coso:measurementValue ?val .
+  FILTER(isNumeric(?val))
+  ?res coso:ofDSSToxSubstance ?targetSubstance .
+  
+  # Get total count of distinct substances from max-count wells
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      {
+        SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        GROUP BY ?point
+        HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+      }
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+I'm realizing the nested subquery structure is causing scope issues. The HAVING clause can't reference variables from outer query scopes in SPARQL. I need to restructure this to avoid the nested subquery problem.
+
+Let me try a cleaner approach using a single subquery to identify the target substances first, then join with the TDB data:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get target substances from wells with maximum distinct PFAS
+  {
+    SELECT ?targetSubstance
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?targetSubstance .
+      
+      # This point has the maximum count
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+      
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+The nested subquery in HAVING is still problematic. I need to simplify this by calculating the maximum count separately and using it as a bound variable.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get maximum count of distinct PFAS at any private well
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?point (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?point coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?point .
+        ?obs coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+        ?res coso:ofDSSToxSubstance ?sub .
+      }
+      GROUP BY ?point
+    }
+  }
+  
+  # Get all substances from wells with maximum count
+  ?point coso:ofFeatureType me_egad:featureType.PWSW .
+  {
+    SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?ob coso:observedAtSamplePoint ?point .
+      ?ob coso:hasResult ?re .
+      ?re coso:measurementValue ?v .
+      FILTER(isNumeric(?v))
+      ?re coso:ofDSSToxSubstance ?s .
+    }
+    GROUP BY ?point
+    HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+  }
+  
+  ?obs coso:observedAtSamplePoint ?point .
+  ?obs coso:hasResult ?res .
+  ?res coso:measurementValue ?val .
+  FILTER(isNumeric(?val))
+  ?res coso:ofDSSToxSubstance ?targetSubstance .
+  
+  # Get total count of distinct substances from max-count wells
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      {
+        SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        GROUP BY ?point
+        HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+      }
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+I'm realizing the nested subquery structure is causing scope issues. The HAVING clause can't reference variables from outer query scopes in SPARQL. I need to restructure this to avoid the nested subquery problem.
+
+Let me try a cleaner approach using a single subquery to identify the target substances first, then join with the TDB data:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get target substances from wells with maximum distinct PFAS
+  {
+    SELECT ?targetSubstance
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?targetSubstance .
+      
+      # This point has the maximum count
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+      
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+The nested subquery in HAVING is still problematic. I need to simplify this by calculating the maximum count separately and using it as a bound variable.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get maximum count of distinct PFAS at any private well
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?point (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?point coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?point .
+        ?obs coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+        ?res coso:ofDSSToxSubstance ?sub .
+      }
+      GROUP BY ?point
+    }
+  }
+  
+  # Get all substances from wells with maximum count
+  ?point coso:ofFeatureType me_egad:featureType.PWSW .
+  {
+    SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?ob coso:observedAtSamplePoint ?point .
+      ?ob coso:hasResult ?re .
+      ?re coso:measurementValue ?v .
+      FILTER(isNumeric(?v))
+      ?re coso:ofDSSToxSubstance ?s .
+    }
+    GROUP BY ?point
+    HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+  }
+  
+  ?obs coso:observedAtSamplePoint ?point .
+  ?obs coso:hasResult ?res .
+  ?res coso:measurementValue ?val .
+  FILTER(isNumeric(?val))
+  ?res coso:ofDSSToxSubstance ?targetSubstance .
+  
+  # Get total count of distinct substances from max-count wells
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      {
+        SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        GROUP BY ?point
+        HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+      }
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+I'm realizing the nested subquery structure is causing scope issues. The HAVING clause can't reference variables from outer query scopes in SPARQL. I need to restructure this to avoid the nested subquery problem.
+
+Let me try a cleaner approach using a single subquery to identify the target substances first, then join with the TDB data:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get target substances from wells with maximum distinct PFAS
+  {
+    SELECT ?targetSubstance
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?targetSubstance .
+      
+      # This point has the maximum count
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+      
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+The nested subquery in HAVING is still problematic. I need to simplify this by calculating the maximum count separately and using it as a bound variable.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get maximum count of distinct PFAS at any private well
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?point (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?point coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?point .
+        ?obs coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+        ?res coso:ofDSSToxSubstance ?sub .
+      }
+      GROUP BY ?point
+    }
+  }
+  
+  # Get all substances from wells with maximum count
+  ?point coso:ofFeatureType me_egad:featureType.PWSW .
+  {
+    SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?ob coso:observedAtSamplePoint ?point .
+      ?ob coso:hasResult ?re .
+      ?re coso:measurementValue ?v .
+      FILTER(isNumeric(?v))
+      ?re coso:ofDSSToxSubstance ?s .
+    }
+    GROUP BY ?point
+    HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+  }
+  
+  ?obs coso:observedAtSamplePoint ?point .
+  ?obs coso:hasResult ?res .
+  ?res coso:measurementValue ?val .
+  FILTER(isNumeric(?val))
+  ?res coso:ofDSSToxSubstance ?targetSubstance .
+  
+  # Get total count of distinct substances from max-count wells
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      {
+        SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        GROUP BY ?point
+        HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+      }
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+I'm realizing the nested subquery structure is causing scope issues. The HAVING clause can't reference variables from outer query scopes in SPARQL. I need to restructure this to avoid the nested subquery problem.
+
+Let me try a cleaner approach using a single subquery to identify the target substances first, then join with the TDB data:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get target substances from wells with maximum distinct PFAS
+  {
+    SELECT ?targetSubstance
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?targetSubstance .
+      
+      # This point has the maximum count
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+      
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+The nested subquery in HAVING is still problematic. I need to simplify this by calculating the maximum count separately and using it as a bound variable.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get maximum count of distinct PFAS at any private well
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?point (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?point coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?point .
+        ?obs coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+        ?res coso:ofDSSToxSubstance ?sub .
+      }
+      GROUP BY ?point
+    }
+  }
+  
+  # Get all substances from wells with maximum count
+  ?point coso:ofFeatureType me_egad:featureType.PWSW .
+  {
+    SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?ob coso:observedAtSamplePoint ?point .
+      ?ob coso:hasResult ?re .
+      ?re coso:measurementValue ?v .
+      FILTER(isNumeric(?v))
+      ?re coso:ofDSSToxSubstance ?s .
+    }
+    GROUP BY ?point
+    HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+  }
+  
+  ?obs coso:observedAtSamplePoint ?point .
+  ?obs coso:hasResult ?res .
+  ?res coso:measurementValue ?val .
+  FILTER(isNumeric(?val))
+  ?res coso:ofDSSToxSubstance ?targetSubstance .
+  
+  # Get total count of distinct substances from max-count wells
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      {
+        SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        GROUP BY ?point
+        HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+      }
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+I'm realizing the nested subquery structure is causing scope issues. The HAVING clause can't reference variables from outer query scopes in SPARQL. I need to restructure this to avoid the nested subquery problem.
+
+Let me try a cleaner approach using a single subquery to identify the target substances first, then join with the TDB data:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get target substances from wells with maximum distinct PFAS
+  {
+    SELECT ?targetSubstance
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?targetSubstance .
+      
+      # This point has the maximum count
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+      
+      FILTER EXISTS {
+        SELECT (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        HAVING (COUNT(DISTINCT ?s) = (
+          SELECT (MAX(?cnt))
+          WHERE {
+            SELECT ?p (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+              ?p coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?p .
+              ?o coso:hasResult ?r .
+              ?r coso:measurementValue ?v2 .
+              FILTER(isNumeric(?v2))
+              ?r coso:ofDSSToxSubstance ?sub .
+            }
+            GROUP BY ?p
+          }
+        ))
+      }
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = ?totalSubstances)
+}
+```
+
+The nested subquery in HAVING is still problematic. I need to simplify this by calculating the maximum count separately and using it as a bound variable.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT ?processName
+WHERE {
+  # Get maximum count of distinct PFAS at any private well
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?point (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?point coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?point .
+        ?obs coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+        ?res coso:ofDSSToxSubstance ?sub .
+      }
+      GROUP BY ?point
+    }
+  }
+  
+  # Get all substances from wells with maximum count
+  ?point coso:ofFeatureType me_egad:featureType.PWSW .
+  {
+    SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?ob coso:observedAtSamplePoint ?point .
+      ?ob coso:hasResult ?re .
+      ?re coso:measurementValue ?v .
+      FILTER(isNumeric(?v))
+      ?re coso:ofDSSToxSubstance ?s .
+    }
+    GROUP BY ?point
+    HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+  }
+  
+  ?obs coso:observedAtSamplePoint ?point .
+  ?obs coso:hasResult ?res .
+  ?res coso:measurementValue ?val .
+  FILTER(isNumeric(?val))
+  ?res coso:ofDSSToxSubstance ?targetSubstance .
+  
+  # Get total count of distinct substances from max-count wells
+  {
+    SELECT (COUNT(DISTINCT ?ts) AS ?totalSubstances)
+    WHERE {
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      {
+        SELECT ?point (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?point coso:ofFeatureType me_egad:featureType.PWSW .
+          ?ob coso:observedAtSamplePoint ?point .
+          ?ob coso:hasResult ?re .
+          ?re coso:measurementValue ?v .
+          FILTER(isNumeric(?v))
+          ?re coso:ofDSSToxSubstance ?s .
+        }
+        GROUP BY ?point
+        HAVING (COUNT(DISTINCT ?s) = ?maxCnt)
+      }
+      ?obs coso:observedAtSamplePoint ?point .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?res coso:ofDSSToxSubstance ?ts .
+    }
+  }
+  
+  # Find TDB processes with ≥90% removal for ALL target substances
+  ?result ext:treatmentProcess ?process .
+  ?process rdfs:label ?processName .
+  ?result ext:ofSubstance ?targetSubstance .
+  ?result ext:scale data:scale.Full

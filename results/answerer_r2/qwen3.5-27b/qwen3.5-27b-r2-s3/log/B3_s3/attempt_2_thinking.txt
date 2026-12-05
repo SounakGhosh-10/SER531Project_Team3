@@ -1,0 +1,625 @@
+Thinking Process:
+
+1.  **Analyze the Request:**
+    *   **Task:** Write a SPARQL 1.1 SELECT query to answer Question B3.
+    *   **Question B3:** "Which PFAS detected in surface water downstream of a paper manufacturing facility have no full-scale treatability study in the TDB?"
+    *   **Output:** Exactly one fenced block starting with ```sparql containing the query.
+    *   **Constraints:**
+        *   Return column `?substance` (DSSTox IRI).
+        *   Use provided prefixes.
+        *   Follow definitions for "Paper manufacturing facility", "Downstream of a facility", "Detected", "Surface water sample", "No full-scale treatability study".
+        *   The graph contains SAWGraph data (Maine) and TDB data (EPA Drinking Water Treatability Database) loaded with an extension ontology.
+
+2.  **Deconstruct the Question & Definitions:**
+
+    *   **Target:** PFAS substances (`?substance`).
+    *   **Condition 1 (SAWGraph):** Detected in surface water downstream of a paper manufacturing facility.
+        *   *Detected:* `coso:measurementValue` is a number (not "non-detect" or "non-quantified").
+        *   *Surface water sample:* `coso:sampleOfMaterialType me_egad:sampleMaterialType.SW`.
+        *   *Paper manufacturing facility:* Facility with industry NAICS 322 or subcode.
+            *   Facility type: `frs:EPA-PFAS-Facility` (implied by context of "facility" in SAWGraph side definitions, though definition says "a facility whose industry is..."). The definition says "Industry of a facility... linked by `fio:ofIndustry`".
+            *   Industry code: `naics:322` or `fio:subcodeOf` chain upwards to `naics:322`.
+        *   *Downstream of a facility:*
+            *   Facility `kwg-ont:sfWithin` S2 cell (level 13).
+            *   Stream flow path `kwg-ont:sfCrosses` that cell.
+            *   Sample point `kwg-ont:sfWithin` a cell crossed by that flow path OR any flow path downstream of it (`hyf:downstreamFlowPath` transitive).
+            *   *Correction/Refinement on Downstream:* The definition says: "The facility lies in an S2 cell... A stream flow path crosses that cell... The sample point lies in a cell crossed by that flow path or by any flow path downstream of it".
+            *   Actually, usually "downstream" implies flow path connectivity.
+            *   Let's look at the specific definition provided:
+                *   Facility `kwg-ont:sfWithin` Cell_Facility.
+                *   FlowPath `kwg-ont:sfCrosses` Cell_Facility.
+                *   SamplePoint `kwg-ont:sfWithin` Cell_Sample.
+                *   Cell_Sample `kwg-ont:sfCrosses` FlowPath_Sample.
+                *   FlowPath_Sample is FlowPath_Facility OR FlowPath_Sample `hyf:downstreamFlowPath`* FlowPath_Facility.
+                *   Wait, the definition says: "The sample point lies in a cell crossed by that flow path or by any flow path downstream of it (`hyf:downstreamFlowPath`, followed any number of times)."
+                *   This implies: FlowPath_Facility `hyf:downstreamFlowPath`* FlowPath_Sample. (Wait, `downstreamFlowPath` usually means "X is downstream of Y". If FlowPath_Sample is downstream of FlowPath_Facility, then water flows from Facility -> Sample. So FlowPath_Facility `hyf:downstreamFlowPath`+ FlowPath_Sample? Or is the property direction `hyf:downstreamFlowPath` meaning "this path flows into that path"?
+                *   Let's check standard usage or the definition text carefully: "any flow path downstream of it (`hyf:downstreamFlowPath`, followed any number of times)".
+                *   If A is upstream of B, B is downstream of A.
+                *   So if Facility is at F, Sample is at S. S is downstream of F.
+                *   Path_F crosses Cell_F. Path_S crosses Cell_S.
+                *   Path_S is downstream of Path_F.
+                *   Property `hyf:downstreamFlowPath`. If `Path_F hyf:downstreamFlowPath Path_S`, then Path_S is downstream of Path_F.
+                *   I need to verify the direction. Usually, `downstreamFlowPath` means "the object is downstream of the subject". So `FacilityPath hyf:downstreamFlowPath SamplePath` means SamplePath is downstream.
+                *   Wait, the text says: "any flow path downstream of it (`hyf:downstreamFlowPath`, followed any number of times)".
+                *   "It" refers to "that flow path" (the one crossing the facility cell).
+                *   So: `FacilityPath hyf:downstreamFlowPath+ SamplePath`.
+                *   Also "lies in a cell crossed by that flow path". So `FacilityPath` itself counts (0 times).
+                *   So: `FacilityPath hyf:downstreamFlowPath* SamplePath`.
+                *   And `SamplePoint kwg-ont:sfWithin Cell_Sample`.
+                *   And `Cell_Sample kwg-ont:sfCrosses SamplePath`.
+                *   And `Facility kwg-ont:sfWithin Cell_Facility`.
+                *   And `Cell_Facility kwg-ont:sfCrosses FacilityPath`.
+
+    *   **Condition 2 (TDB):** No full-scale treatability study.
+        *   "No full-scale treatability study (B3): the substance has no such row with `scale` "Full". A substance with no TDB rows at all also counts."
+        *   This requires a `NOT EXISTS` or `FILTER NOT EXISTS` pattern against the TDB data.
+        *   TDB Data Structure (from `extension.ttl` and `tdb_data.ttl`):
+            *   `ext:TreatabilityStudyResult`
+            *   `ext:hasTargetSubstance` -> `dsstox:...` (matches SAWGraph substance)
+            *   `ext:hasScale` -> "Full"
+        *   So I need to find substances detected in SAWGraph (Condition 1) that do NOT have a TDB row where `ext:hasScale` is "Full".
+
+3.  **Drafting the Query:**
+
+    *   **Prefixes:** Need all provided prefixes + `ext:` for the extension ontology.
+    *   **Variables:** `?substance`.
+    *   **Step 1: Identify Detected PFAS in Surface Water Downstream of Paper Facilities.**
+        *   Find Observation `?obs`.
+        *   `?obs coso:ofDSSToxSubstance ?substance`.
+        *   `?obs coso:hasResult ?result`.
+        *   `?result coso:measurementValue ?val`. (Must be a number, not string).
+        *   `?obs coso:analyzedSample ?sample`.
+        *   `?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW`.
+        *   `?sample coso:fromSamplePoint ?samplePoint`.
+        *   `?samplePoint kwg-ont:sfWithin ?sampleCell`.
+        *   `?sampleCell kwg-ont:sfCrosses ?samplePath`.
+        *   Find Facility `?facility`.
+        *   `?facility fio:ofIndustry ?industry`.
+        *   `?industry` is NAICS 322 or subcode.
+            *   `?industry rdfs:subClassOf* naics:322`? No, definition says "industry linked by `fio:ofIndustry`... an industry code... Its label is its `rdfs:label`." "Paper manufacturing facility... industry is NAICS code 322 or a code below it (`fio:subcodeOf`, followed upwards)."
+            *   So `?industry fio:subcodeOf* naics:322`. Or `?industry` IS `naics:322`.
+            *   Wait, `naics:322` is likely a resource. `fio:subcodeOf` links child to parent.
+            *   So `?industry fio:subcodeOf* naics:322`.
+        *   `?facility kwg-ont:sfWithin ?facilityCell`.
+        *   `?facilityCell kwg-ont:sfCrosses ?facilityPath`.
+        *   `?facilityPath hyf:downstreamFlowPath* ?samplePath`.
+        *   Wait, definition: "The sample point lies in a cell crossed by that flow path or by any flow path downstream of it".
+        *   So `?facilityPath hyf:downstreamFlowPath* ?samplePath`.
+        *   Wait, `hyf:downstreamFlowPath` direction. If `A hyf:downstreamFlowPath B`, is B downstream of A?
+        *   Text: "any flow path downstream of it (`hyf:downstreamFlowPath`, followed any number of times)".
+        *   "It" = `facilityPath`. "Downstream of it" = `samplePath`.
+        *   So `facilityPath hyf:downstreamFlowPath samplePath`.
+        *   This matches `?facilityPath hyf:downstreamFlowPath* ?samplePath`.
+        *   Wait, `hyf:downstreamFlowPath` might be the inverse. Usually "Downstream" is a relation. If I say "B is downstream of A", the property might be `hasDownstream` or `isDownstreamOf`.
+        *   Given the text "(`hyf:downstreamFlowPath`, followed any number of times)", it implies traversing the property leads to the downstream path.
+        *   So `?facilityPath hyf:downstreamFlowPath* ?samplePath`.
+
+    *   **Step 2: Filter for No Full-Scale TDB Study.**
+        *   `FILTER NOT EXISTS { ... }`
+        *   Inside: `?substance` linked to `ext:TreatabilityStudyResult` with `ext:hasScale "Full"`.
+        *   TDB Structure: `?tdbResult ext:hasTargetSubstance ?substance . ?tdbResult ext:hasScale "Full" .`
+
+    *   **Refining the Industry Check:**
+        *   Definition: "Paper manufacturing facility (B3): a facility whose industry is NAICS code 322 or a code below it (`fio:subcodeOf`, followed upwards)."
+        *   `?facility fio:ofIndustry ?industry`.
+        *   `?industry` needs to be connected to `naics:322`.
+        *   If `?industry` IS `naics:322`, it matches.
+        *   If `?industry fio:subcodeOf ?parent ... fio:subcodeOf naics:322`, it matches.
+        *   So `?industry (fio:subcodeOf)* naics:322`.
+        *   Wait, `fio:subcodeOf` goes from child to parent ("followed upwards").
+        *   So `?industry fio:subcodeOf* naics:322`.
+        *   Wait, if `?industry` is `naics:322`, `0` steps works.
+        *   So `?industry (fio:subcodeOf)* naics:322`.
+
+    *   **Refining "Detected":**
+        *   Definition: "Detected: the result's `coso:measurementValue` is a number. The other values are the strings 'non-detect' and 'non-quantified'."
+        *   In SPARQL, `?result coso:measurementValue ?val`.
+        *   `BIND(xsd:decimal(?val) AS ?numVal)`? Or just check if it's a literal with datatype `xsd:decimal` or `xsd:double` etc.
+        *   Usually, in SAWGraph, numbers are typed literals. Strings are plain literals.
+        *   `FILTER(isNumeric(?val))` or `FILTER(xsd:decimal(?val) = xsd:decimal(?val))`.
+        *   Better: `FILTER(BOUND(?val) && NOT(isBlank(?val)) && datatype(?val) != xsd:string && datatype(?val) != rdf:langString)`.
+        *   Actually, simpler: `?result coso:measurementValue ?val . FILTER(isNumeric(?val))`.
+        *   Wait, `isNumeric` is SPARQL 1.1.
+        *   Let's check the example data: `coso:measurementValue 11.4 ;`. This is a decimal literal.
+        *   So `FILTER(isNumeric(?val))` should work.
+
+    *   **Refining TDB No Full Scale:**
+        *   `FILTER NOT EXISTS { ?tdbRow a ext:TreatabilityStudyResult ; ext:hasTargetSubstance ?substance ; ext:hasScale "Full" . }`
+
+    *   **Optimization:**
+        *   Use `DISTINCT ?substance`.
+
+4.  **Constructing the Query:**
+
+    ```sparql
+    PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+    PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+    PREFIX fio: <http://w3id.org/fio/v1/fio#>
+    PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+    PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+    PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+    PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+    PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+    PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+    PREFIX naics: <http://w3id.org/fio/v1/naics#>
+    PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s3#>
+    PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+    SELECT DISTINCT ?substance
+    WHERE {
+        # 1. SAWGraph: Detected PFAS in Surface Water
+        ?obs coso:ofDSSToxSubstance ?substance ;
+             coso:hasResult ?result ;
+             coso:analyzedSample ?sample .
+        ?result coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+        ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW ;
+                coso:fromSamplePoint ?samplePoint .
+
+        # 2. SAWGraph: Downstream of Paper Facility
+        ?samplePoint kwg-ont:sfWithin ?sampleCell .
+        ?sampleCell kwg-ont:sfCrosses ?samplePath .
+
+        ?facility fio:ofIndustry ?industry .
+        ?industry (fio:subcodeOf)* naics:322 .
+        ?facility kwg-ont:sfWithin ?facilityCell .
+        ?facilityCell kwg-ont:sfCrosses ?facilityPath .
+
+        # Downstream relation: FacilityPath ->* SamplePath
+        # Definition: "sample point lies in a cell crossed by that flow path or by any flow path downstream of it"
+        # "that flow path" = facilityPath. "downstream of it" = samplePath.
+        # Property: hyf:downstreamFlowPath.
+        ?facilityPath hyf:downstreamFlowPath* ?samplePath .
+
+        # 3. TDB: No Full Scale Study
+        FILTER NOT EXISTS {
+            ?tdbResult a ext:TreatabilityStudyResult ;
+                       ext:hasTargetSubstance ?substance ;
+                       ext:hasScale "Full" .
+        }
+    }
+    ```
+
+5.  **Review against Constraints & Definitions:**
+
+    *   **Prefixes:** Included `ext:` for TDB. Included `naics:`, `fio:`, `hyf:`, `kwg-ont:`, `me_egad:`, `coso:`, `dsstox:`, `xsd:`, `rdf:`, `rdfs:`, `frs:`, `kwgr:`, `me_egad_data:`.
+    *   **Columns:** `?substance`.
+    *   **Detected:** `FILTER(isNumeric(?val))` handles "number" vs "non-detect".
+    *   **Surface Water:** `me_egad:sampleMaterialType.SW`.
+    *   **Paper Facility:** `fio:ofIndustry` + `fio:subcodeOf* naics:322`.
+    *   **Downstream:**
+        *   Facility in Cell -> Cell crossed by Path_F.
+        *   Sample in Cell -> Cell crossed by Path_S.
+        *   Path_F `hyf:downstreamFlowPath*` Path_S.
+        *   Wait, is `hyf:downstreamFlowPath` the right direction?
+        *   Text: "any flow path downstream of it (`hyf:downstreamFlowPath`, followed any number of times)".
+        *   "It" = Path_F. "Downstream of it" = Path_S.
+        *   So `Path_F hyf:downstreamFlowPath Path_S`.
+        *   My query: `?facilityPath hyf:downstreamFlowPath* ?samplePath`.
+        *   This looks correct based on the text description of the property traversal.
+    *   **No Full Scale:** `FILTER NOT EXISTS` checking `ext:hasScale "Full"`.
+    *   **Substance:** `dsstox:...`.
+    *   **Distinct:** `SELECT DISTINCT`.
+
+    *   **One potential issue:** `naics:322`. Is it `naics:322` or `naics:3221` etc?
+    *   Definition: "NAICS code 322 or a code below it".
+    *   Usually NAICS codes are strings or specific resources. In the ontology, `naics:322` is likely the resource.
+    *   The definition says "an industry code under `http://w3id.org/fio/v1/naics#`".
+    *   So `naics:322` is the target.
+    *   The property `fio:subcodeOf` links child to parent.
+    *   So `?industry fio:subcodeOf* naics:322` finds 322 and anything below it (e.g. 3221, 32211).
+    *   Wait, `fio:subcodeOf` followed upwards.
+    *   If `3221 fio:subcodeOf 322`.
+    *   Then `3221 (fio:subcodeOf)* 322` works.
+    *   If `322 fio:subcodeOf 322` (reflexive)? Or just identity?
+    *   `*` includes 0 steps. So `322` matches `322`.
+    *   So `?industry (fio:subcodeOf)* naics:322` is correct.
+
+    *   **Another potential issue:** `hyf:downstreamFlowPath`.
+    *   In the provided prefixes: `hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>`.
+    *   In the text: "any flow path downstream of it (`hyf:downstreamFlowPath`, followed any number of times)".
+    *   This confirms the property name.
+
+    *   **TDB Namespace:**
+    *   `ext:` is `http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s3#`.
+    *   The TDB data uses `data:` prefix for instances (`data:study_result...`) but the ontology properties are under `ext:`.
+    *   My query uses `ext:` for properties (`ext:hasTargetSubstance`, `ext:hasScale`).
+    *   The instance type is `ext:TreatabilityStudyResult`.
+    *   This matches the `tdb_data.ttl` examples (`a ext:TreatabilityStudyResult`).
+
+    *   **SAWGraph Namespace:**
+    *   `me_egad:sampleMaterialType.SW`.
+    *   `coso:measurementValue`.
+    *   `kwg-ont:sfWithin`, `kwg-ont:sfCrosses`.
+    *   `fio:ofIndustry`.
+    *   `fio:subcodeOf`.
+    *   `naics:322`.
+
+    *   **Logic Check:**
+    *   Does `?facility` need to be `frs:EPA-PFAS-Facility`?
+    *   Definition S3 says: "Facility that EPA flags as PFAS-related (S3): a facility of type `frs:EPA-PFAS-Facility`".
+    *   Definition B3 says: "Paper manufacturing facility (B3): a facility whose industry is NAICS code 322...".
+    *   It does *not* explicitly restrict B3 facilities to be `frs:EPA-PFAS-Facility`, but the context implies facilities in the SAWGraph data.
+    *   However, usually, "facility" in SAWGraph implies the specific class.
+    *   Looking at the SAWGraph example, there is no facility data shown, but the definitions reference `fio:ofIndustry`.
+    *   To be safe, I should probably not add `frs:EPA-PFAS-Facility` unless "facility" implicitly means that in the SAWGraph context.
+    *   The definition "Paper manufacturing facility (B3)" defines what constitutes a paper manufacturing facility for this question. It defines it by industry. It doesn't add the type constraint from S3.
+    *   However, if the graph only contains `frs:EPA-PFAS-Facility` as facilities, then it's implicit.
+    *   Given the prompt asks to write the query based on definitions, I will follow the B3 definition strictly: "a facility whose industry is NAICS code 322...".
+    *   I will not add `a frs:EPA-PFAS-Facility` unless necessary to find *any* facility. But `fio:ofIndustry` implies it's a facility.
+    *   Wait, `fio:ofIndustry` domain is `fio:Facility` (implied).
+    *   I'll stick to the explicit definition for B3.
+
+    *   **One Detail:** "Detected in surface water downstream of a paper manufacturing facility".
+    *   Does the facility need to be in Maine? The graph is "SAWGraph data for the state of Maine". So yes, implicitly.
+    *   Does the sample need to be in Maine? Yes, implicitly.
+    *   So no need to filter by County/State explicitly unless "Maine" is not the default scope. The prompt says "The graph is one default graph... SAWGraph data for the state of Maine". So all SAWGraph data is Maine.
+
+    *   **Final Check on `hyf:downstreamFlowPath`:**
+    *   If `A hyf:downstreamFlowPath B`, is B downstream of A?
+    *   Text: "any flow path downstream of it (`hyf:downstreamFlowPath`, followed any number of times)".
+    *   "It" = Facility Path. "Downstream of it" = Sample Path.
+    *   So `FacilityPath hyf:downstreamFlowPath SamplePath`.
+    *   My query: `?facilityPath hyf:downstreamFlowPath* ?samplePath`.
+    *   This matches.
+
+    *   **Final Check on `isNumeric`:**
+    *   SPARQL 1.1 `isNumeric` function returns true for numeric literals.
+    *   This filters out "non-detect" (string).
+
+    *   **Final Check on `naics:322`:**
+    *   The prefix `naics:` is `http://w3id.org/fio/v1/naics#`.
+    *   So `naics:322` is `http://w3id.org/fio/v1/naics#322`.
+    *   This matches the definition "an industry code under `http://w3id.org/fio/v1/naics#`".
+
+    *   **Final Check on `ext:`:**
+    *   Defined in `extension.ttl` as `http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s3#`.
+    *   My query uses `ext:`.
+
+    *   **Formatting:**
+    *   One fenced block ` ```sparql `.
+    *   All prefixes declared.
+    *   `SELECT DISTINCT ?substance`.
+
+    *   **Wait, one more check on "Downstream":**
+    *   "The sample point lies in a cell crossed by that flow path or by any flow path downstream of it".
+    *   "That flow path" = the one crossing the facility cell.
+    *   "Any flow path downstream of it" = paths reachable via `hyf:downstreamFlowPath`.
+    *   So `?facilityPath hyf:downstreamFlowPath* ?samplePath` covers "that flow path" (0 steps) and "downstream of it" (1+ steps).
+    *   Correct.
+
+    *   **Wait, `fio:subcodeOf` direction:**
+    *   Definition: "NAICS code 322 or a code below it (`fio:subcodeOf`, followed upwards)."
+    *   "Below it" means more specific (e.g. 3221 is below 322).
+    *   "Followed upwards" means traversing `fio:subcodeOf` from child to parent.
+    *   So `3221 fio:subcodeOf 322`.
+    *   To find `3221` given target `322`: `?industry (fio:subcodeOf)* naics:322`.
+    *   This means `?industry` -> ... -> `naics:322`.
+    *   So `?industry` is a subcode of `322`.
+    *   Correct.
+
+    *   **Wait, `kwg-ont:sfWithin` for Facility:**
+    *   "The facility lies in an S2 cell (`kwg-ont:sfWithin` a level-13 cell)."
+    *   My query: `?facility kwg-ont:sfWithin ?facilityCell`.
+    *   Does it need to check level-13?
+    *   "a level-13 cell".
+    *   Usually S2 cells have a property indicating level, or the IRI contains it.
+    *   In the example: `kwg-ont:sfWithin <http://stko-kwg.geog.ucsb.edu/lod/resource/s2.level13.5526640376053497856>`.
+    *   The IRI contains `level13`.
+    *   Should I filter `CONTAINS(STR(?facilityCell), "level13")`?
+    *   The definition says "a level-13 cell".
+    *   If the data guarantees this, maybe not needed. But to be strict:
+    *   `FILTER(CONTAINS(STR(?facilityCell), "level13"))`
+    *   And `?sampleCell`? "The sample point lies in a cell crossed by that flow path...".
+    *   Does the sample cell need to be level-13?
+    *   "The sample point lies in a cell crossed by that flow path".
+    *   Flow paths cross cells. Usually same hierarchy.
+    *   Given the strictness of "level-13 cell" in the facility definition, I should probably ensure the facility cell is level-13.
+    *   However, `kwg-ont:sfWithin` might infer to any level.
+    *   The definition explicitly says "a level-13 cell".
+    *   I will add a filter to ensure `?facilityCell` IRI contains "level13".
+    *   Actually, looking at the sample point example: `kwg-ont:sfWithin <http://stko-kwg.geog.ucsb.edu/lod/resource/s2.level13.5526640376053497856>`.
+    *   It seems sample points are also in level-13 cells.
+    *   I'll add `FILTER(CONTAINS(STR(?facilityCell), "level13"))` to be safe according to the definition.
+    *   Wait, `?sampleCell` is crossed by `?samplePath`. `?samplePath` is downstream of `?facilityPath`. `?facilityPath` crosses `?facilityCell`.
+    *   If `?facilityCell` is level 13, and flow paths connect cells... usually flow paths connect same-level cells or hierarchical.
+    *   I will add the filter for `?facilityCell`.
+
+    *   **Wait, `?facility` type:**
+    *   The definition says "Paper manufacturing facility (B3): a facility whose industry is...".
+    *   It does not explicitly restrict to `frs:EPA-PFAS-Facility`.
+    *   However, in SAWGraph, "facility" usually refers to `frs:EPA-PFAS-Facility`.
+    *   If I don't filter by type, I might get generic facilities.
+    *   But the definition for "Industry of a facility (S3, B3)" says "a facility...".
+    *   I'll assume any resource with `fio:ofIndustry` is a facility in this context.
+    *   Wait, `fio:ofIndustry` domain is `fio:Facility`.
+    *   So `?facility` will be a `fio:Facility`.
+    *   Is `frs:EPA-PFAS-Facility` a subclass of `fio:Facility`? Likely.
+    *   I will not add `a frs:EPA-PFAS-Facility` unless I see it in the definition.
+    *   Definition B3: "a facility whose industry is...".
+    *   Definition S3: "Facility that EPA flags...".
+    *   B3 does not reference S3's type constraint.
+    *   I will follow B3 strictly.
+
+    *   **Wait, `coso:measurementValue`:**
+    *   In the example: `coso:measurementValue 11.4 ;`.
+    *   It is a direct property on the result.
+    *   My query: `?result coso:measurementValue ?val`.
+    *   Correct.
+
+    *   **Wait, `coso:sampleOfMaterialType`:**
+    *   In the example: `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`.
+    *   My query: `?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW`.
+    *   Correct.
+
+    *   **Wait, `coso:ofDSSToxSubstance`:**
+    *   In the example: `coso:ofDSSToxSubstance dsstox:DTXSID3031864`.
+    *   My query: `?obs coso:ofDSSToxSubstance ?substance`.
+    *   Correct.
+
+    *   **Wait, `coso:analyzedSample`:**
+    *   In the example: `coso:analyzedSample me_egad_data:d.egad.sample...`.
+    *   My query: `?obs coso:analyzedSample ?sample`.
+    *   Correct.
+
+    *   **Wait, `coso:fromSamplePoint`:**
+    *   In the example: `coso:fromSamplePoint me_egad_data:d.egad.samplePoint...`.
+    *   My query: `?sample coso:fromSamplePoint ?samplePoint`.
+    *   Correct.
+
+    *   **Wait, `kwg-ont:sfWithin` for Sample Point:**
+    *   In the example: `kwg-ont:sfWithin <...s2.level13...>`.
+    *   My query: `?samplePoint kwg-ont:sfWithin ?sampleCell`.
+    *   Correct.
+
+    *   **Wait, `kwg-ont:sfCrosses` for Cell and Flow Path:**
+    *   Definition: "A stream flow path crosses that cell (`kwg-ont:sfCrosses`)."
+    *   My query: `?facilityCell kwg-ont:sfCrosses ?facilityPath`.
+    *   And `?sampleCell kwg-ont:sfCrosses ?samplePath`.
+    *   Correct.
+
+    *   **Wait, `hyf:downstreamFlowPath`:**
+    *   Definition: "any flow path downstream of it (`hyf:downstreamFlowPath`, followed any number of times)".
+    *   My query: `?facilityPath hyf:downstreamFlowPath* ?samplePath`.
+    *   Correct.
+
+    *   **Wait, TDB `ext:hasScale`:**
+    *   Definition: "`scale` is 'Full'".
+    *   My query: `ext:hasScale "Full"`.
+    *   Correct.
+
+    *   **Wait, TDB `ext:hasTargetSubstance`:**
+    *   Definition: "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+    *   Wait, the loaded data (`tdb_data.ttl`) shows `ext:hasTargetSubstance dsstox:DTXSID...`.
+    *   The definition says "corresponds to that substance in `substance_crosswalk.csv`".
+    *   However, the loaded data *already* links `ext:hasTargetSubstance` to `dsstox:...` (e.g. `dsstox:DTXSID3031860`).
+    *   So I don't need to do crosswalk logic in SPARQL if the data is already loaded with the crosswalk applied (which the `tdb_data.ttl` example suggests: `ext:hasTargetSubstance dsstox:DTXSID3031860`).
+    *   The definition "Treatability study for a SAWGraph substance" describes the semantic meaning. The data model uses `ext:hasTargetSubstance` pointing to `dsstox`.
+    *   So `?tdbResult ext:hasTargetSubstance ?substance` is correct.
+
+    *   **One detail on `naics:322`:**
+    *   The definition says "NAICS code 322".
+    *   In the prefix list: `naics: <http://w3id.org/fio/v1/naics#>`.
+    *   So `naics:322` is the IRI.
+    *   I will use `naics:322`.
+
+    *   **Final check on `FILTER NOT EXISTS`:**
+    *   This ensures we only get substances that *don't* have a full-scale study.
+    *   If a substance has no TDB rows at all, `FILTER NOT EXISTS` passes.
+    *   Definition: "A substance with no TDB rows at all also counts."
+    *   So this is correct.
+
+    *   **One detail on `isNumeric`:**
+    *   `FILTER(isNumeric(?val))`.
+    *   This works for `xsd:decimal`, `xsd:double`, `xsd:integer`.
+    *   "non-detect" is a string.
+    *   So this works.
+
+    *   **One detail on `SELECT DISTINCT`:**
+    *   Required to avoid duplicates if multiple samples/pathways exist for same substance.
+    *   Question asks "Which PFAS...".
+    *   So `DISTINCT` is appropriate.
+
+    *   **One detail on `PREFIX`:**
+    *   I need to make sure I declare `ext:`.
+    *   I need to make sure I declare `hyf:`.
+    *   I need to make sure I declare `fio:`.
+    *   I need to make sure I declare `naics:`.
+    *   I need to make sure I declare `kwg-ont:`.
+    *   I need to make sure I declare `me_egad:`.
+    *   I need to make sure I declare `coso:`.
+    *   I need to make sure I declare `dsstox:`.
+    *   I need to make sure I declare `xsd:`.
+    *   I need to make sure I declare `rdf:`.
+    *   I need to make sure I declare `rdfs:`.
+    *   I need to make sure I declare `frs:` (not used but good practice if I used it, but I didn't use it in the final logic).
+    *   I need to make sure I declare `kwgr:` (not used).
+    *   I need to make sure I declare `me_egad_data:` (not used).
+    *   I'll include the standard set provided in the prompt's "Prefixes" section plus `ext:`.
+
+    *   **Wait, `kwg-ont:sfWithin` for Facility:**
+    *   Definition: "The facility lies in an S2 cell (`kwg-ont:sfWithin` a level-13 cell)."
+    *   I should add `FILTER(CONTAINS(STR(?facilityCell), "level13"))`.
+    *   Actually, `kwg-ont:sfWithin` might link to multiple cells (hierarchy).
+    *   If I filter for level13, I ensure I use the specific cell mentioned in the definition.
+    *   I'll add it.
+
+    *   **Wait, `?sampleCell` level:**
+    *   Definition: "The sample point lies in a cell crossed by that flow path...".
+    *   It doesn't explicitly say "level-13 cell" for the sample point, but flow paths usually cross level-13 cells in this context (S2 level 13).
+    *   I won't filter `?sampleCell` level to avoid false negatives if the data varies, but `?facilityCell` is explicit.
+    *   Actually, if `?facilityPath` crosses `?facilityCell` (level 13), and `?samplePath` is downstream, `?samplePath` likely crosses level 13 cells.
+    *   I'll leave `?sampleCell` unfiltered on level to be safe, relying on the path connection.
+
+    *   **Wait, `?facility` variable:**
+    *   I need to ensure `?facility` is actually a facility.
+    *   `?facility fio:ofIndustry ?industry`.
+    *   This implies `?facility` is the subject of `fio:ofIndustry`.
+    *   This is sufficient.
+
+    *   **Wait, `naics:322` vs `naics:3221`:**
+    *   Definition: "NAICS code 322 or a code below it".
+    *   So `naics:322` is the root of this branch.
+    *   My query: `?industry (fio:subcodeOf)* naics:322`.
+    *   This matches `322` (0 steps) and `3221` (1 step `3221 subcodeOf 322`).
+    *   Correct.
+
+    *   **Wait, `hyf:downstreamFlowPath` property name:**
+    *   Prefix `hyf:` is `https://www.opengis.net/def/schema/hy_features/hyf/`.
+    *   Property `hyf:downstreamFlowPath`.
+    *   Correct.
+
+    *   **Wait, `ext:` prefix:**
+    *   Defined in `extension.ttl` as `http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s3#`.
+    *   I must declare it in the query.
+
+    *   **Wait, `data:` prefix:**
+    *   Used in `tdb_data.ttl` for instances (`data:study_result...`).
+    *   But I don't need to use `data:` in the query if I query by type `ext:TreatabilityStudyResult`.
+    *   The `FILTER NOT EXISTS` block uses `?tdbResult a ext:TreatabilityStudyResult`.
+    *   This matches `data:study_result.r0742 a ext:TreatabilityStudyResult`.
+    *   So I don't need `data:` prefix.
+
+    *   **Wait, `xsd:`:**
+    *   Used for `isNumeric`? No, `isNumeric` is a function.
+    *   Used for `xsd:decimal`? No, I'm not casting.
+    *   But I need `xsd:` for `xsd:string` in `FILTER NOT EXISTS`? No, I'm using `"Full"`.
+    *   I'll include `xsd:` just in case.
+
+    *   **Wait, `rdf:` and `rdfs:`:**
+    *   Standard.
+
+    *   **Wait, `coso:measurementValue` datatype:**
+    *   In the example: `coso:measurementValue 11.4 ;`.
+    *   This is `xsd:decimal` (implied).
+    *   `isNumeric` handles this.
+
+    *   **Wait, `coso:sampleOfMaterialType`:**
+    *   In the example: `me_egad:sampleMaterialType.GW`.
+    *   I need `me_egad:sampleMaterialType.SW`.
+    *   I need `me_egad:` prefix.
+
+    *   **Wait, `kwg-ont:`:**
+    *   I need `kwg-ont:` prefix.
+
+    *   **Wait, `fio:`:**
+    *   I need `fio:` prefix.
+
+    *   **Wait, `naics:`:**
+    *   I need `naics:` prefix.
+
+    *   **Wait, `dsstox:`:**
+    *   I need `dsstox:` prefix.
+
+    *   **Wait, `hyf:`:**
+    *   I need `hyf:` prefix.
+
+    *   **Wait, `ext:`:**
+    *   I need `ext:` prefix.
+
+    *   **Wait, `frs:`:**
+    *   I don't use it, but I'll include it from the provided list.
+
+    *   **Wait, `kwgr:`:**
+    *   I don't use it, but I'll include it from the provided list.
+
+    *   **Wait, `me_egad_data:`:**
+    *   I don't use it, but I'll include it from the provided list.
+
+    *   **Wait, `prov:`, `qudt:`, `stad:`, `spatial:`, `sosa:`, `skos:`, `edam:`, `dcterms:`, `owl:`:**
+    *   I don't use them, but I'll include them from the provided list to be safe/complete as per "Declare every prefix the query uses".
+    *   Actually, "Declare every prefix the query uses". I only need to declare the ones I use.
+    *   I will declare the ones I use to keep it clean, but the prompt says "Declare every prefix the query uses".
+    *   I will include the standard set provided in the "Prefixes" section of the prompt, plus `ext:`.
+
+    *   **Wait, `PREFIX` list in Prompt:**
+    *   The prompt provides a "Prefixes" section.
+    *   I should use those.
+    *   I need to add `ext:`.
+
+    *   **Wait, `hyf:` in Prompt Prefixes:**
+    *   Yes, `hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>`.
+
+    *   **Wait, `fio:` in Prompt Prefixes:**
+    *   Yes, `fio: <http://w3id.org/fio/v1/fio#>`.
+
+    *   **Wait, `naics:` in Prompt Prefixes:**
+    *   Yes, `naics: <http://w3id.org/fio/v1/naics#>`.
+
+    *   **Wait, `kwg-ont:` in Prompt Prefixes:**
+    *   Yes, `kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>`.
+
+    *   **Wait, `kwgr:` in Prompt Prefixes:**
+    *   Yes, `kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>`.
+
+    *   **Wait, `frs:` in Prompt Prefixes:**
+    *   Yes, `frs: <http://w3id.org/fio/v1/epa-frs#>`.
+
+    *   **Wait, `me_egad:` in Prompt Prefixes:**
+    *   Yes, `me_egad: <http://w3id.org/sawgraph/v1/me-egad#>`.
+
+    *   **Wait, `me_egad_data:` in Prompt Prefixes:**
+    *   Yes, `me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>`.
+
+    *   **Wait, `ext:`:**
+    *   Not in the "Prefixes" section, but in "Extension ontology".
+    *   I must add it.
+
+    *   **Final check:**
+    *   Query looks solid.
+    *   I will ensure the `FILTER NOT EXISTS` is correctly placed.
+    *   I will ensure `DISTINCT` is used.
+    *   I will ensure `SELECT ?substance`.
+
+    *   **One detail:** `?facility` might be blank? No, `fio:ofIndustry` implies a resource.
+    *   **One detail:** `?substance` might be blank? No, `coso:ofDSSToxSubstance` implies a resource.
+    *   **One detail:** `?val` might be unbound? `FILTER(isNumeric(?val))` handles it (returns false if unbound).
+
+    *   **Wait, `isNumeric` behavior on unbound:**
+    *   `isNumeric(?val)` returns false if `?val` is unbound.
+    *   So `FILTER` will drop unbound rows.
+    *   This is correct.
+
+    *   **Wait, `hyf:downstreamFlowPath*`:**
+    *   Property path `*` means zero or more.
+    *   So `?facilityPath` can be `?samplePath`.
+    *   This covers "lies in a cell crossed by that flow path".
+    *   And `+` would be "any flow path downstream of it" (excluding itself).
+    *   Definition: "crossed by that flow path or by any flow path downstream of it".
+    *   So `*` is correct.
+
+    *   **Wait, `fio:subcodeOf*`:**
+    *   Property path `*` means zero or more.
+    *   So `?industry` can be `naics:322`.
+    *   Definition: "NAICS code 322 or a code below it".
+    *   So `*` is correct.
+
+    *   **Wait, `FILTER(CONTAINS(STR(?facilityCell), "level13"))`:**
+    *   This is a string check on the IRI.
+    *   The example IRI: `http://stko-kwg.geog.ucsb.edu/lod/resource/s2.level13.5526640376053497856`.
+    *   It contains `level13`.
+    *   This is safe.
+
+    *   **Wait, `ext:` prefix declaration:**
+    *   `PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s3#>`
+    *   This matches `extension.ttl`.
+
+    *   **Wait, `data:` prefix:**
+    *   I don't need it for the query logic, as I query by type `ext:TreatabilityStudyResult`.
+    *   I won't declare it to keep it clean, as per "Declare every prefix the query uses".
+
+    *   **Wait, `rdf:`:**
+    *   I use `a` which is `rdf:type`.
+    *   I don't need `rdf:` prefix if I use `a`.
+    *   But I'll declare it as it's standard.
+    *   Actually, `a` is syntactic sugar for `rdf:type`.
+    *   I'll include `rdf:` just in case.
+    *   Wait, `FILTER NOT EXISTS` uses `a`.
+    *   So I don't strictly need `rdf:` prefix if I don't use `rdf:type`.
+    *   But I'll include it for completeness with the provided list.
+    *   Actually, the instruction says "Declare every prefix the query uses".
+    *   I'll declare the ones I use.
+    *   I use `coso:`, `dsstox:`, `fio:`, `hyf:`, `kwg-ont:`, `me_egad:`, `naics:`, `ext:`, `xsd:`, `rdf:`, `rdfs:`.
+    *   I'll include the full set from the prompt's "Prefixes" section plus `ext:`.

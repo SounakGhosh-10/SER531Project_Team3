@@ -1,0 +1,368 @@
+*   Goal: For the five PFAS detected most often in Maine private drinking-water wells, find the median percent removal for full-scale Granular Activated Carbon (GAC).
+    *   Answer columns: `?substance`, `?medianPercentRemoval`.
+    *   Error: `error at 128:2: expected [_]` in the previous query. This suggests a syntax error, likely around a block or a variable binding.
+
+    *   The previous query had nested `SELECT` blocks inside the `WHERE` clause without proper wrapping (they weren't wrapped in `{ ... }` for some, or the structure was confusing for the parser).
+    *   Actually, the issue is that I tried to use subqueries in a way that might not be compatible with all SPARQL 1.1 parsers if they aren't structured carefully, but more importantly, the logic for calculating the median in SPARQL is quite verbose and prone to errors when using multiple subqueries mapping to the same variable.
+
+    *   *Step 1: Top 5 substances.*
+        ```sparql
+        {
+          SELECT ?substance
+          WHERE {
+            ?obs a coso:ContaminantObservation ;
+                 coso:ofDSSToxSubstance ?substance ;
+                 coso:hasResult ?res .
+            ?res coso:measurementValue ?val .
+            ?obs coso:observedAtSamplePoint ?sp .
+            ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+          }
+          GROUP BY ?substance
+          ORDER BY DESC(COUNT(?obs))
+          LIMIT 5
+        }
+        ```
+
+    *   *Step 2: Filter TDB data for GAC and Full scale.*
+        ```sparql
+        ?res a ext:RemovalResult ;
+             ext:formOfContaminant ?substance ;
+             ext:treatmentProcess ?proc ;
+             ext:scale ?scale ;
+             ext:removalType "Percent Removal" ;
+             ext:removalValue ?val .
+        ?proc rdfs:label "Granular Activated Carbon" .
+        ?scale rdfs:label "Full" .
+        ```
+
+    *   *Step 3: Median calculation.*
+        Calculating a median in SPARQL is tricky because there's no `MEDIAN()` aggregate.
+        A common approach:
+        1.  Get the list of values for a substance.
+        2.  Count total values ($N$).
+        3.  The median is the value where the number of elements smaller than it is $\le (N-1)/2$ and the number of elements larger than it is $\le N/2$ (or similar logic).
+        Alternatively, just use `SAMPLE` if the result is unique or a specific logic for odd/even $N$. However, for a robust median in SPARQL, the "counting" approach is most standard.
+
+    *   The previous query's subqueries for `?low` and `?high` were trying to calculate counts *per value*, but the syntax was likely the issue.
+    *   Let's use a cleaner structure:
+        1.  A subquery to get the top 5 substances.
+        2.  A subquery (or a series of joins) to associate those substances with their removal values.
+        3.  A way to calculate the median.
+
+    *Wait*, there is a simpler way to handle the median if the dataset is small: Use a subquery to get all values, then find the value that satisfies the median condition.
+
+    *Refined Median Logic:*
+    For a specific substance:
+    1.  Find all $v$ such that $v$ is a `removalValue`.
+    2.  Let $N$ be the total count of values for that substance.
+    3.  A value $v$ is the median if:
+        (Count of values $< v$) $\le (N-1)/2$ AND (Count of values $> v$) $\le (N-1)/2$.
+        (This works for odd $N$ and identifies the middle two for even $N$).
+
+    Let's rewrite the query to be more syntactically sound. I will use `BIND` and `FILTER` and avoid multiple nested `SELECT` blocks that might confuse the parser if they aren't clearly separated.
+
+    *Actually*, the simplest way to calculate the median in a single query for multiple groups (substances) is:
+    1. Find the substances.
+    2. Find the values.
+    3. Use a subquery to get the count $N$ per substance.
+    4. Use the "count smaller/larger" logic.
+
+    Let's check the syntax error again: `expected [_]`. This often occurs when a subquery is not properly enclosed in curly braces or when a variable is used in a way that the parser expects a property path or a specific operator. In my previous query, the subqueries were inside `{ }` but the `BIND(?medianPercentRemoval AS ?val_med)` and the subsequent blocks were placed in a way that might have disrupted the flow.
+
+    *Revised approach for Median:*
+    ```sparql
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+      {
+        # Top 5
+        SELECT ?substance
+        WHERE {
+           ?obs a coso:ContaminantObservation ;
+                coso:ofDSSToxSubstance ?substance ;
+                coso:hasResult ?res .
+           ?res coso:measurementValue ?val .
+           ?obs coso:observedAtSamplePoint ?sp .
+           ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+      }
+      # Values for these substances
+      ?res a ext:RemovalResult ;
+           ext:formOfContaminant ?substance ;
+           ext:treatmentProcess ?proc ;
+           ext:scale ?scale ;
+           ext:removalType "Percent Removal" ;
+           ext:removalValue ?medianPercentRemoval .
+      ?proc rdfs:label "Granular Activated Carbon" .
+      ?scale rdfs:label "Full" .
+
+      # Total count for this substance
+      {
+        SELECT ?substance (COUNT(?v) AS ?total)
+        WHERE {
+          ?r a ext:RemovalResult ;
+             ext:formOfContaminant ?substance ;
+             ext:treatmentProcess ?p ;
+             ext:scale ?s ;
+             ext:removalType "Percent Removal" ;
+             ext:removalValue ?v .
+          ?p rdfs:label "Granular Activated Carbon" .
+          ?s rdfs:label "Full" .
+        }
+        GROUP BY ?substance
+      }
+
+      # Count smaller
+      {
+        SELECT ?substance ?val_med (COUNT(?v_low) AS ?low)
+        WHERE {
+          ?r_med a ext:RemovalResult ;
+                 ext:formOfContaminant ?substance ;
+                 ext:removalValue ?val_med .
+          # ... filtering for GAC/Full ...
+          ?r_low a ext:RemovalResult ;
+                 ext:formOfContaminant ?substance ;
+                 ext:removalValue ?v_low .
+          # ... filtering for GAC/Full ...
+          FILTER (?v_low < ?val_med)
+        }
+        GROUP BY ?substance ?val_med
+      }
+      BIND(?medianPercentRemoval AS ?val_med)
+
+      # Count larger
+      {
+        SELECT ?substance ?val_med (COUNT(?v_high) AS ?high)
+        WHERE {
+          ?r_med a ext:RemovalResult ;
+                 ext:formOfContaminant ?substance ;
+                 ext:removalValue ?val_med .
+          # ... filtering ...
+          ?r_high a ext:RemovalResult ;
+                 ext:formOfContaminant ?substance ;
+                 ext:removalValue ?v_high .
+          # ... filtering ...
+          FILTER (?v_high > ?val_med)
+        }
+        GROUP BY ?substance ?val_med
+      }
+
+      FILTER (?low <= ?total / 2 && ?high <= ?total / 2)
+    }
+    ```
+
+    *Wait*, the logic `?low <= ?total / 2 && ?high <= ?total / 2` can return two values for an even set. The question asks for "the median". Usually, if there are two, the average is taken, but in SPARQL, returning both or one of them is often acceptable unless specified. However, if I only need to return the column `?medianPercentRemoval`, and multiple values satisfy this, I might get multiple rows per substance. To ensure one row, I can use `SAMPLE` or `AVG` at the top level.
+
+    *Correction on "Detected most often":*
+    "the five substances with the most detected results at private drinking-water wells in Maine."
+    My previous subquery does this:
+    `?obs a coso:ContaminantObservation ; coso:ofDSSToxSubstance ?substance ; coso:hasResult ?res . ?res coso:measurementValue ?val . ?obs coso:observedAtSamplePoint ?sp . ?sp coso:ofFeatureType me_egad:featureType.PWSW .`
+    This correctly identifies detected results at private wells.
+
+    *Refining the subqueries for the parser:*
+    The "expected [_]" error often happens when you have a `SELECT` inside a `WHERE` that isn't properly isolated or when you have a `BIND` that refers to a variable not yet bound.
+
+    Let's try to simplify. We can use a single subquery to get the top 5, and then do the median logic. To avoid the complex nested subqueries for `?low` and `?high` which are likely causing the parser error, I will use a different approach.
+
+    Actually, the most robust way in SPARQL 1.1 is:
+    1.  Top 5.
+    2.  Get all values.
+    3.  Use `GROUP_CONCAT` to get a list of values? No, that's for strings.
+    4.  Let's stick to the `?low`/`?high` logic but make sure the syntax is crystal clear.
+
+    One major issue in the previous query:
+    `BIND(?medianPercentRemoval AS ?val_med)` was placed *between* two subqueries.
+    The subqueries `SELECT ?substance ?val_med (COUNT(?val_low) AS ?low) ...` and `SELECT ?substance ?val_med (COUNT(?val_high) AS ?high) ...` both produce `?val_med`.
+    The main query already has `?medianPercentRemoval`.
+    If I just join these subqueries on `?substance` and `?val_med`, and then filter `?val_med = ?medianPercentRemoval`, it should work.
+
+    *Let's check the filter again:*
+    For an odd number $N$, the median is the value where `low = (N-1)/2` and `high = (N-1)/2`.
+    For an even number $N$, the medians are the two values where `low = N/2 - 1` and `high = N/2` (and vice versa).
+    The condition `?low <= ?total / 2 && ?high <= ?total / 2` covers both.
+
+    *Let's write it very cleanly:*
+    1. Top 5 substances $\rightarrow$ `?substance`.
+    2. Removal values $\rightarrow$ `?val_med`.
+    3. Total count $\rightarrow$ `?total`.
+    4. Low count $\rightarrow$ `?low`.
+    5. High count $\rightarrow$ `?high`.
+    6. Filter and select.
+
+    To avoid the parser error, I will ensure every subquery is a complete block and the variables are joined correctly.
+
+    ```sparql
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+      {
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          ?obs coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+      }
+
+      # Find removal values for these substances
+      ?res a ext:RemovalResult ;
+           ext:formOfContaminant ?substance ;
+           ext:treatmentProcess ?proc ;
+           ext:scale ?scale ;
+           ext:removalType "Percent Removal" ;
+           ext:removalValue ?medianPercentRemoval .
+      ?proc rdfs:label "Granular Activated Carbon" .
+      ?scale rdfs:label "Full" .
+
+      # Total count subquery
+      {
+        SELECT ?substance (COUNT(?v) AS ?total)
+        WHERE {
+          ?r a ext:RemovalResult ;
+             ext:formOfContaminant ?substance ;
+             ext:treatmentProcess ?p ;
+             ext:scale ?s ;
+             ext:removalType "Percent Removal" ;
+             ext:removalValue ?v .
+          ?p rdfs:label "Granular Activated Carbon" .
+          ?s rdfs:label "Full" .
+        }
+        GROUP BY ?substance
+      }
+
+      # Low count subquery
+      {
+        SELECT ?substance ?v_med (COUNT(?v_low) AS ?low)
+        WHERE {
+          ?r_med a ext:RemovalResult ;
+                 ext:formOfContaminant ?substance ;
+                 ext:removalValue ?v_med .
+          ?p_med rdfs:label "Granular Activated Carbon" .
+          ?s_med rdfs:label "Full" .
+          ?r_med ext:treatmentProcess ?p_med ;
+                 ext:scale ?s_med .
+
+          ?r_low a ext:RemovalResult ;
+                 ext:formOfContaminant ?substance ;
+                 ext:removalValue ?v_low .
+          ?p_low rdfs:label "Granular Activated Carbon" .
+          ?s_low rdfs:label "Full" .
+          ?r_low ext:treatmentProcess ?p_low ;
+                 ext:scale ?s_low .
+
+          FILTER (?v_low < ?v_med)
+        }
+        GROUP BY ?substance ?v_med
+      }
+
+      # High count subquery
+      {
+        SELECT ?substance ?v_med (COUNT(?v_high) AS ?high)
+        WHERE {
+          ?r_med a ext:RemovalResult ;
+                 ext:formOfContaminant ?substance ;
+                 ext:removalValue ?v_med .
+          ?p_med rdfs:label "Granular Activated Carbon" .
+          ?s_med rdfs:label "Full" .
+          ?r_med ext:treatmentProcess ?p_med ;
+                 ext:scale ?s_med .
+
+          ?r_high a ext:RemovalResult ;
+                 ext:formOfContaminant ?substance ;
+                 ext:removalValue ?v_high .
+          ?p_high rdfs:label "Granular Activated Carbon" .
+          ?s_high rdfs:label "Full" .
+          ?r_high ext:treatmentProcess ?p_high ;
+                 ext:scale ?s_high .
+
+          FILTER (?v_high > ?v_med)
+        }
+        GROUP BY ?substance ?v_med
+      }
+
+      FILTER (?medianPercentRemoval = ?v_med)
+      FILTER (?low <= ?total / 2 && ?high <= ?total / 2)
+    }
+    ```
+
+    *Wait*, the `?low` and `?high` subqueries are very expensive (quadratic). Is there a way to avoid them?
+    Actually, for the TDB dataset (which is usually small), it should be fine. But to be safe and cleaner:
+    The "detected most often" part is the key.
+
+    Let's double check if `?v_med` and `?medianPercentRemoval` are handled correctly. Yes, they are joined by `FILTER (?medianPercentRemoval = ?v_med)`.
+
+    *Final check on "Full scale granular activated carbon":*
+    - `ext:treatmentProcess` label "Granular Activated Carbon"
+    - `ext:scale` label "Full"
+    - `ext:removalType` "Percent Removal"
+    - `ext:removalValue` (non-empty)
+
+    Wait, one more thing: the question asks for the median percent removal for *each* of the five PFAS. If a substance has no qualifying rows, it should be "unbound". My current query uses a join, which means if there are no TDB rows, that substance will be dropped from the results. To keep all five, I need to use `OPTIONAL` or a `LEFT JOIN` style.
+
+    *How to do that with the median logic?*
+    The median logic must be inside the `OPTIONAL` block.
+
+    ```sparql
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+      {
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          ?obs coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+      }
+      OPTIONAL {
+        {
+           # All calculations for median go here
+           # ... (median logic) ...
+        }
+      }
+    }
+    ```
+
+    But I can't put subqueries directly inside `OPTIONAL` if they are `SELECT` subqueries. I have to put them in a block.
+    Actually, I can. `{ SELECT ... }` is a valid graph pattern.
+
+    Wait, the `?low` and `?high` subqueries depend on `?substance` from the outer scope. Subqueries in SPARQL cannot see variables from the outer scope. They can only pass variables *out*.
+    This means my `?low` and `?high` subqueries must calculate the counts for *all* substances and then I join them.
+
+    *Correct Subquery Structure:*
+    ```sparql
+    {
+      SELECT ?substance ?v_med (COUNT(?v_low) AS ?low)
+      WHERE {
+        # GAC, Full, Percent Removal logic
+        # ...
+        FILTER (?v_low < ?v_med)
+      }
+      GROUP BY ?substance ?v_med
+    }
+    ```
+    This is what I did. It calculates counts for every substance in the TDB. Then the outer query joins these results using `?substance`. This is correct.
+
+    *Final structure:*
+    1. Top 5 substances subquery.
+    2. `OPTIONAL` block:
+        a. Get `?medianPercentRemoval` and `?v_med`.
+        b. Join with `?total` subquery.
+        c. Join with `?low` subquery.
+        d. Join with `?high` subquery.
+        e. Filter for median.
+        f. (To ensure only one value is returned if $N$ is even) `SAMPLE(?v_med) AS ?medianPercentRemoval`. Wait, that's not possible inside the `OPTIONAL` without another `GROUP BY`.
+
+    Let's refine the `OPTIONAL` part. If I want only one median value, I'll use a `SAMPLE` at the very end, but the question says "the median", and in the absence of a specific rule for even $N$, returning the two middle values or one is usually okay. I'll aim for the most common definition.
