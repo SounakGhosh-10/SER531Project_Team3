@@ -286,11 +286,14 @@ def round1_zero_line(m1_all, m2_all):
             and get(m1_all[b], "A_valid", "oops", "by_importance") == get(m2_all[b], "A_valid", "oops", "by_importance")]
     line = (f"For {len(same)} round 1 builds the counts are the same as in `results/RESULTS.md`.")
     if zero:
-        line += (" **" + ", ".join(f"`{b}`" for b in zero) + f" read 0 / 0 / 0 in `results/RESULTS.md`.** The round 1 "
-                 "code counted any answer without pitfalls as \"no pitfalls\", and an error document has none. "
-                 "What the service answered on 12 Nov was not kept, so those round 1 zeros cannot be confirmed; "
-                 "on 5 Dec the service returns the error document for all of them. `results/RESULTS.md` and "
-                 "`results/metrics/` were left as they are.")
+        line += (" **" + ", ".join(f"`{b}`" for b in zero) + f" read 0 / 0 / 0 in `results/RESULTS.md` until "
+                 "5 December 2026.** The round 1 code counted any answer without pitfalls as \"no pitfalls\", and an "
+                 "error document has none. What the service answered on 12 Nov was not kept, so those round 1 zeros "
+                 "cannot be confirmed; on 5 Dec the service returns the error document for all of them. On 5 December "
+                 "the three rows were changed to `n/a` in `results/RESULTS.md` and in the table of "
+                 "`prompts/paper_writing.md`, and the 9B and 27B medians were recomputed without them (decision of the "
+                 "project owner). `results/metrics/` was left as it is, so `slm/make_results.py` would write the zeros "
+                 "again and must not be run for `results/RESULTS.md`.")
     return line
 
 
@@ -339,7 +342,7 @@ def cut_off_line():
             + (": " + "; ".join(c1) if c1 else "") + ". Every other attempt of every run had the full 32,768.")
 
 
-def human_line(human):
+def human_line(human, pointer=True):
     if not human:
         return "It has not been evaluated; see the note at the top."
     build_dir = human.get("build_dir") or ""
@@ -351,12 +354,78 @@ def human_line(human):
     except Exception:
         pass
     line = (f"It was evaluated on {human.get('evaluated')} from a separate worktree of `origin/human-build-v2`"
-            + (f" at commit {commit}" if commit else "") + "; nothing was written into it. It is the `human` row of "
-            "the round 2 tables.")
+            + (f" at commit {commit}" if commit else "") + "; nothing was written into it."
+            + (" Its metrics are in the section \"Reference build (ground truth)\"." if pointer else ""))
     o = get(human, "A_valid", "oops") or {}
     if o.get("service_error"):
         line += " OOPS! answered with the error document for it as well, so its OOPS! columns read `n/a`."
     return line
+
+
+def reference_section(human, m2):
+    """The human build: not ranked with the Qwen builds; the checks that it can serve as the ground truth."""
+    if not human:
+        return []
+    A, B, C = human.get("A_valid") or {}, human.get("B_accurate") or {}, human.get("C_traversable") or {}
+    rec, join = (B.get("recall") or {}), (C.get("join") or {})
+    spec = rec.get("spec") or {}
+    parts = ", ".join(f"{k.replace('_', ' ')} {v['found']}/{v['applicable']}" for k, v in spec.items() if isinstance(v, dict))
+    hermit, oops = A.get("hermit") or {}, A.get("oops") or {}
+    warn = A.get("loader_warnings") or []
+    outside = sum(1 for w in warn if "outside your namespace" in w)
+    reached = []
+    for key, name in (("paths", "all edges"), ("paths_instance_only", "supplementary search")):
+        qs = {q: v for q, v in (C.get(key) or {}).items() if v.get("answers")}
+        full = [q for q, v in qs.items() if v.get("share_reached") == 1.0]
+        reached.append(f"{len(full)} of the {len(qs)} searches that have answers ({name})")
+    empty = sorted(q for q, v in (C.get("paths") or {}).items() if not v.get("answers"))
+    rows = [
+        ("`extension.ttl` and `mapping.json` parse", "yes" if A.get("parses") else "**no**"),
+        ("Shared loader", f"{A.get('loader_errors')} errors, loads: {'yes' if A.get('loads') else '**no**'}; {len(warn)} warnings"
+         + (f", {outside} of them \"new term outside your namespace\" (the Schema.org terms and `skos:closeMatch`)" if warn else "")),
+        ("TDB triples loaded", f"{B.get('tdb_triples'):,}; nodes per mapping node: "
+         + ", ".join(f"{k} {v:,}" for k, v in (B.get("nodes_per_mapping_node") or {}).items())),
+        ("HermiT, ontology and all TDB data", f"{hermit.get('status')}, {len(hermit.get('unsatisfiable_classes') or [])} unsatisfiable classes "
+         f"({hermit.get('input_triples'):,} triples in)"),
+        ("OOPS!", "`n/a`: the service answered with its error document on every try" if oops.get("service_error") else str(oops.get("status"))),
+        (f"Recall on {rec.get('sample_rows')} sampled TDB rows", f"{fmt(spec.get('overall'))} overall ({parts}); outgoing edges only: "
+         f"{fmt((rec.get('strict') or {}).get('overall'))}"),
+        ("Columns unused", f"{len(B.get('columns_unused') or [])}" + (": " + ", ".join(f"`{c}`" for c in B["columns_unused"]) if B.get("columns_unused") else "")),
+        ("Cells failed datatype / cells not in map", f"{mr.total(B.get('cells_failed_datatype'))} / {mr.total(B.get('cells_not_in_map'))}"),
+        ("Properties fed by 2+ columns / range misfits", f"{get(B, 'mis_assignment', 'properties_with_two_or_more_columns')} / "
+         f"{get(B, 'mis_assignment', 'column_property_range_misfits')}"),
+        ("Join to SAWGraph substances", f"{join.get('rows_linked_to_them'):,} of {join.get('rows_whose_compound_has_crosswalk_iris'):,} rows whose "
+         f"compound has crosswalk IRIs are linked to them ({fmt(join.get('share'))})"),
+        ("Searches in which every answer is reached", "; ".join(reached) + ". B3 is searched three ways (6 hops, 12 hops, from the substance)"
+         + (f". No answers to reach: {', '.join(empty)}" if empty else "")),
+    ]
+    try:
+        import gold_compare
+        out = gold_compare.compare()
+        main_rows = [r for r in out if not r[0].startswith("B5 (")]
+        n_ok = sum(1 for r in main_rows if r[2])
+        rows.append(("Gold queries against the evaluator's expected answers", f"{n_ok} of {len(main_rows)} agree "
+                     "(`results/gold_r2/README.md`; S3 and B5 through the files in `results/gold_r2/proposed/`)"))
+    except Exception as e:                                           # the gold results are not there yet
+        rows.append(("Gold queries against the evaluator's expected answers", f"not available ({type(e).__name__})"))
+    control = os.path.join(RESULTS, "vs_human_r2", "human.json")
+    if os.path.exists(control):
+        with open(control, encoding="utf-8") as f:
+            qs = (json.load(f).get("B_rewritten_gold_queries") or {}).get("questions") or {}
+        if qs:
+            rows.append(("Positive control of the query rewriting (human build to human build)",
+                         f"{sum(1 for v in qs.values() if v['score']['exact'] == 1)} of {len(qs)} gold answers reproduced exactly "
+                         "(`results/vs_human_r2/human.json`)"))
+    P = ["## Reference build (ground truth)", "",
+         "The human build (`human-build-v2`) is the ground truth of round 2. It is not ranked with the Qwen builds, so it "
+         "is not a row of the tables below. " + human_line(human, pointer=False) + " How every Qwen build compares with it is in "
+         "`results/COMPARISON_r2.md`.", "",
+         "### Checks that it is fit to be the ground truth", "",
+         "| Check | Result |", "|---|---|"] + [f"| {a} | {b} |" for a, b in rows] + [""]
+    P += ["### Its metrics, with the same columns as the tables below", ""]
+    for title, cols in GROUPS:
+        P += [f"**{title}**", "", table(cols, [("human (`human-build-v2`)", [fmt(c[2](human)) for c in cols])]), ""]
+    return P
 
 
 def prompt_tokens(builder):
@@ -388,6 +457,8 @@ def main():
               "> ```", ">",
               "> The job writes `results/metrics_r2/human.json` and rebuilds this file with a `human` row.", ""]
 
+    P += reference_section(human, m2)
+
     # ---- loop outcomes ----
     P += ["## Loop outcomes", "",
           "| Model | Round | Seed 1 | Seed 2 | Seed 3 | Passed |", "|---|---|---|---|---|---:|"]
@@ -398,20 +469,17 @@ def main():
                      + f" | {sum(1 for x in o if x.startswith('passed'))}/3 |")
     P += [""]
 
-    # ---- round 2 summary ----
-    def human_row(cols):
-        return [("human (`human-build-v2`)", [fmt(c[2](human)) for c in cols])] if human else []
-
+    # ---- round 2 summary (the human build is not in these tables: see "Reference build") ----
     P += ["## Round 2 summary: one row per model size", "",
           "Rows give the median of the three seeds, with the range in brackets when the seeds differ. Yes/no metrics "
           "are counts of seeds. `[n=k]` means only k seeds had a value (the others did not load). The summary is one "
           "table, split by metric group to keep it readable.", ""]
     for title, cols in GROUPS:
-        P += [f"### {title}", "", table(cols, human_row(cols) + summary_rows(cols, R2, m2, " (round 2)")), ""]
+        P += [f"### {title}", "", table(cols, summary_rows(cols, R2, m2, " (round 2)")), ""]
 
     P += ["## Round 2: every individual run", ""]
     for title, cols in GROUPS:
-        P += [f"### {title}", "", table(cols, human_row(cols) + run_rows(cols, R2, m2)), ""]
+        P += [f"### {title}", "", table(cols, run_rows(cols, R2, m2)), ""]
 
     # ---- round 1 builds on twelve questions ----
     same, diffs, missing = compare_with_round1(m1, m2)
@@ -474,7 +542,7 @@ def main():
           "- " + oops_line({b: m2.get(b) for s in SIZES for b in R1[s]}, "round 1 builds re-scored here")
           + " " + round1_zero_line(m1, m2),
           "- **Human build.** Round 1 had two separate human builds (`human-build`, `human-build-sairaj`). Round 2 has "
-          "one merged build on `human-build-v2`, which serves as the reference. " + human_line(human),
+          "one merged build on `human-build-v2`, which is the ground truth. " + human_line(human),
           ""]
     out = os.path.join(RESULTS, "RESULTS_r2.md")
     with open(out, "w", encoding="utf-8") as f:
