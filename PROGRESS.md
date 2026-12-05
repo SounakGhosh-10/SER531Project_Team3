@@ -367,6 +367,6 @@ If time runs short: Steps 2, 3 and 4 first, the 27B round 2 builds before 9B, 4B
 | 3193971 | Gemma serving check, two A100s, after 3193935 | 5 Dec 05:29 | pending (dependency) |
 | 3194057 | gold queries on the human graph (`slm/jobs/gold_r2.sbatch`, CPU, `sc076`, 15 min per query) | 5 Dec 05:32 | running at 05:45; B1 3 rows in 2.9 s, B2 6 rows in 562 s, both agree with the evaluator; B3 running |
 | 3194184 | gold queries B3, B4, B5, B2 again with two hours per query (`slm/jobs/gold_r2_long.sbatch`, `sc028`), into `results/work_r2/gold_long/` | 5 Dec 05:39 | running at 05:45 |
-| 3194353 | Qwen3.5-27B answerer test: `human`, T1 and B2, seed 1 (one A100, 1 h limit) | 5 Dec 05:45 | pending (resources) |
+| 3194353 | Qwen3.5-27B answerer test: `human`, T1 and B2, seed 1 (one A100, `sg003`, 1 h limit) | 5 Dec 05:45 | server ready 05:51; **T1 run checked at 05:55 and correct end to end**: 9,760 prompt tokens, 5,852 output tokens of which 5,688 thinking, thinking separated from the answer, query parses on attempt 1 and returns `?processName`, 213 s; B2 run still going at 05:55. So the full run 3194354 may start by itself. |
 | 3194354 | Qwen3.5-27B answerer, full run, starts only if 3194353 exits 0 | 5 Dec 05:45 | pending (dependency) |
 | 3194389 | proposed B5 gold query on the human graph (`slm/jobs/gold_r2_proposed.sbatch`, two hours per query), into `results/gold_r2/proposed/` | 5 Dec 05:48 | submitted |
