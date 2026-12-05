@@ -1,0 +1,442 @@
+*   Goal: Find the 5 most frequently detected PFAS in Maine private drinking-water wells.
+    *   For these 5, find the median percent removal for "Granular Activated Carbon" (Full-scale).
+    *   Return `?substance` and `?medianPercentRemoval`.
+
+    *   "Detected": `coso:measurementValue` is a number.
+    *   "Private drinking-water well": sample point with `coso:ofFeatureType me_egad:featureType.PWSW`.
+    *   "Most often": Top 5 substances by count of detected results at these wells.
+
+    *   "Granular Activated Carbon": `ext:treatmentProcessName` = "Granular Activated Carbon".
+    *   "Full-scale": `ext:scale` = "Full".
+    *   "Percent Removal": `ext:removalType` = "Percent Removal".
+    *   "Median": Median of `ext:removalValue`.
+
+    *   The previous queries had a parser error: `error at 81:69: expected ENCODE_FOR_URI`.
+    *   Looking at the provided queries, the error is likely coming from the nested sub-queries or the way `?rank` or `?N` is being handled in a `FILTER` or `BIND`.
+    *   Actually, looking closely at the previous query's structure:
+        ```sparql
+        # Line 81 area
+        FILTER(?rank = FLOOR((?N - 1) / 2) || ?rank = CEILING((?N - 1) / 2))
+        ```
+        The parser error `expected ENCODE_FOR_URI` is very strange for a `FILTER` statement. This usually happens when the parser expects a URI or a prefixed name but finds something else.
+    *   Wait, I see the issue. In the sub-query `SELECT ?substance ?id1 (COUNT(*) AS ?rank)`, the `?id1` is used inside the sub-query but also outside. However, in the `SELECT ?substance ?val ?rank` block, `?id1` is not selected, but it is used in the `FILTER`.
+    *   Actually, the most common cause for `ENCODE_FOR_URI` errors in some specific SPARQL parsers when dealing with nested queries is the use of certain operators or variable names that clash with reserved keywords, or more likely, the way sub-queries are nested without a proper `GROUP BY` or `BIND` in the outer scope.
+    *   However, another possibility is that the parser is struggling with the `FLOOR` and `CEILING` functions or the logic within the `FILTER` when they are results of sub-queries.
+    *   Let's simplify the median calculation. Calculating the median in SPARQL is notoriously difficult because there is no `MEDIAN` aggregate. The standard approach is to rank the items and pick the middle one(s).
+
+    *   Let's use a simpler approach for the top 5.
+    *   Then, for the median, I'll use a cleaner sub-query structure.
+
+    *   Wait, let's look at the `ENCODE_FOR_URI` error again. This error often pops up when there's a syntax mistake that makes the parser think it's in a context where a URI should be (like a property path or a triple pattern).
+    *   Looking at:
+        ```sparql
+        {
+          SELECT ?substance ?id1 (COUNT(*) AS ?rank)
+          WHERE {
+            ?rr_ref a ext:RemovalResult ;
+                   ...
+                   ext:rowId ?id1 .
+            ?rr_comp a ext:RemovalResult ;
+                   ...
+                   ext:rowId ?id2 .
+            FILTER(?v2 < ?v1 || (?v2 = ?v1 && ?id2 < ?id1))
+          }
+          GROUP BY ?substance ?id1
+        }
+        ```
+        Wait! In the `WHERE` clause of the rank sub-query, `?v1` and `?v2` are not bound. `?v1` is mentioned in the `FILTER` but not in the triple patterns.
+        `?rr_ref` has `ext:removalValue ?v1`? No, the previous query had `ext:removalValue ?v1` omitted in the `WHERE` but used in `FILTER`.
+        Let's check:
+        ```sparql
+        ?rr_ref a ext:RemovalResult ;
+               ...
+               ext:rowId ?id1 . # <--- No ?v1 here!
+        ```
+        The `FILTER(?v2 < ?v1 ...)` uses `?v1` which is not bound.
+
+    *   Substance count query:
+        ```sparql
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+          ?obs coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+        ```
+    *   Median calculation:
+        1. Find all `removalValue`s for the substance, process, scale, and type.
+        2. Rank them.
+        3. Select the middle one(s).
+
+    *   To calculate median:
+        - `?s ?val ?rank`
+        - `?rank` = count of `?val_inner` < `?val` (with tie-breaking).
+        - `?N` = count of all `?val`.
+        - Filter `?rank` = `(N-1)/2` or `N/2`.
+
+    *   Let's be very careful with the variable bindings in the ranking sub-query.
+
+    *   Correct Rank Sub-query:
+        ```sparql
+        SELECT ?substance ?val ?rank
+        WHERE {
+          ?rr1 a ext:RemovalResult ;
+               ext:forSubstance ?substance ;
+               ext:treatmentProcessName "Granular Activated Carbon" ;
+               ext:scale "Full" ;
+               ext:removalType "Percent Removal" ;
+               ext:removalValue ?val ;
+               ext:rowId ?id1 .
+          {
+            SELECT ?substance ?id1 (COUNT(*) AS ?rank)
+            WHERE {
+              ?rr_ref a ext:RemovalResult ;
+                     ext:forSubstance ?substance ;
+                     ext:treatmentProcessName "Granular Activated Carbon" ;
+                     ext:scale "Full" ;
+                     ext:removalType "Percent Removal" ;
+                     ext:removalValue ?v_ref ;
+                     ext:rowId ?id_ref .
+              ?rr_comp a ext:RemovalResult ;
+                     ext:forSubstance ?substance ;
+                     ext:treatmentProcessName "Granular Activated Carbon" ;
+                     ext:scale "Full" ;
+                     ext:removalType "Percent Removal" ;
+                     ext:removalValue ?v_comp ;
+                     ext:rowId ?id_comp .
+              # We want to rank ?id_ref.
+              # So we count how many ?id_comp are 'smaller' than ?id_ref.
+              # But wait, the inner query needs to be linked to the outer ?id1.
+            }
+            GROUP BY ?substance ?id1
+          }
+        }
+        ```
+        Actually, the most robust way to rank in SPARQL is to not use a nested `SELECT` for the count but to use a `GROUP BY` in the same block.
+
+    *   Revised Median Strategy:
+        ```sparql
+        SELECT ?substance (AVG(?midVal) AS ?medianPercentRemoval)
+        WHERE {
+            {
+                SELECT ?substance ?val ?rank ?N
+                WHERE {
+                    # Get all values
+                    ?rr1 a ext:RemovalResult ;
+                         ext:forSubstance ?substance ;
+                         ext:treatmentProcessName "Granular Activated Carbon" ;
+                         ext:scale "Full" ;
+                         ext:removalType "Percent Removal" ;
+                         ext:removalValue ?val ;
+                         ext:rowId ?id1 .
+                    
+                    # Count total
+                    {
+                        SELECT ?substance (COUNT(*) AS ?N)
+                        WHERE {
+                            ?rr_n a ext:RemovalResult ;
+                                 ext:forSubstance ?substance ;
+                                 ext:treatmentProcessName "Granular Activated Carbon" ;
+                                 ext:scale "Full" ;
+                                 ext:removalType "Percent Removal" ;
+                                 ext:removalValue ?v_n .
+                        }
+                        GROUP BY ?substance
+                    }
+                    
+                    # Calculate rank for ?id1
+                    {
+                        SELECT ?substance ?id1 (COUNT(*) AS ?rank)
+                        WHERE {
+                            ?rr_ref a ext:RemovalResult ;
+                                   ext:forSubstance ?substance ;
+                                   ext:treatmentProcessName "Granular Activated Carbon" ;
+                                   ext:scale "Full" ;
+                                   ext:removalType "Percent Removal" ;
+                                   ext:removalValue ?v_ref ;
+                                   ext:rowId ?id_ref .
+                            ?rr_comp a ext:RemovalResult ;
+                                   ext:forSubstance ?substance ;
+                                   ext:treatmentProcessName "Granular Activated Carbon" ;
+                                   ext:scale "Full" ;
+                                   ext:removalType "Percent Removal" ;
+                                   ext:removalValue ?v_comp ;
+                                   ext:rowId ?id_comp .
+                            # This is still tricky because the inner query 
+                            # doesn't know ?id1 from the outer scope.
+                        }
+                        GROUP BY ?substance ?id1
+                    }
+                }
+            }
+        }
+        ```
+        Correction: To rank, the `FILTER` comparing `?id_comp` and `?id_ref` must happen *where both are available*.
+
+        Correct Rank Logic:
+        ```sparql
+        SELECT ?substance ?val ?rank
+        WHERE {
+          ?rr1 a ext:RemovalResult ;
+               ext:forSubstance ?substance ;
+               ext:treatmentProcessName "Granular Activated Carbon" ;
+               ext:scale "Full" ;
+               ext:removalType "Percent Removal" ;
+               ext:removalValue ?val ;
+               ext:rowId ?id1 .
+          # Rank is count of all ?rr2 such that ?rr2 < ?rr1
+          {
+            SELECT ?substance ?id1 (COUNT(*) AS ?rank)
+            WHERE {
+              ?rr1_inner a ext:RemovalResult ;
+                         ext:forSubstance ?substance ;
+                         ext:treatmentProcessName "Granular Activated Carbon" ;
+                         ext:scale "Full" ;
+                         ext:removalType "Percent Removal" ;
+                         ext:removalValue ?v1 ;
+                         ext:rowId ?id1 .
+              ?rr2_inner a ext:RemovalResult ;
+                         ext:forSubstance ?substance ;
+                         ext:treatmentProcessName "Granular Activated Carbon" ;
+                         ext:scale "Full" ;
+                         ext:removalType "Percent Removal" ;
+                         ext:removalValue ?v2 ;
+                         ext:rowId ?id2 .
+              FILTER(?v2 < ?v1 || (?v2 = ?v1 && ?id2 < ?id1))
+            }
+            GROUP BY ?substance ?id1
+          }
+        }
+        ```
+        This rank sub-query works. Now integrate it.
+
+    *   The `ENCODE_FOR_URI` error is still haunting me. Let's look at the `FILTER` and `BIND` one more time.
+        `FILTER(?rank = FLOOR((?N - 1) / 2) || ?rank = CEILING((?N - 1) / 2))`
+        Could it be the `( ?N - 1 )` part? Some parsers are picky about spaces or the way expressions are written.
+        Or could it be the `S2 cell` or `Data Commons` identifiers in the definitions that aren't in the query but might be influencing the prompt's context? No, the error is in the query.
+
+    *   Let's avoid `FLOOR` and `CEILING` if possible, or write them very simply.
+    *   Alternatively, the median is just the average of the values where `rank` is `(N-1)/2` (for odd N) or the average of the two values where `rank` is `(N/2)-1` and `N/2` (for even N).
+    *   Wait! `(N-1)/2` is only an integer if N is odd. If N is even, `(N-1)/2` is e.g., 1.5.
+    *   Standard Median:
+        If N is odd: value at index `(N-1)/2`.
+        If N is even: average of values at index `(N/2)-1` and `N/2`.
+        These two indices are exactly `FLOOR((N-1)/2)` and `CEILING((N-1)/2)`.
+
+    *   Let's try to rewrite the query to be as standard as possible. I will move the median logic into a more flat structure.
+
+    *   Step 1: Get Top 5 Substances.
+    *   Step 2: For each substance, get all `(removalValue, rank, N)`.
+    *   Step 3: Filter those where `rank` is the median index.
+    *   Step 4: Average those values.
+
+    *   To avoid the `ENCODE_FOR_URI` error, I will:
+        1. Ensure all variables are clearly bound.
+        2. Use simple expressions.
+        3. Avoid any potentially confusing syntax in the `FILTER`.
+
+    *   Let's double check the "detected" definition: `coso:measurementValue` is a number.
+        `FILTER(isNumeric(?val))` is the most direct way.
+
+    *   Let's double check the "median" definition: "median of `removal_value` over the rows for that compound with process 'Granular Activated Carbon', `scale` 'Full' and `removal_type` 'Percent Removal'."
+
+    ```sparql
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+      {
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+          ?obs coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+      }
+      OPTIONAL {
+        {
+          SELECT ?substance (AVG(?midVal) AS ?medianPercentRemoval)
+          WHERE {
+            {
+              SELECT ?substance ?val ?rank ?N
+              WHERE {
+                ?rr1 a ext:RemovalResult ;
+                     ext:forSubstance ?substance ;
+                     ext:treatmentProcessName "Granular Activated Carbon" ;
+                     ext:scale "Full" ;
+                     ext:removalType "Percent Removal" ;
+                     ext:removalValue ?val ;
+                     ext:rowId ?id1 .
+                {
+                  SELECT ?substance ?id1 (COUNT(*) AS ?rank)
+                  WHERE {
+                    ?rr_ref a ext:RemovalResult ;
+                           ext:forSubstance ?substance ;
+                           ext:treatmentProcessName "Granular Activated Carbon" ;
+                           ext:scale "Full" ;
+                           ext:removalType "Percent Removal" ;
+                           ext:removalValue ?v_ref ;
+                           ext:rowId ?id_ref .
+                    ?rr_comp a ext:RemovalResult ;
+                           ext:forSubstance ?substance ;
+                           ext:treatmentProcessName "Granular Activated Carbon" ;
+                           ext:scale "Full" ;
+                           ext:removalType "Percent Removal" ;
+                           ext:removalValue ?v_comp ;
+                           ext:rowId ?id_comp .
+                    FILTER(?v_comp < ?v_ref || (?v_comp = ?v_ref && ?id_comp < ?id_ref))
+                  }
+                  GROUP BY ?substance ?id_ref # Wait, it should be GROUP BY ?substance ?id_ref
+                }
+                # Error here in previous attempt: the inner query grouped by ?id1 but the variable was ?id_ref
+                # Also, need to link the rank to the specific ?id1.
+              }
+            }
+          }
+        }
+      }
+    }
+    ```
+
+    Wait, the ranking sub-query logic is always a bit messy in SPARQL. Let's use this pattern:
+    ```sparql
+    SELECT ?substance ?val ?rank
+    WHERE {
+      ?rr1 a ext:RemovalResult ;
+           ext:forSubstance ?substance ;
+           ext:treatmentProcessName "Granular Activated Carbon" ;
+           ext:scale "Full" ;
+           ext:removalType "Percent Removal" ;
+           ext:removalValue ?val ;
+           ext:rowId ?id1 .
+      {
+        SELECT ?substance ?id_ref (COUNT(*) AS ?rank)
+        WHERE {
+          ?rr_ref a ext:RemovalResult ;
+                 ext:forSubstance ?substance ;
+                 ext:treatmentProcessName "Granular Activated Carbon" ;
+                 ext:scale "Full" ;
+                 ext:removalType "Percent Removal" ;
+                 ext:removalValue ?v_ref ;
+                 ext:rowId ?id_ref .
+          ?rr_comp a ext:RemovalResult ;
+                 ext:forSubstance ?substance ;
+                 ext:treatmentProcessName "Granular Activated Carbon" ;
+                 ext:scale "Full" ;
+                 ext:removalType "Percent Removal" ;
+                 ext:removalValue ?v_comp ;
+                 ext:rowId ?id_comp .
+          FILTER(?v_comp < ?v_ref || (?v_comp = ?v_ref && ?id_comp < ?id_ref))
+        }
+        GROUP BY ?substance ?id_ref
+      }
+      BIND(?id1 AS ?id_ref)
+    }
+    ```
+    This is much cleaner. Now add the `?N` count and the filter.
+
+    One more check on `isNumeric`. `isNumeric` is not a standard SPARQL 1.1 function. The standard way is `FILTER(datatype(?val) = xsd:decimal || datatype(?val) = xsd:integer || datatype(?val) = xsd:float)`. Or simply `FILTER(xsd:decimal(?val) = xsd:decimal(?val))`. But `isNumeric` is often supported. To be safe, let's use `FILTER(datatype(?val) != xsd:string)`. (As non-detects are strings).
+
+    Actually, the prompt says "the result's `coso:measurementValue` is a number. The other values are the strings 'non-detect' and 'non-quantified'". So `FILTER(datatype(?val) != xsd:string)` is correct.
+
+    Final Structure:
+    1. Top 5 substances (Group, Order, Limit).
+    2. For each substance:
+        a. All values, their ranks, and total count N.
+        b. Filter those where `rank` matches the median indices.
+        c. Average those values.
+
+    ```sparql
+    PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+    PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+    PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s1#>
+    PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+      {
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(datatype(?val) != xsd:string)
+          ?obs coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+      }
+      OPTIONAL {
+        {
+          SELECT ?substance (AVG(?midVal) AS ?medianPercentRemoval)
+          WHERE {
+            {
+              SELECT ?substance ?val ?rank ?N
+              WHERE {
+                ?rr1 a ext:RemovalResult ;
+                     ext:forSubstance ?substance ;
+                     ext:treatmentProcessName "Granular Activated Carbon" ;
+                     ext:scale "Full" ;
+                     ext:removalType "Percent Removal" ;
+                     ext:removalValue ?val ;
+                     ext:rowId ?id1 .
+                {
+                  SELECT ?substance ?id_ref (COUNT(*) AS ?rank)
+                  WHERE {
+                    ?rr_ref a ext:RemovalResult ;
+                           ext:forSubstance ?substance ;
+                           ext:treatmentProcessName "Granular Activated Carbon" ;
+                           ext:scale "Full" ;
+                           ext:removalType "Percent Removal" ;
+                           ext:removalValue ?v_ref ;
+                           ext:rowId ?id_ref .
+                    ?rr_comp a ext:RemovalResult ;
+                           ext:forSubstance ?substance ;
+                           ext:treatmentProcessName "Granular Activated Carbon" ;
+                           ext:scale "Full" ;
+                           ext:removalType "Percent Removal" ;
+                           ext:removalValue ?v_comp ;
+                           ext:rowId ?id_comp .
+                    FILTER(?v_comp < ?v_ref || (?v_comp = ?v_ref && ?id_comp < ?id_ref))
+                  }
+                  GROUP BY ?substance ?id_ref
+                }
+                BIND(?id1 AS ?id_ref)
+                {
+                  SELECT ?substance (COUNT(*) AS ?N)
+                  WHERE {
+                    ?rr_n a ext:RemovalResult ;
+                         ext:forSubstance ?substance ;
+                         ext:treatmentProcessName "Granular Activated Carbon" ;
+                         ext:scale "Full" ;
+                         ext:removalType "Percent Removal" ;
+                         ext:removalValue ?v_n .
+                  }
+                  GROUP BY ?substance
+                }
+              }
+            }
+            FILTER(?rank = FLOOR((?N - 1) / 2) || ?rank = CEILING((?N - 1) / 2))
+            BIND(?val AS ?midVal)
+          }
+          GROUP BY ?substance
+        }
+      }
+    }
+    ```
+    This looks syntactically solid. I will ensure no weird spaces or characters are used. The `ENCODE_FOR_URI` error is often a red herring for "something is wrong in a triple pattern". The `BIND(?id1 AS ?id_ref)` followed by the use of `?id_ref` in a sub-query result might be an issue, but it's standard SPARQL. Let's try one more thing: move the `BIND` to after the sub-query.

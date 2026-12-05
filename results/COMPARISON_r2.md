@@ -22,7 +22,7 @@ This file reports numbers only and draws no conclusions about the research quest
 - **B5 has an empty answer.** Any run without a usable answer therefore matches it. B5 is kept out of every total and shown with its execution status.
 - **A never-loaded build has no graph**, so none of the three methods can be applied to it.
 
-_Generated 2026-12-05 08:31 MST by `slm/make_comparison.py`. Method A: 15 of 15 builds. Method B: 6 of 15 builds run. Method C: Gemma 4 31B 144 of 576 runs scored (521 made); Qwen3.5-27B 137 of 576 runs scored (236 made)._
+_Generated 2026-12-05 08:43 MST by `slm/make_comparison.py`. Method A: 15 of 15 builds. Method B: 15 of 15 builds run. Method C: Gemma 4 31B 144 of 576 runs scored (572 made); Qwen3.5-27B 140 of 576 runs scored (256 made)._
 
 > **Not complete yet.** Some runs were still being made or scored when this file was generated; the line above says how many. Cells show what is there: `pending` and `–` mean not run yet, and a count like 1/2 has two seeds scored so far. Regenerate with `python slm/make_comparison.py` once the jobs listed in `PROGRESS.md` have finished.
 
@@ -88,19 +88,19 @@ Cells give the F1 of the answer (1 = the same answer set as the human build). `X
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | human (positive control) | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 8 | 0 | 0 | 8/8 | 1 |
 | 27b-r2-s1 | 1 | 1 | 1 | 1 | 1 | 1 | t/o | 1 | 8 | 0 | 0 | 7/8 | 0.88 |
-| 27b-r2-s2 | pending * | pending | pending | pending * | pending | pending | pending | pending | 6 | 2 | 0 | pending | pending |
-| 27b-r2-s3 | pending * | pending | pending | pending * | pending | pending | pending | pending | 6 | 2 | 0 | pending | pending |
+| 27b-r2-s2 | 0.93 * ‡ | 1 ‡ | 0.81 | 1 * ‡ | 1 | 1 | 1 | 1 | 6 | 2 | 0 | 6/8 | 0.97 |
+| 27b-r2-s3 | 0.93 * ‡ | 1 ‡ | 0.81 | 1 * ‡ | 1 | 1 | 1 | 1 | 6 | 2 | 0 | 6/8 | 0.97 |
 | 9b-r2-s1 | 1 | 1 | 1 | 1 | X | X | X | X | 4 | 0 | 4 | 4/8 | 0.50 |
 | 9b-r2-s3 | X | X | X | X | X | X | X | X | 0 | 0 | 8 | 0/8 | 0 |
-| 4b-r2-s1 | pending | pending | pending | pending | pending | pending | pending | pending | 8 | 0 | 0 | pending | pending |
+| 4b-r2-s1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 8 | 0 | 0 | 8/8 | 1 |
 | 4b-r2-s2 | 1 | 1 | 1 | 1 | X | X | X | X | 4 | 0 | 4 | 4/8 | 0.50 |
-| 27b-s1 | pending * | pending | pending | pending * | pending | pending | pending | pending | 6 | 2 | 0 | pending | pending |
-| 27b-s2 | pending * | X | pending | pending * | pending | pending | pending | pending | 5 | 2 | 1 | pending | pending |
-| 27b-s3 | pending * | pending | pending | pending * | pending | pending | pending | pending | 6 | 2 | 0 | pending | pending |
-| 9b-s1 | pending | pending | pending | pending | pending | pending | pending | pending | 8 | 0 | 0 | pending | pending |
+| 27b-s1 | 0.93 * ‡ | 1 ‡ | 0.81 | t/o * ‡ | 1 | t/o | 1 | 1 | 6 | 2 | 0 | 4/8 | 0.72 |
+| 27b-s2 | 0.93 * | X | 1 | t/o * | 1 | t/o | 1 | 1 | 5 | 2 | 1 | 4/8 | 0.62 |
+| 27b-s3 | 0.93 * ‡ | 1 ‡ | 0.81 | 1 * ‡ | 1 | t/o | 1 | 1 | 6 | 2 | 0 | 5/8 | 0.84 |
+| 9b-s1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 8 | 0 | 0 | 8/8 | 1 |
 | 9b-s2 | 1 | 1 | 1 | 1 | X | X | X | X | 4 | 0 | 4 | 4/8 | 0.50 |
-| 9b-s3 | pending | pending | pending | pending | pending | pending | pending | pending | 8 | 0 | 0 | pending | pending |
-| 4b-s1 | pending | pending | pending | pending | pending | pending | pending | pending | 8 | 0 | 0 | pending | pending |
+| 9b-s3 | 1 | 1 | 1 | 1 | 1 | t/o | 1 | 1 | 8 | 0 | 0 | 7/8 | 0.88 |
+| 4b-s1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 8 | 0 | 0 | 8/8 | 1 |
 | 4b-s3 | X | X | X | X | X | X | X | X | 0 | 0 | 8 | 0/8 | 0 |
 | 9b-r2-s2 | no graph to compare |  |  |  |  |  |  |  |  |  |  |  |  |
 | 4b-r2-s3 | no graph to compare |  |  |  |  |  |  |  |  |  |  |  |  |
@@ -112,7 +112,7 @@ Cells give the F1 of the answer (1 = the same answer set as the human build). `X
 | 2b-s2 | no graph to compare |  |  |  |  |  |  |  |  |  |  |  |  |
 | 2b-s3 | no graph to compare |  |  |  |  |  |  |  |  |  |  |  |  |
 
-S1, S2 and S3 ask about SAWGraph only. Their gold queries use no TDB term, so the query text is the same for every build. The one run (on a single build) has not finished yet.
+S1, S2 and S3 ask about SAWGraph only. Their gold queries use no TDB term, so the query text is the same for every build and nothing is rewritten. They were run once, on `qwen3.5-27b-r2-s3`: S1 ok, 17 rows, exact match 1; S2 ok, 1 rows, exact match 1; S3 ok, 94 rows, exact match 1. The SAWGraph part of the graph is the same file for every build, so the result is the same for all of them.
 
 **B5 apart.** The human build's answer to B5 is empty (no process qualifies for every PFAS of the well), so a query that returns no rows scores 1, and so would a query that fails or times out. The status is therefore shown next to the score. A build that cannot express B5 scores 0.
 
@@ -120,10 +120,19 @@ S1, S2 and S3 ask about SAWGraph only. Their gold queries use no TDB term, so th
 |---|---|---|---:|---:|---:|
 | human (positive control) | expressible | ok | 129.99 | 0 | 1 |
 | 27b-r2-s1 | expressible | ok | 675.54 | 0 | 1 |
+| 27b-r2-s2 | expressible | ok | 133.83 | 0 | 1 |
+| 27b-r2-s3 | expressible | ok | 134.7 | 0 | 1 |
 | 9b-r2-s1 | not expressible | no_query | – | – | 0 |
 | 9b-r2-s3 | not expressible | no_query | – | – | 0 |
+| 4b-r2-s1 | expressible | ok | 132.39 | 0 | 1 |
 | 4b-r2-s2 | not expressible | no_query | – | – | 0 |
+| 27b-s1 | expressible | ok | 488.08 | 0 | 1 |
+| 27b-s2 | expressible | ok | 263.56 | 0 | 1 |
+| 27b-s3 | expressible | timeout | 900 | – | 1 |
+| 9b-s1 | expressible | ok | 520.56 | 0 | 1 |
 | 9b-s2 | not expressible | no_query | – | – | 0 |
+| 9b-s3 | expressible | timeout | 900 | – | 1 |
+| 4b-s1 | expressible | ok | 519.39 | 0 | 1 |
 | 4b-s3 | not expressible | no_query | – | – | 0 |
 
 What each build is missing, as reported by the rewriting script:
@@ -239,7 +248,7 @@ Too hard for this answerer (†): S3, B3, B4.
 | Graph | S1 | S2 | S3 | T1 | T2 | T3 | T4 | B1 † | B2 | B3 † | B4 † | Exact runs | Mean F1 | Exact runs, questions without † |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | human (control) | 1/3 | 2/3 | 2/3 | 3/3 | 3/3 | 3/3 | 3/3 | 0/3 | 2/3 | 0/3 | 0/3 | 19/33 | 0.60 | 19/24 |
-| 27b-r2-s1 | 1/3 | 2/2 | 1/3 | 3/3 | 3/3 | 3/3 | 3/3 | 1/3 | 3/3 | 0/3 | 0/3 | 20/32 | 0.62 | 19/23 |
+| 27b-r2-s1 | 1/3 | 2/3 | 1/3 | 3/3 | 3/3 | 3/3 | 3/3 | 1/3 | 3/3 | 0/3 | 0/3 | 20/33 | 0.61 | 19/24 |
 | 27b-r2-s2 | 2/3 | 3/3 | 2/3 | 0/3 | 3/3 | 0/3 | 0/3 | 0/3 | 3/3 | 0/3 | 0/3 | 13/33 | 0.56 | 13/24 |
 | 27b-r2-s3 | 2/3 | 3/3 | 1/3 | 0/3 | 3/3 | 0/3 | 0/3 | 1/3 | 3/3 | 0/2 | 0/3 | 13/32 | 0.57 | 12/24 |
 | 9b-r2-s1 | – | – | – | – | – | – | – | – | – | – | – | – | – | – |
@@ -271,7 +280,7 @@ Too hard for this answerer (†): B1, B3, B4.
 | Graph | S1 | S2 | S3 | T1 | T2 | T3 | T4 | B1 | B2 | B3 | B4 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | human (control) | 0.33 | 0.67 | 0.67 | 1 | 1 | 1 | 1 | 0.27 | 0.67 | 0 | 0 |
-| 27b-r2-s1 | 0.33 | 1 | 0.33 | 1 | 1 | 1 | 1 | 0.33 | 1 | 0 | 0 |
+| 27b-r2-s1 | 0.33 | 0.67 | 0.33 | 1 | 1 | 1 | 1 | 0.33 | 1 | 0 | 0 |
 | 27b-r2-s2 | 0.67 | 1 | 0.67 | 0.94 | 1 | 0.85 | 0 | 0 | 1 | 0 | 0 |
 | 27b-r2-s3 | 0.67 | 1 | 0.33 | 0.94 | 1 | 0.85 | 0 | 0.33 | 1 | 0 | 0 |
 | 9b-r2-s1 | – | – | – | – | – | – | – | – | – | – | – |
@@ -294,8 +303,8 @@ The human build's answer to B5 is empty, so a run scores 1 when its query return
 | Graph | Gemma 4 31B: exact | Gemma 4 31B: query ran, no rows | Gemma 4 31B: no usable answer | Gemma 4 31B: returned rows | Qwen3.5-27B: exact | Qwen3.5-27B: query ran, no rows | Qwen3.5-27B: no usable answer | Qwen3.5-27B: returned rows |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | human (control) | 3/3 | 3 | 0 | 0 | 3/3 | 1 | 2 | 0 |
-| 27b-r2-s1 | 3/3 | 2 | 1 | 0 | 2/2 | 0 | 2 | 0 |
-| 27b-r2-s2 | 3/3 | 2 | 1 | 0 | 1/1 | 1 | 0 | 0 |
+| 27b-r2-s1 | 3/3 | 2 | 1 | 0 | 3/3 | 0 | 3 | 0 |
+| 27b-r2-s2 | 3/3 | 2 | 1 | 0 | 2/2 | 1 | 1 | 0 |
 | 27b-r2-s3 | 3/3 | 3 | 0 | 0 | 1/1 | 0 | 1 | 0 |
 | 9b-r2-s1 | – | – | – | – | – | – | – | – |
 | 9b-r2-s3 | – | – | – | – | – | – | – | – |
@@ -314,8 +323,8 @@ The human build's answer to B5 is empty, so a run scores 1 when its query return
 
 | Answerer | Runs made (of expected) | Final query parses | Used 1 attempt | 2 attempts | 3 attempts | Runs executed and scored | Executed ok | Timeout (900 s) | Error | No query | Columns not usable | Median output tokens per run |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Gemma 4 31B | 521/576 | 455 | 428 | 22 | 71 | 144 | 121 | 7 | 0 | 16 | 0 | 3512 |
-| Qwen3.5-27B | 236/576 | 210 | 174 | 24 | 38 | 137 | 109 | 8 | 0 | 20 | 0 | 8579 |
+| Gemma 4 31B | 572/576 | 489 | 462 | 22 | 88 | 144 | 121 | 7 | 0 | 16 | 0 | 3551 |
+| Qwen3.5-27B | 256/576 | 226 | 186 | 26 | 44 | 140 | 109 | 11 | 0 | 20 | 0 | 8626 |
 
 ## B and C side by side
 
@@ -325,19 +334,19 @@ The eight questions that both methods score per build (T1 to T4, B1 to B4). B is
 |---|---:|---:|---:|---:|---:|---:|
 | human (control) | 8/8 | 1 | 15/24 | 0.65 | 14/24 | 0.62 |
 | 27b-r2-s1 | 7/8 | 0.88 | 17/24 | 0.76 | 16/24 | 0.67 |
-| 27b-r2-s2 | pending | pending | 7/24 | 0.57 | 6/24 | 0.47 |
-| 27b-r2-s3 | pending | pending | 7/24 | 0.54 | 7/23 | 0.54 |
+| 27b-r2-s2 | 6/8 | 0.97 | 7/24 | 0.57 | 6/24 | 0.47 |
+| 27b-r2-s3 | 6/8 | 0.97 | 7/24 | 0.54 | 7/23 | 0.54 |
 | 9b-r2-s1 | 4/8 | 0.50 | – | – | – | – |
 | 9b-r2-s3 | 0/8 | 0 | – | – | – | – |
-| 4b-r2-s1 | pending | pending | – | – | – | – |
+| 4b-r2-s1 | 8/8 | 1 | – | – | – | – |
 | 4b-r2-s2 | 4/8 | 0.50 | – | – | – | – |
-| 27b-s1 | pending | pending | – | – | – | – |
-| 27b-s2 | pending | pending | – | – | – | – |
-| 27b-s3 | pending | pending | – | – | – | – |
-| 9b-s1 | pending | pending | – | – | – | – |
+| 27b-s1 | 4/8 | 0.72 | – | – | – | – |
+| 27b-s2 | 4/8 | 0.62 | – | – | – | – |
+| 27b-s3 | 5/8 | 0.84 | – | – | – | – |
+| 9b-s1 | 8/8 | 1 | – | – | – | – |
 | 9b-s2 | 4/8 | 0.50 | – | – | – | – |
-| 9b-s3 | pending | pending | – | – | – | – |
-| 4b-s1 | pending | pending | – | – | – | – |
+| 9b-s3 | 7/8 | 0.88 | – | – | – | – |
+| 4b-s1 | 8/8 | 1 | – | – | – | – |
 | 4b-s3 | 0/8 | 0 | – | – | – | – |
 
 Per question: B exact match (1, 0, or X for not expressible) · Gemma seeds exact · Qwen answerer seeds exact.
@@ -346,19 +355,19 @@ Per question: B exact match (1, 0, or X for not expressible) · Gemma seeds exac
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | human (control) | 1 · 3/3 · 3/3 | 1 · 3/3 · 3/3 | 1 · 3/3 · 3/3 | 1 · 3/3 · 3/3 | 1 · 1/3 · 0/3 | 1 · 2/3 · 2/3 | 1 · 0/3 · 0/3 | 1 · 0/3 · 0/3 |
 | 27b-r2-s1 | 1 · 3/3 · 3/3 | 1 · 3/3 · 3/3 | 1 · 3/3 · 3/3 | 1 · 3/3 · 3/3 | 1 · 2/3 · 1/3 | 1 · 3/3 · 3/3 | 0 · 0/3 · 0/3 | 1 · 0/3 · 0/3 |
-| 27b-r2-s2 | … · 0/3 · 0/3 | … · 3/3 · 3/3 | … · 0/3 · 0/3 | … · 0/3 · 0/3 | … · 2/3 · 0/3 | … · 2/3 · 3/3 | … · 0/3 · 0/3 | … · 0/3 · 0/3 |
-| 27b-r2-s3 | … · 0/3 · 0/3 | … · 3/3 · 3/3 | … · 0/3 · 0/3 | … · 0/3 · 0/3 | … · 2/3 · 1/3 | … · 2/3 · 3/3 | … · 0/3 · 0/2 | … · 0/3 · 0/3 |
+| 27b-r2-s2 | 0 · 0/3 · 0/3 | 1 · 3/3 · 3/3 | 0 · 0/3 · 0/3 | 1 · 0/3 · 0/3 | 1 · 2/3 · 0/3 | 1 · 2/3 · 3/3 | 1 · 0/3 · 0/3 | 1 · 0/3 · 0/3 |
+| 27b-r2-s3 | 0 · 0/3 · 0/3 | 1 · 3/3 · 3/3 | 0 · 0/3 · 0/3 | 1 · 0/3 · 0/3 | 1 · 2/3 · 1/3 | 1 · 2/3 · 3/3 | 1 · 0/3 · 0/2 | 1 · 0/3 · 0/3 |
 | 9b-r2-s1 | 1 · – · – | 1 · – · – | 1 · – · – | 1 · – · – | X · – · – | X · – · – | X · – · – | X · – · – |
 | 9b-r2-s3 | X · – · – | X · – · – | X · – · – | X · – · – | X · – · – | X · – · – | X · – · – | X · – · – |
-| 4b-r2-s1 | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – |
+| 4b-r2-s1 | 1 · – · – | 1 · – · – | 1 · – · – | 1 · – · – | 1 · – · – | 1 · – · – | 1 · – · – | 1 · – · – |
 | 4b-r2-s2 | 1 · – · – | 1 · – · – | 1 · – · – | 1 · – · – | X · – · – | X · – · – | X · – · – | X · – · – |
-| 27b-s1 | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – |
-| 27b-s2 | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – |
-| 27b-s3 | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – |
-| 9b-s1 | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – |
+| 27b-s1 | 0 · – · – | 1 · – · – | 0 · – · – | 0 · – · – | 1 · – · – | 0 · – · – | 1 · – · – | 1 · – · – |
+| 27b-s2 | 0 · – · – | X · – · – | 1 · – · – | 0 · – · – | 1 · – · – | 0 · – · – | 1 · – · – | 1 · – · – |
+| 27b-s3 | 0 · – · – | 1 · – · – | 0 · – · – | 1 · – · – | 1 · – · – | 0 · – · – | 1 · – · – | 1 · – · – |
+| 9b-s1 | 1 · – · – | 1 · – · – | 1 · – · – | 1 · – · – | 1 · – · – | 1 · – · – | 1 · – · – | 1 · – · – |
 | 9b-s2 | 1 · – · – | 1 · – · – | 1 · – · – | 1 · – · – | X · – · – | X · – · – | X · – · – | X · – · – |
-| 9b-s3 | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – |
-| 4b-s1 | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – | … · – · – |
+| 9b-s3 | 1 · – · – | 1 · – · – | 1 · – · – | 1 · – · – | 1 · – · – | 0 · – · – | 1 · – · – | 1 · – · – |
+| 4b-s1 | 1 · – · – | 1 · – · – | 1 · – · – | 1 · – · – | 1 · – · – | 1 · – · – | 1 · – · – | 1 · – · – |
 | 4b-s3 | X · – · – | X · – · – | X · – · – | X · – · – | X · – · – | X · – · – | X · – · – | X · – · – |
 
 ## The two answerers on the 27B builds
@@ -368,7 +377,7 @@ The second answerer is the model that made the 27B builds. Eleven questions (B5 
 | Graph | Gemma: exact runs | Gemma: mean F1 | Qwen answerer: exact runs | Qwen answerer: mean F1 | S1 | S2 | S3 | T1 | T2 | T3 | T4 | B1 | B2 | B3 | B4 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | human (control) | 21/33 | 0.65 | 19/33 | 0.60 | 3/3 · 1/3 | 3/3 · 2/3 | 0/3 · 2/3 | 3/3 · 3/3 | 3/3 · 3/3 | 3/3 · 3/3 | 3/3 · 3/3 | 1/3 · 0/3 | 2/3 · 2/3 | 0/3 · 0/3 | 0/3 · 0/3 |
-| 27b-r2-s1 | 22/33 | 0.70 | 20/32 | 0.62 | 2/3 · 1/3 | 3/3 · 2/2 | 0/3 · 1/3 | 3/3 · 3/3 | 3/3 · 3/3 | 3/3 · 3/3 | 3/3 · 3/3 | 2/3 · 1/3 | 3/3 · 3/3 | 0/3 · 0/3 | 0/3 · 0/3 |
+| 27b-r2-s1 | 22/33 | 0.70 | 20/33 | 0.61 | 2/3 · 1/3 | 3/3 · 2/3 | 0/3 · 1/3 | 3/3 · 3/3 | 3/3 · 3/3 | 3/3 · 3/3 | 3/3 · 3/3 | 2/3 · 1/3 | 3/3 · 3/3 | 0/3 · 0/3 | 0/3 · 0/3 |
 | 27b-r2-s2 | 12/33 | 0.56 | 13/33 | 0.56 | 2/3 · 2/3 | 3/3 · 3/3 | 0/3 · 2/3 | 0/3 · 0/3 | 3/3 · 3/3 | 0/3 · 0/3 | 0/3 · 0/3 | 2/3 · 0/3 | 2/3 · 3/3 | 0/3 · 0/3 | 0/3 · 0/3 |
 | 27b-r2-s3 | 11/33 | 0.51 | 13/32 | 0.57 | 2/3 · 2/3 | 2/3 · 3/3 | 0/3 · 1/3 | 0/3 · 0/3 | 3/3 · 3/3 | 0/3 · 0/3 | 0/3 · 0/3 | 2/3 · 1/3 | 2/3 · 3/3 | 0/3 · 0/2 | 0/3 · 0/3 |
 | 27b-s1 | – | – | – | – | – · – | – · – | – · – | – · – | – · – | – · – | – · – | – · – | – · – | – · – | – · – |

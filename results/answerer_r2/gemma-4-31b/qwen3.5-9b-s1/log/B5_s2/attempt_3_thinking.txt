@@ -1,0 +1,608 @@
+*   Target: `?processName` of treatment processes.
+    *   Condition 1: Private drinking-water well with the most distinct PFAS detected.
+    *   Condition 2: Treatment process must have a full-scale study reporting $\ge 90\%$ removal for *each* of those detected PFAS.
+    *   SAWGraph Side:
+        *   Private drinking-water well: `coso:ofFeatureType me_egad:featureType.PWSW`.
+        *   Detected: `coso:measurementValue` is a number.
+        *   Distinct PFAS: `coso:ofDSSToxSubstance`.
+    *   TDB Side:
+        *   Full-scale: `ext:scale "Full"`.
+        *   $\ge 90\%$ removal: `ext:removalValue >= 90` AND `ext:removalType "Percent Removal"`.
+        *   Substance link: `ext:forSubstance`.
+        *   Process link: `ext:hasTreatmentProcess`.
+        *   Process name: `ext:treatmentProcessName`.
+
+    *   The user reported "error at 21:1: expected ENCODE_FOR_URI" and previously "error at 22:32: expected ENCODE_FOR_URI".
+    *   Looking at the previous queries, the logic is nested using `SELECT` inside `WHERE`.
+    *   Wait, `ENCODE_FOR_URI` usually indicates a syntax error where the parser expects a URI or a blank node but finds something else.
+    *   Looking at the second query:
+        ```sparql
+        {
+          SELECT (MAX(?cnt) AS ?maxCnt)
+          WHERE {
+            SELECT ?w (COUNT(DISTINCT ?s) AS ?cnt)
+            WHERE { ... }
+            GROUP BY ?w
+          }
+        }
+        ```
+        This is a nested subquery. In SPARQL, you cannot simply put a `SELECT` inside a `WHERE` block without it being a subquery. However, a subquery *must* be enclosed in curly braces `{ SELECT ... WHERE { ... } }`.
+    *   Actually, the error "expected ENCODE_FOR_URI" often occurs in some parsers when they encounter curly braces or keywords in a place where they expect a subject, predicate, or object.
+    *   Let's check the subquery syntax.
+        `{ SELECT (MAX(?cnt) AS ?maxCnt) WHERE { SELECT ?w (COUNT(DISTINCT ?s) AS ?cnt) WHERE { ... } GROUP BY ?w } }`
+        The inner subquery is `SELECT ?w (COUNT(DISTINCT ?s) AS ?cnt) WHERE { ... } GROUP BY ?w`.
+        The outer subquery is `SELECT (MAX(?cnt) AS ?maxCnt) WHERE { <inner subquery> }`.
+        This structure is generally valid SPARQL 1.1.
+
+    *   Wait, let's look at the variables. Is there any potential naming conflict or keyword usage?
+    *   `?w`, `?s`, `?r`, `?v`, `?maxCnt`, `?wellPFASCount`.
+    *   The parser error "expected ENCODE_FOR_URI" is quite cryptic. Let's try to avoid deep nesting or complex subqueries if possible, or ensure they are perfectly formatted.
+    *   Maybe the parser dislikes the `(MAX(?cnt) AS ?maxCnt)` without a `WHERE` block in the inner-most part? No, the inner-most part has a `WHERE`.
+
+    *   Let's try to rewrite the query to be flatter or use a different approach for finding the max.
+    *   Instead of:
+        `{ SELECT (MAX(?cnt) AS ?maxCnt) WHERE { SELECT ?w (COUNT(DISTINCT ?s) AS ?cnt) WHERE { ... } GROUP BY ?w } }`
+    *   Maybe the parser is struggling with the `SELECT` in the `WHERE` clause if it's not the very first thing in the block?
+
+    *   Let's try to use a single block for the "well with most PFAS" part and another for the removal.
+
+    *   Step A: Find wells and their PFAS counts.
+    *   Step B: Filter those wells that have the maximum count.
+    *   Step C: Find processes that remove all those PFAS.
+
+    *   Let's try to use a `BIND` or a simpler structure.
+
+    *   Actually, the most robust way to find the "max" is:
+        ```sparql
+        {
+          SELECT ?well (COUNT(DISTINCT ?s) AS ?count)
+          WHERE {
+             # ... logic ...
+          }
+          GROUP BY ?well
+        }
+        FILTER NOT EXISTS {
+           SELECT ?well2
+           WHERE {
+              # ... logic to find a well with a higher count ...
+           }
+        }
+        ```
+
+    *   Let's refine the logic:
+        1.  Get wells, their detected PFAS, and the total count per well.
+        2.  Ensure it's the well(s) with the highest count.
+        3.  For those wells, find processes that cover all substances in the set.
+
+    *   Let's try to avoid the `(MAX(?cnt) AS ?maxCnt)` pattern if it's causing issues.
+
+    *   Well with most PFAS:
+        ```sparql
+        {
+          SELECT ?well (COUNT(DISTINCT ?substance) AS ?wellCount)
+          WHERE {
+            ?well coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs (coso:observedAtPoint|coso:observedAtSamplePoint) ?well ;
+                 coso:ofDSSToxSubstance ?substance ;
+                 coso:hasResult ?res .
+            ?res coso:measurementValue ?val .
+            FILTER(isNumber(?val))
+          }
+          GROUP BY ?well
+        }
+        ```
+    *   Filtering for Max:
+        ```sparql
+        FILTER NOT EXISTS {
+          SELECT ?otherWell
+          WHERE {
+            ?otherWell coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs2 (coso:observedAtPoint|coso:observedAtSamplePoint) ?otherWell ;
+                   coso:ofDSSToxSubstance ?s2 ;
+                   coso:hasResult ?r2 .
+            ?r2 coso:measurementValue ?v2 .
+            FILTER(isNumber(?v2))
+          }
+          GROUP BY ?otherWell
+          HAVING (COUNT(DISTINCT ?s2) > ?wellCount)
+        }
+        ```
+    *   Then find the process:
+        ```sparql
+        # Get substances for THIS well
+        ?obs (coso:observedAtPoint|coso:observedAtSamplePoint) ?well ;
+             coso:ofDSSToxSubstance ?substance ;
+             coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumber(?val))
+
+        # Process that removes THIS substance
+        ?rem ext:forSubstance ?substance ;
+             ext:hasTreatmentProcess ?process ;
+             ext:scale "Full" ;
+             ext:removalType "Percent Removal" ;
+             ext:removalValue ?remVal .
+        FILTER(?remVal >= 90)
+        ```
+    *   And check if the process removes all substances for that well:
+        ```sparql
+        # Group by well and process, then check count
+        GROUP BY ?well ?process
+        HAVING (COUNT(DISTINCT ?substance) = ?wellCount)
+        ```
+
+    *   Wait, the structure needs to be a `SELECT` query.
+    *   Since we need `?processName`, we'll put the grouping in a subquery.
+
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      {
+        SELECT ?process
+        WHERE {
+          {
+            # Subquery to find the well(s) with the most PFAS and their counts
+            SELECT ?well (COUNT(DISTINCT ?substance) AS ?wellCount)
+            WHERE {
+              ?well coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs (coso:observedAtPoint|coso:observedAtSamplePoint) ?well ;
+                   coso:ofDSSToxSubstance ?substance ;
+                   coso:hasResult ?res .
+              ?res coso:measurementValue ?val .
+              FILTER(isNumber(?val))
+            }
+            GROUP BY ?well
+          }
+          # Keep only the well(s) with the maximum count
+          FILTER NOT EXISTS {
+            SELECT ?otherWell
+            WHERE {
+              ?otherWell coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs2 (coso:observedAtPoint|coso:observedAtSamplePoint) ?otherWell ;
+                       coso:ofDSSToxSubstance ?s2 ;
+                       coso:hasResult ?r2 .
+              ?r2 coso:measurementValue ?v2 .
+              FILTER(isNumber(?v2))
+            }
+            GROUP BY ?otherWell
+            HAVING (COUNT(DISTINCT ?s2) > ?wellCount)
+          }
+
+          # For the target well(s), find processes removing all detected substances
+          ?obs (coso:observedAtPoint|coso:observedAtSamplePoint) ?well ;
+               coso:ofDSSToxSubstance ?s ;
+               coso:hasResult ?res2 .
+          ?res2 coso:measurementValue ?val2 .
+          FILTER(isNumber(?val2))
+
+          ?rem ext:forSubstance ?s ;
+               ext:hasTreatmentProcess ?process ;
+               ext:scale "Full" ;
+               ext:removalType "Percent Removal" ;
+               ext:removalValue ?remVal .
+          FILTER(?remVal >= 90)
+        }
+        GROUP BY ?process
+        # We need a way to ensure it removes substances for AT LEAST ONE of the top wells,
+        # and for that well, it removes ALL of them.
+        # The current grouping is just by ?process.
+        # Let's refine the GROUP BY to ?well and ?process.
+      }
+      ?process ext:treatmentProcessName ?processName .
+    }
+    ```
+
+    Let's fix the `GROUP BY` logic.
+    If we have multiple top wells, the question says "the answer covers each of them".
+    This means if Process A removes all PFAS for Well 1, and Process B removes all PFAS for Well 2, both A and B should be returned.
+
+    Refined Structure:
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      {
+        SELECT ?process
+        WHERE {
+          # Find wells and their counts
+          {
+            SELECT ?well (COUNT(DISTINCT ?s) AS ?wellCount)
+            WHERE {
+              ?well coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs (coso:observedAtPoint|coso:observedAtSamplePoint) ?well ;
+                   coso:ofDSSToxSubstance ?s ;
+                   coso:hasResult ?r .
+              ?r coso:measurementValue ?v .
+              FILTER(isNumber(?v))
+            }
+            GROUP BY ?well
+          }
+          # Max filter
+          FILTER NOT EXISTS {
+            SELECT ?otherWell
+            WHERE {
+              ?otherWell coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs2 (coso:observedAtPoint|coso:observedAtSamplePoint) ?otherWell ;
+                       coso:ofDSSToxSubstance ?s2 ;
+                       coso:hasResult ?r2 .
+              ?r2 coso:measurementValue ?v2 .
+              FILTER(isNumber(?v2))
+            }
+            GROUP BY ?otherWell
+            HAVING (COUNT(DISTINCT ?s2) > ?wellCount)
+          }
+          # Process check
+          ?obs (coso:observedAtPoint|coso:observedAtSamplePoint) ?well ;
+               coso:ofDSSToxSubstance ?s_detected ;
+               coso:hasResult ?r_detected .
+          ?r_detected coso:measurementValue ?v_detected .
+          FILTER(isNumber(?v_detected))
+
+          ?rem ext:forSubstance ?s_detected ;
+               ext:hasTreatmentProcess ?process ;
+               ext:scale "Full" ;
+               ext:removalType "Percent Removal" ;
+               ext:removalValue ?remVal .
+          FILTER(?remVal >= 90)
+        }
+        GROUP BY ?well ?process
+        HAVING (COUNT(DISTINCT ?s_detected) = ?wellCount)
+      }
+      ?process ext:treatmentProcessName ?processName .
+    }
+    ```
+    Wait, the `GROUP BY ?well ?process` is inside the `SELECT ?process` block.
+    Actually, it should be:
+    ```sparql
+    SELECT ?process
+    WHERE {
+       # ... logic ...
+    }
+    GROUP BY ?well ?process
+    HAVING (...)
+    ```
+    But `?well` is not in the `SELECT` clause of the subquery. This is usually fine in SPARQL 1.1, but some parsers are strict. I'll put `?well` in the select just in case, then the outer query will only use `?process`.
+
+    Let's try to keep it as simple as possible to avoid the `ENCODE_FOR_URI` error.
+    The error `ENCODE_FOR_URI` often happens if a parser sees something like `?wellCoun` (missing a character) or if there is an illegal character.
+    Let's look at the previous query's line 21: `FILTER(?wellPFASCount = ?maxCnt)`.
+    And line 22: ` { SELECT ?well ?process (COUNT(DISTINCT ?s) AS ?removedCount)`.
+    Wait! In the previous query, I had a subquery *inside* the `WHERE` block but it wasn't the only thing in that block.
+    Example:
+    ```sparql
+    WHERE {
+      { SELECT ... }
+      { SELECT ... }
+      FILTER(...)
+      { SELECT ... }
+    }
+    ```
+    In some SPARQL implementations, a subquery must be the *first* thing in the `WHERE` clause or strictly separated. Actually, the spec says a subquery is just a group.
+    However, let's try to avoid using too many nested `SELECT`s.
+
+    Let's use one subquery to get the target wells and their counts, and then do the rest in the main body.
+
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      {
+        SELECT ?well ?wellCount
+        WHERE {
+          {
+            SELECT ?well (COUNT(DISTINCT ?s) AS ?wellCount)
+            WHERE {
+              ?well coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs (coso:observedAtPoint|coso:observedAtSamplePoint) ?well ;
+                   coso:ofDSSToxSubstance ?s ;
+                   coso:hasResult ?r .
+              ?r coso:measurementValue ?v .
+              FILTER(isNumber(?v))
+            }
+            GROUP BY ?well
+          }
+          FILTER NOT EXISTS {
+            SELECT ?otherWell
+            WHERE {
+              ?otherWell coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs2 (coso:observedAtPoint|coso:observedAtSamplePoint) ?otherWell ;
+                       coso:ofDSSToxSubstance ?s2 ;
+                       coso:hasResult ?r2 .
+              ?r2 coso:measurementValue ?v2 .
+              FILTER(isNumber(?v2))
+            }
+            GROUP BY ?otherWell
+            HAVING (COUNT(DISTINCT ?s2) > ?wellCount)
+          }
+        }
+      }
+
+      # Now we have ?well and ?wellCount
+      # Find processes that remove all PFAS at this well
+      {
+        SELECT ?well ?process
+        WHERE {
+          ?obs (coso:observedAtPoint|coso:observedAtSamplePoint) ?well ;
+               coso:ofDSSToxSubstance ?s_det ;
+               coso:hasResult ?r_det .
+          ?r_det coso:measurementValue ?v_det .
+          FILTER(isNumber(?v_det))
+
+          ?rem ext:forSubstance ?s_det ;
+               ext:hasTreatmentProcess ?process ;
+               ext:scale "Full" ;
+               ext:removalType "Percent Removal" ;
+               ext:removalValue ?remVal .
+          FILTER(?remVal >= 90)
+        }
+        GROUP BY ?well ?process
+      }
+      # This is the tricky part: we need to ensure the count of removed PFAS equals ?wellCount
+      # Since we can't use HAVING in the outer block for ?wellCount (which is from a subquery),
+      # we need to move the count check into the subquery.
+    }
+    ```
+
+    Let's try again. The most reliable way:
+    1. Subquery 1: Finds wells with the max number of distinct detected PFAS.
+    2. Subquery 2: For those wells, finds processes that cover all their detected PFAS.
+    3. Final: Get process name.
+
+    Wait, the error `expected ENCODE_FOR_URI` might be because of the way the `(COUNT(...) AS ?var)` is handled or the `FILTER NOT EXISTS`. Let's use a very standard SPARQL 1.1 approach.
+
+    ```sparql
+    PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+    PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+    PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s1#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+    SELECT DISTINCT ?processName
+    WHERE {
+      # Step 1: Find the well(s) with the maximum number of distinct PFAS
+      {
+        SELECT ?well ?wellCount
+        WHERE {
+          {
+            SELECT ?well (COUNT(DISTINCT ?s) AS ?wellCount)
+            WHERE {
+              ?well coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs (coso:observedAtPoint|coso:observedAtSamplePoint) ?well ;
+                   coso:ofDSSToxSubstance ?s ;
+                   coso:hasResult ?r .
+              ?r coso:measurementValue ?v .
+              FILTER(isNumber(?v))
+            }
+            GROUP BY ?well
+          }
+          FILTER NOT EXISTS {
+            SELECT ?otherWell
+            WHERE {
+              ?otherWell coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs2 (coso:observedAtPoint|coso:observedAtSamplePoint) ?otherWell ;
+                       coso:ofDSSToxSubstance ?s2 ;
+                       coso:hasResult ?r2 .
+              ?r2 coso:measurementValue ?v2 .
+              FILTER(isNumber(?v2))
+            }
+            GROUP BY ?otherWell
+            HAVING (COUNT(DISTINCT ?s2) > ?wellCount)
+          }
+        }
+      }
+
+      # Step 2: Find processes that remove all PFAS for that specific well
+      {
+        SELECT ?well ?process
+        WHERE {
+          ?obs (coso:observedAtPoint|coso:observedAtSamplePoint) ?well ;
+               coso:ofDSSToxSubstance ?s_det ;
+               coso:hasResult ?r_det .
+          ?r_det coso:measurementValue ?v_det .
+          FILTER(isNumber(?v_det))
+
+          ?rem ext:forSubstance ?s_det ;
+               ext:hasTreatmentProcess ?process ;
+               ext:scale "Full" ;
+               ext:removalType "Percent Removal" ;
+               ext:removalValue ?remVal .
+          FILTER(?remVal >= 90)
+        }
+        GROUP BY ?well ?process
+        # To use ?wellCount here, we have to join it.
+        # But HAVING can't see variables from outside the subquery.
+        # So we must move ?wellCount into the subquery's WHERE.
+      }
+      # This is the problem. Let's move the count check inside.
+    }
+    ```
+
+    Let's try this:
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      # Find processes and wells that meet the removal criteria
+      {
+        SELECT ?process
+        WHERE {
+          # Identify the well with the max PFAS and its count
+          {
+            SELECT ?well (COUNT(DISTINCT ?s) AS ?wellCount)
+            WHERE {
+              ?well coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs (coso:observedAtPoint|coso:observedAtSamplePoint) ?well ;
+                   coso:ofDSSToxSubstance ?s ;
+                   coso:hasResult ?r .
+              ?r coso:measurementValue ?v .
+              FILTER(isNumber(?v))
+            }
+            GROUP BY ?well
+          }
+          # Ensure this well is one of the top wells
+          FILTER NOT EXISTS {
+            SELECT ?otherWell
+            WHERE {
+              ?otherWell coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs2 (coso:observedAtPoint|coso:observedAtSamplePoint) ?otherWell ;
+                       coso:ofDSSToxSubstance ?s2 ;
+                       coso:hasResult ?r2 .
+              ?r2 coso:measurementValue ?v2 .
+              FILTER(isNumber(?v2))
+            }
+            GROUP BY ?otherWell
+            HAVING (COUNT(DISTINCT ?s2) > ?wellCount)
+          }
+          # For this well, find processes that remove all its PFAS
+          # Use a subquery to count how many of the well's PFAS are removed by the process
+          {
+            SELECT ?well ?process (COUNT(DISTINCT ?s_rem) AS ?remCount)
+            WHERE {
+              ?obs (coso:observedAtPoint|coso:observedAtSamplePoint) ?well ;
+                   coso:ofDSSToxSubstance ?s_rem ;
+                   coso:hasResult ?r_rem .
+              ?r_rem coso:measurementValue ?v_rem .
+              FILTER(isNumber(?v_rem))
+
+              ?rem ext:forSubstance ?s_rem ;
+                   ext:hasTreatmentProcess ?process ;
+                   ext:scale "Full" ;
+                   ext:removalType "Percent Removal" ;
+                   ext:removalValue ?remVal .
+              FILTER(?remVal >= 90)
+            }
+            GROUP BY ?well ?process
+          }
+          FILTER(?remCount = ?wellCount)
+        }
+      }
+      ?process ext:treatmentProcessName ?processName .
+    }
+    ```
+
+    Wait, looking at the `ENCODE_FOR_URI` error again... could it be the `(coso:observedAtPoint|coso:observedAtSamplePoint)` property path? Some older or stricter parsers might struggle with that, though it's standard SPARQL 1.1.
+    Let's try to replace the property path with a `UNION` just in case.
+    Instead of `?obs (coso:observedAtPoint|coso:observedAtSamplePoint) ?well`, use:
+    `{ ?obs coso:observedAtPoint ?well } UNION { ?obs coso:observedAtSamplePoint ?well }`.
+
+    Also, let's avoid too many nested `SELECT`s. Let's use a `SELECT` to get the max count, and then use that in a `FILTER`.
+
+    Revised attempt:
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      # 1. Get the maximum count of distinct PFAS at any private well
+      {
+        SELECT (MAX(?cnt) AS ?maxCnt)
+        WHERE {
+          SELECT ?well (COUNT(DISTINCT ?s) AS ?cnt)
+          WHERE {
+            ?well coso:ofFeatureType me_egad:featureType.PWSW .
+            { ?obs coso:observedAtPoint ?well } UNION { ?obs coso:observedAtSamplePoint ?well }
+            ?obs coso:ofDSSToxSubstance ?s ;
+                 coso:hasResult ?r .
+            ?r coso:measurementValue ?v .
+            FILTER(isNumber(?v))
+          }
+          GROUP BY ?well
+        }
+      }
+
+      # 2. Find wells that have this max count and the list of their PFAS
+      # 3. Find processes that remove all these PFAS
+      {
+        SELECT ?process
+        WHERE {
+          # Find a well with the max count
+          {
+            SELECT ?well (COUNT(DISTINCT ?s) AS ?wellCount)
+            WHERE {
+              ?well coso:ofFeatureType me_egad:featureType.PWSW .
+              { ?obs coso:observedAtPoint ?well } UNION { ?obs coso:observedAtSamplePoint ?well }
+              ?obs coso:ofDSSToxSubstance ?s ;
+                   coso:hasResult ?r .
+              ?r coso:measurementValue ?v .
+              FILTER(isNumber(?v))
+            }
+            GROUP BY ?well
+          }
+          FILTER(?wellCount = ?maxCnt)
+
+          # Find processes that remove a substance detected at this well
+          { ?obs coso:observedAtPoint ?well } UNION { ?obs coso:observedAtSamplePoint ?well }
+          ?obs coso:ofDSSToxSubstance ?s_det ;
+               coso:hasResult ?r_det .
+          ?r_det coso:measurementValue ?v_det .
+          FILTER(isNumber(?v_det))
+
+          ?rem ext:forSubstance ?s_det ;
+               ext:hasTreatmentProcess ?process ;
+               ext:scale "Full" ;
+               ext:removalType "Percent Removal" ;
+               ext:removalValue ?remVal .
+          FILTER(?remVal >= 90)
+        }
+        GROUP BY ?well ?process
+        # Use the ?wellCount from the outer context? No, ?wellCount is inside the subquery.
+        # We need to be careful. Let's move ?wellCount into the SELECT.
+      }
+    }
+    ```
+    Actually, if I put `?wellCount` in the `SELECT` of the subquery, it's available to the `HAVING` clause.
+
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      {
+        SELECT (MAX(?cnt) AS ?maxCnt)
+        WHERE {
+          SELECT ?w (COUNT(DISTINCT ?s) AS ?cnt)
+          WHERE {
+            ?w coso:ofFeatureType me_egad:featureType.PWSW .
+            { ?obs coso:observedAtPoint ?w } UNION { ?obs coso:observedAtSamplePoint ?w }
+            ?obs coso:ofDSSToxSubstance ?s ;
+                 coso:hasResult ?r .
+            ?r coso:measurementValue ?v .
+            FILTER(isNumber(?v))
+          }
+          GROUP BY ?w
+        }
+      }
+      {
+        SELECT ?process
+        WHERE {
+          {
+            SELECT ?well (COUNT(DISTINCT ?s) AS ?wellCount)
+            WHERE {
+              ?well coso:ofFeatureType me_egad:featureType.PWSW .
+              { ?obs coso:observedAtPoint ?well } UNION { ?obs coso:observedAtSamplePoint ?well }
+              ?obs coso:ofDSSToxSubstance ?s ;
+                   coso:hasResult ?r .
+              ?r coso:measurementValue ?v .
+              FILTER(isNumber(?v))
+            }
+            GROUP BY ?well
+          }
+          FILTER(?wellCount = ?maxCnt)
+
+          { ?obs coso:observedAtPoint ?well } UNION { ?obs coso:observedAtSamplePoint ?well }
+          ?obs coso:ofDSSToxSubstance ?s_det ;
+               coso:hasResult ?r_det .
+          ?r_det coso:measurementValue ?v_det .
+          FILTER(isNumber(?v_det))
+
+          ?rem ext:forSubstance ?s_det ;
+               ext:hasTreatmentProcess ?process ;
+               ext:scale "Full" ;
+               ext:removalType "Percent Removal" ;
+               ext:removalValue ?remVal .
+          FILTER(?remVal >= 90)
+        }
+        GROUP BY ?well ?process ?wellCount
+        HAVING (COUNT(DISTINCT ?s_det) = ?wellCount)
+      }
+      ?process ext:treatmentProcessName ?processName .
+    }
+    ```
+    Final check:
+    - `?maxCnt` is found.
+    - `?well` with `?wellCount == ?maxCnt` is found.
+    - For that `?well`, `?process` is found if it removes all `?s_det`.
+    - `?processName` is retrieved.

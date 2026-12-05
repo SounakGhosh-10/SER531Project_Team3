@@ -1,0 +1,138 @@
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s2/data#>
+
+SELECT ?substance ?medianPercentRemoval
+WHERE {
+  # Subquery 1: Identify the top 5 PFAS detected most often in private drinking-water wells
+  {
+    SELECT ?substance
+    WHERE {
+      ?obs coso:observedAtSamplePoint ?samplePoint .
+      ?samplePoint me_egad:samplePointType me_egad:featureType.PWSW .
+      ?obs coso:hasResult ?result .
+      ?result coso:measurementValue ?value .
+      FILTER (BOUND(?value) && isNumeric(?value))
+      ?obs coso:ofDSSToxSubstance ?substance .
+    }
+    GROUP BY ?substance
+    ORDER BY DESC(COUNT(?result))
+    LIMIT 5
+  }
+  
+  # Subquery 2: Calculate median percent removal for each of the top 5 substances
+  {
+    SELECT ?substance (AVG(?medianVal) AS ?medianPercentRemoval)
+    WHERE {
+      # Get all removal values for the substance
+      ?study ext:hasContaminantForm ?contForm .
+      ?contForm ext:hasSubstance ?substance .
+      ?study ext:treatmentProcess "Granular Activated Carbon" .
+      ?study ext:scale "Full" .
+      ?study ext:removalType "Percent Removal" .
+      ?study ext:removalValue ?val .
+      
+      # Calculate median using standard SPARQL 1.1 "Count Less Than" logic
+      # 1. Count total values (N)
+      {
+        SELECT ?substance (COUNT(?val) AS ?N)
+        WHERE {
+          ?study2 ext:hasContaminantForm ?contForm2 .
+          ?contForm2 ext:hasSubstance ?substance .
+          ?study2 ext:treatmentProcess "Granular Activated Carbon" .
+          ?study2 ext:scale "Full" .
+          ?study2 ext:removalType "Percent Removal" .
+          ?study2 ext:removalValue ?val2 .
+        }
+        GROUP BY ?substance
+      }
+      
+      # 2. Find the value at rank ceil(N/2) and floor((N+1)/2)
+      # We need the value v such that count(x <= v) >= (N+1)/2 and count(x < v) < (N+1)/2
+      # For even N, we average the two middle values.
+      # Simplified: Get the value where rank is (N+1)/2 (integer division)
+      # We will find the value v where the count of values <= v is >= (N+1)/2
+      # and the count of values < v is < (N+1)/2.
+      
+      # To implement this without complex nested subqueries, we use a pattern:
+      # For each value v, count how many values are <= v.
+      # If that count is >= (N+1)/2, and for the previous value it was < (N+1)/2, then v is the median.
+      # Since we can't easily get "previous value", we find all values that satisfy the condition
+      # count(x <= v) >= (N+1)/2 AND count(x < v) < (N+1)/2.
+      # For even N, there will be two such values (or one if duplicates). We average them.
+      
+      {
+        SELECT ?substance ?val (COUNT(?x) AS ?rankLe) (COUNT(?xLt) AS ?rankLt)
+        WHERE {
+          # Current value v
+          ?study3 ext:hasContaminantForm ?contForm3 .
+          ?contForm3 ext:hasSubstance ?substance .
+          ?study3 ext:treatmentProcess "Granular Activated Carbon" .
+          ?study3 ext:scale "Full" .
+          ?study3 ext:removalType "Percent Removal" .
+          ?study3 ext:removalValue ?val .
+          
+          # Count x <= v
+          {
+            SELECT ?val (COUNT(?x) AS ?rankLe)
+            WHERE {
+              ?study4 ext:hasContaminantForm ?contForm4 .
+              ?contForm4 ext:hasSubstance ?substance .
+              ?study4 ext:treatmentProcess "Granular Activated Carbon" .
+              ?study4 ext:scale "Full" .
+              ?study4 ext:removalType "Percent Removal" .
+              ?study4 ext:removalValue ?x .
+              FILTER (?x <= ?val)
+            }
+            GROUP BY ?val
+          }
+          
+          # Count x < v
+          {
+            SELECT ?val (COUNT(?xLt) AS ?rankLt)
+            WHERE {
+              ?study5 ext:hasContaminantForm ?contForm5 .
+              ?contForm5 ext:hasSubstance ?substance .
+              ?study5 ext:treatmentProcess "Granular Activated Carbon" .
+              ?study5 ext:scale "Full" .
+              ?study5 ext:removalType "Percent Removal" .
+              ?study5 ext:removalValue ?xLt .
+              FILTER (?xLt < ?val)
+            }
+            GROUP BY ?val
+          }
+        }
+        FILTER (?rankLe >= ((?N + 1) / 2) && ?rankLt < ((?N + 1) / 2))
+      }
+      
+      # If N is even, we might have two values. We average them.
+      # The above filter should select the middle value(s).
+      # We assign ?medianVal = ?val.
+      BIND(?val AS ?medianVal)
+    }
+    GROUP BY ?substance
+  }
+}
