@@ -226,8 +226,10 @@ The `human` row is the `human-build` build.
 | human | yes | 0 | yes | yes | 0 | 2 | 3 | n/a | n/a | 2 | 2 | 6 | 0 | 1 |
 | qwen3.5-2b | 0/3 | 2 | 0/3 | n/a | n/a | n/a | n/a | 5 | 0/3 | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-4b | 3/3 | 0 (0–2) | 2/3 | 2/2 | 0 (0–1) | 2 (1–3) | 2 (1–2) | 5 (3–5) | 2/3 | 5 (4–6) | 7 (6–13) | 9 (7–10) | 28 (22–55) | 6 (3–8) |
-| qwen3.5-9b | 3/3 | 0 | 3/3 | 3/3 | 0 | 0 (0–2) | 0 (0–4) | 2 (1–2) | 3/3 | 5 (4–15) | 7 (6–8) | 11 (10–12) | 23 (0–34) | 4 (1–6) |
-| qwen3.5-27b | 3/3 | 0 | 3/3 | 3/3 | 0 | 1 (0–2) | 1 (0–3) | 2 (1–2) | 3/3 | 6 (6–7) | 5 (5–6) | 5 (4–7) | 7 (0–9) | 4 (3–6) |
+| qwen3.5-9b | 3/3 | 0 | 3/3 | 3/3 | 0 [n=1] | 2 [n=1] | 4 [n=1] | 2 (1–2) | 3/3 | 5 (4–15) | 7 (6–8) | 11 (10–12) | 23 (0–34) | 4 (1–6) |
+| qwen3.5-27b | 3/3 | 0 | 3/3 | 3/3 | 0 [n=2] | 1.5 (1–2) [n=2] | 2 (1–3) [n=2] | 2 (1–2) | 3/3 | 6 (6–7) | 5 (5–6) | 5 (4–7) | 7 (0–9) | 4 (3–6) |
+
+Correction, 5 December 2026: the OOPS! columns of `qwen3.5-9b-s1`, `qwen3.5-9b-s3` and `qwen3.5-27b-s3` read `n/a` instead of 0 / 0 / 0, and the OOPS! medians of `qwen3.5-9b` and `qwen3.5-27b` are taken over the remaining seeds (`[n=k]`). For these three builds the OOPS! service answers with an error document instead of a scan (checked on 5 December), and the round 1 code read such an answer as zero pitfalls; the answers of 12 November were not kept, so the zeros cannot be confirmed. The files in `results/metrics/` are unchanged and still record status `ok` with no pitfalls for these three builds.
 
 "ContaminOSO terms reused" counts every term declared in the three given files, which includes Dublin Core annotation properties. Most of the reuse in the Qwen builds is `dcterms:title`, `created`, `description` and the like; the reused modelling terms are `coso:Substance` (human, 9B all seeds, 27B s3), `coso:ofDSSToxSubstance` (27B s1, s2), `coso:ContaminantObservation` (27B s2) and `dsstox:ChemicalEntity` (27B s1, 4B s2). The lists are in each metrics file under `A_valid.contaminoso_terms_reused_list`.
 

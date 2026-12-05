@@ -41,7 +41,7 @@ Where the runs differ from `prompts/sol_slm_builds.md`:
 | Loader errors | Number of `ERROR` lines from `python loader/load_tdb.py <build> --check` |
 | Loads | The loader produced `tdb_data.ttl`. Builds that do not load have no B or C scores. |
 | Consistent (HermiT) | HermiT on `extension.ttl` + the three ContaminOSO files + `tdb_data.ttl`. `n/a` = not run because the build does not load (a reasoner error or timeout would also read `n/a`; none occurred). The status is in the metrics file. |
-| OOPS! critical / important / minor | Number of distinct pitfalls of each importance level that the OOPS! REST service reports for `extension.ttl`. `n/a` = there is no `extension.ttl` that parses, so nothing could be sent (the service answered for every build that has one). |
+| OOPS! critical / important / minor | Number of distinct pitfalls of each importance level that the OOPS! REST service reports for `extension.ttl`. `n/a` = there is no `extension.ttl` that parses, so nothing could be sent, or the service gave no usable scan (three builds; see the correction note under the summary table of A). |
 | Attempts used | Model builds only: 1 to 5 |
 | Passed loop | Model builds only: an attempt passed every check |
 | New classes / object props / datatype props / individuals | Declared in `extension.ttl` and not present in the ContaminOSO files. `n/a` = no `extension.ttl` that parses. |
@@ -104,8 +104,10 @@ Model rows give the median of the three seeds, with the range in brackets when t
 | human | yes | 0 | yes | yes | 0 | 2 | 3 | n/a | n/a | 2 | 2 | 6 | 0 | 1 |
 | qwen3.5-2b | 0/3 | 2 | 0/3 | n/a | n/a | n/a | n/a | 5 | 0/3 | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-4b | 3/3 | 0 (0–2) | 2/3 | 2/2 | 0 (0–1) | 2 (1–3) | 2 (1–2) | 5 (3–5) | 2/3 | 5 (4–6) | 7 (6–13) | 9 (7–10) | 28 (22–55) | 6 (3–8) |
-| qwen3.5-9b | 3/3 | 0 | 3/3 | 3/3 | 0 | 0 (0–2) | 0 (0–4) | 2 (1–2) | 3/3 | 5 (4–15) | 7 (6–8) | 11 (10–12) | 23 (0–34) | 4 (1–6) |
-| qwen3.5-27b | 3/3 | 0 | 3/3 | 3/3 | 0 | 1 (0–2) | 1 (0–3) | 2 (1–2) | 3/3 | 6 (6–7) | 5 (5–6) | 5 (4–7) | 7 (0–9) | 4 (3–6) |
+| qwen3.5-9b | 3/3 | 0 | 3/3 | 3/3 | 0 [n=1] | 2 [n=1] | 4 [n=1] | 2 (1–2) | 3/3 | 5 (4–15) | 7 (6–8) | 11 (10–12) | 23 (0–34) | 4 (1–6) |
+| qwen3.5-27b | 3/3 | 0 | 3/3 | 3/3 | 0 [n=2] | 1.5 (1–2) [n=2] | 2 (1–3) [n=2] | 2 (1–2) | 3/3 | 6 (6–7) | 5 (5–6) | 5 (4–7) | 7 (0–9) | 4 (3–6) |
+
+Correction, 5 December 2026: the OOPS! columns of `qwen3.5-9b-s1`, `qwen3.5-9b-s3` and `qwen3.5-27b-s3` read `n/a` instead of 0 / 0 / 0, and the OOPS! medians of `qwen3.5-9b` and `qwen3.5-27b` are taken over the remaining seeds (`[n=k]`). For these three builds the OOPS! service answers with an error document instead of a scan (checked on 5 December), and the round 1 code read such an answer as zero pitfalls; the answers of 12 November were not kept, so the zeros cannot be confirmed. The files in `results/metrics/` are unchanged and still record status `ok` with no pitfalls for these three builds.
 
 ### B. Accurate
 
@@ -150,12 +152,12 @@ Model rows give the median of the three seeds, with the range in brackets when t
 | qwen3.5-4b-s1 | yes | 0 | yes | yes | 1 | 2 | 1 | 3 | yes | 6 | 6 | 10 | 28 | 3 |
 | qwen3.5-4b-s2 | yes | 2 | no | n/a | 0 | 3 | 2 | 5 | no | 4 | 13 | 9 | 22 | 8 |
 | qwen3.5-4b-s3 | yes | 0 | yes | yes | 0 | 1 | 2 | 5 | yes | 5 | 7 | 7 | 55 | 6 |
-| qwen3.5-9b-s1 | yes | 0 | yes | yes | 0 | 0 | 0 | 2 | yes | 4 | 7 | 12 | 0 | 1 |
+| qwen3.5-9b-s1 | yes | 0 | yes | yes | n/a | n/a | n/a | 2 | yes | 4 | 7 | 12 | 0 | 1 |
 | qwen3.5-9b-s2 | yes | 0 | yes | yes | 0 | 2 | 4 | 2 | yes | 15 | 8 | 11 | 23 | 6 |
-| qwen3.5-9b-s3 | yes | 0 | yes | yes | 0 | 0 | 0 | 1 | yes | 5 | 6 | 10 | 34 | 4 |
+| qwen3.5-9b-s3 | yes | 0 | yes | yes | n/a | n/a | n/a | 1 | yes | 5 | 6 | 10 | 34 | 4 |
 | qwen3.5-27b-s1 | yes | 0 | yes | yes | 0 | 1 | 1 | 1 | yes | 6 | 5 | 5 | 0 | 6 |
 | qwen3.5-27b-s2 | yes | 0 | yes | yes | 0 | 2 | 3 | 2 | yes | 7 | 5 | 4 | 7 | 3 |
-| qwen3.5-27b-s3 | yes | 0 | yes | yes | 0 | 0 | 0 | 2 | yes | 6 | 6 | 7 | 9 | 4 |
+| qwen3.5-27b-s3 | yes | 0 | yes | yes | n/a | n/a | n/a | 2 | yes | 6 | 6 | 7 | 9 | 4 |
 
 ### B. Accurate
 
