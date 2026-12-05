@@ -1,9 +1,10 @@
 # Results, round 2: Qwen3.5 builds on twelve questions
 
-Round 2 repeats the build experiment of round 1 (`results/RESULTS.md`) with the full list of twelve competency questions (`build_pack/competency_questions.md`). Every Qwen3.5 model got the same task, the same prompt template and the same feedback loop as in round 1. The only thing that changed for the models is the content of `build_pack/`: the question file, and two lines of its README that say "twelve" where they said "six". This file reports how each build scores on validity (A), accuracy (B) and LLM traversability (C), with C now covering twelve questions. It reports numbers only and draws no conclusions about the research questions. There are no gold answers yet. They will come from the human team's merged build and its gold queries (`build_pack/HUMAN_ARM_ROUND2.md`).
+Round 2 repeats the build experiment of round 1 (`results/RESULTS.md`) with the full list of twelve competency questions (`build_pack/competency_questions.md`). Every Qwen3.5 model got the same task, the same prompt template and the same feedback loop as in round 1. The only thing that changed for the models is the content of `build_pack/`: the question file, and two lines of its README that say "twelve" where they said "six". This file reports how each build scores on validity (A), accuracy (B) and LLM traversability (C), with C now covering twelve questions. It reports numbers only and draws no conclusions about the research questions. No answer is compared with a gold answer here. The human team's merged build and its twelve gold queries (`build_pack/HUMAN_ARM_ROUND2.md`) are on the `human-build-v2` branch; the build is scored below like any other, and the queries have not been run as part of this evaluation.
 
 - Round 2 builders: `qwen3.5-<size>-r2-s<seed>` for sizes 2b, 4b, 9b, 27b and seeds 1, 2, 3. They were built for twelve questions.
 - Round 1 builders: `qwen3.5-<size>-s<seed>`. They were built for six questions and are scored here on all twelve, unchanged.
+- `human`: the round 2 human build, read from the `human-build-v2` branch. It is the project's reference build.
 - Per-builder numbers: `results/metrics_r2/<builder>.json`. The round 1 numbers stay in `results/metrics/`. Run logs: `builds/<builder>/log/` and `builds/<builder>/run.json`.
 - How the runs were made, every decision and every problem: `PROGRESS.md`, under "Round 2".
 - Regenerate this file: `python slm/make_results_r2.py`. Re-score one build: `sbatch slm/jobs/evaluate_r2.sbatch <builder>`.
@@ -27,7 +28,7 @@ The same as in round 1. The generator of this file compares each round 2 `run.js
 
 ## What the columns mean
 
-**A. Valid** and **B. Accurate** are defined in `results/RESULTS.md` and computed by the same code. In the OOPS! columns, `n/a` means either that there is no `extension.ttl` that parses or that the OOPS! service gave no answer; the note under "What changed from round 1" says which.
+**A. Valid** and **B. Accurate** are defined in `results/RESULTS.md` and computed by the same code. In the OOPS! columns, `n/a` means that there is no `extension.ttl` that parses, or that the OOPS! service gave no answer, or that it answered with an error document instead of a scan. The notes under "What changed from round 1" say which builds are in which case. An OOPS! value of 0 in this file always comes from a scan that the service completed.
 
 **C. LLM-traversable**
 

@@ -1,9 +1,10 @@
 # Results, round 2: Qwen3.5 builds on twelve questions
 
-Round 2 repeats the build experiment of round 1 (`results/RESULTS.md`) with the full list of twelve competency questions (`build_pack/competency_questions.md`). Every Qwen3.5 model got the same task, the same prompt template and the same feedback loop as in round 1. The only thing that changed for the models is the content of `build_pack/`: the question file, and two lines of its README that say "twelve" where they said "six". This file reports how each build scores on validity (A), accuracy (B) and LLM traversability (C), with C now covering twelve questions. It reports numbers only and draws no conclusions about the research questions. There are no gold answers yet. They will come from the human team's merged build and its gold queries (`build_pack/HUMAN_ARM_ROUND2.md`).
+Round 2 repeats the build experiment of round 1 (`results/RESULTS.md`) with the full list of twelve competency questions (`build_pack/competency_questions.md`). Every Qwen3.5 model got the same task, the same prompt template and the same feedback loop as in round 1. The only thing that changed for the models is the content of `build_pack/`: the question file, and two lines of its README that say "twelve" where they said "six". This file reports how each build scores on validity (A), accuracy (B) and LLM traversability (C), with C now covering twelve questions. It reports numbers only and draws no conclusions about the research questions. No answer is compared with a gold answer here. The human team's merged build and its twelve gold queries (`build_pack/HUMAN_ARM_ROUND2.md`) are on the `human-build-v2` branch; the build is scored below like any other, and the queries have not been run as part of this evaluation.
 
 - Round 2 builders: `qwen3.5-<size>-r2-s<seed>` for sizes 2b, 4b, 9b, 27b and seeds 1, 2, 3. They were built for twelve questions.
 - Round 1 builders: `qwen3.5-<size>-s<seed>`. They were built for six questions and are scored here on all twelve, unchanged.
+- `human`: the round 2 human build, read from the `human-build-v2` branch. It is the project's reference build.
 - Per-builder numbers: `results/metrics_r2/<builder>.json`. The round 1 numbers stay in `results/metrics/`. Run logs: `builds/<builder>/log/` and `builds/<builder>/run.json`.
 - How the runs were made, every decision and every problem: `PROGRESS.md`, under "Round 2".
 - Regenerate this file: `python slm/make_results_r2.py`. Re-score one build: `sbatch slm/jobs/evaluate_r2.sbatch <builder>`.
@@ -27,7 +28,7 @@ The same as in round 1. The generator of this file compares each round 2 `run.js
 
 ## What the columns mean
 
-**A. Valid** and **B. Accurate** are defined in `results/RESULTS.md` and computed by the same code. In the OOPS! columns, `n/a` means either that there is no `extension.ttl` that parses or that the OOPS! service gave no answer; the note under "What changed from round 1" says which.
+**A. Valid** and **B. Accurate** are defined in `results/RESULTS.md` and computed by the same code. In the OOPS! columns, `n/a` means that there is no `extension.ttl` that parses, or that the OOPS! service gave no answer, or that it answered with an error document instead of a scan. The notes under "What changed from round 1" say which builds are in which case. An OOPS! value of 0 in this file always comes from a scan that the service completed.
 
 **C. LLM-traversable**
 
@@ -70,18 +71,7 @@ Label and join columns are as in round 1:
 | TDB nodes with label | Share of the nodes in `row_nodes.json` that have an `rdfs:label` or `skos:prefLabel` anywhere in the combined graph |
 | Join | Share of TDB rows whose compound has crosswalk IRIs and whose row nodes include one of those IRIs, linked by a triple to another node of the row |
 
-_Generated 2026-11-29 07:24 MST by `slm/make_results_r2.py`. Round 2 builds evaluated: 12 of 12. Round 1 builds evaluated on twelve questions: 12 of 12. Human build (`human-build-v2`) evaluated: no._
-
-> **The round 2 human build has not been evaluated.** `origin/human-build-v2` did not contain `builds/human/extension.ttl` and `mapping.json` when this file was generated. Once it does, run:
->
-> ```
-> cd /scratch/$USER/SER531Project/SER531Project_Team3
-> git fetch origin human-build-v2
-> git worktree add /scratch/$USER/human-build-v2 origin/human-build-v2
-> sbatch slm/jobs/evaluate_r2.sbatch human /scratch/$USER/human-build-v2/builds/human
-> ```
->
-> The job writes `results/metrics_r2/human.json` and rebuilds this file with a `human` row.
+_Generated 2026-12-05 04:19 MST by `slm/make_results_r2.py`. Round 2 builds evaluated: 12 of 12. Round 1 builds evaluated on twelve questions: 12 of 12. Human build (`human-build-v2`) evaluated: yes._
 
 ## Loop outcomes
 
@@ -104,15 +94,17 @@ Rows give the median of the three seeds, with the range in brackets when the see
 
 | Builder | Parses | Loader errors | Loads | Consistent (HermiT) | OOPS! critical | OOPS! important | OOPS! minor | Attempts used | Passed loop | New classes | New object props | New datatype props | New individuals | ContaminOSO terms reused |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| human (`human-build-v2`) | yes | 0 | yes | yes | n/a | n/a | n/a | n/a | n/a | 6 | 4 | 10 | 4 | 4 |
 | qwen3.5-2b (round 2) | 0/3 | 2 (1–2) | 0/3 | n/a | n/a | n/a | n/a | 5 | 0/3 | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-4b (round 2) | 3/3 | 0 (0–2) | 2/3 | 2/2 | n/a | n/a | n/a | 4 (4–5) | 2/3 | 7 (3–7) | 6 (3–7) | 9 (7–9) | 61 (8–85) | 9 (9–10) |
-| qwen3.5-9b (round 2) | 3/3 | 0 (0–32) | 2/3 | 2/2 | n/a | n/a | n/a | 3 (2–5) | 2/3 | 6 (5–10) | 8 (5–9) | 12 (7–13) | 16 (0–33) | 3 (2–8) |
-| qwen3.5-27b (round 2) | 3/3 | 0 | 3/3 | 3/3 | n/a | n/a | n/a | 2 (1–2) | 3/3 | 4 (4–7) | 4 (4–7) | 9 (6–11) | 0 (0–12) | 4 |
+| qwen3.5-9b (round 2) | 3/3 | 0 (0–32) | 2/3 | 2/2 | 0 | 2 | 2 (2–3) | 3 (2–5) | 2/3 | 6 (5–10) | 8 (5–9) | 12 (7–13) | 16 (0–33) | 3 (2–8) |
+| qwen3.5-27b (round 2) | 3/3 | 0 | 3/3 | 3/3 | 0 [n=2] | 2.5 (2–3) [n=2] | 1 [n=2] | 2 (1–2) | 3/3 | 4 (4–7) | 4 (4–7) | 9 (6–11) | 0 (0–12) | 4 |
 
 ### B. Accurate
 
 | Builder | Recall overall | Compound | Process | Removal value | Scale | Water | Recall overall (outgoing edges only) | Columns unused | Cells failed datatype | Cells not in map | Properties fed by 2+ columns | Column/property range misfits |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| human (`human-build-v2`) | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 0 | 0 |
 | qwen3.5-2b (round 2) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-4b (round 2) | 1 [n=2] | 1 [n=2] | 1 [n=2] | 1 [n=2] | 1 [n=2] | 1 [n=2] | 1 [n=2] | 1 (0–2) [n=2] | 0 [n=2] | 297.5 (0–595) [n=2] | 0 [n=2] | 0.5 (0–1) [n=2] |
 | qwen3.5-9b (round 2) | 1 [n=2] | 1 [n=2] | 1 [n=2] | 1 [n=2] | 1 [n=2] | 1 [n=2] | 1 [n=2] | 0 [n=2] | 0 [n=2] | 0 [n=2] | 0 [n=2] | 0 [n=2] |
@@ -122,6 +114,7 @@ Rows give the median of the three seeds, with the range in brackets when the see
 
 | Builder | S1 reached | S1 median hops | T1 reached | T1 median hops | T2 reached | T2 median hops | T3 reached | T3 median hops | B1 reached | B1 median hops | B2 reached | B2 median hops | New terms with label | New terms with comment | TDB nodes with label | Join |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| human (`human-build-v2`) | 1 | 1 | 1 | 2 | 1 | 2.5 | 1 | 2 | 1 | 4 | 1 | 1 | 0.75 | 0.75 | 1 | 1 |
 | qwen3.5-2b (round 2) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-4b (round 2) | 1 [n=2] | 1 [n=2] | 1 [n=2] | 2 [n=2] | 1 [n=2] | 2.5 [n=2] | 1 [n=2] | 2 [n=2] | 1 [n=2] | 4 [n=2] | 1 [n=2] | 2 (1–3) [n=2] | 1 [n=2] | 0.5 (0–1) [n=2] | 0.968 (0.936–1) [n=2] | 0.5 (0–1) [n=2] |
 | qwen3.5-9b (round 2) | 1 [n=2] | 1 [n=2] | 1 [n=2] | 3 (2–4) [n=2] | 1 [n=2] | 2.75 (2–3.5) [n=2] | 1 [n=2] | 3 (2–4) [n=2] | 1 [n=2] | 4 [n=2] | 1 [n=2] | 1.5 (1–2) [n=2] | 1 [n=2] | 0.63 (0.261–1) [n=2] | 1 [n=2] | 0 [n=2] |
@@ -131,6 +124,7 @@ Rows give the median of the three seeds, with the range in brackets when the see
 
 | Builder | S2 reached | S2 median hops | S3 reached | S3 median hops | T4 reached | T4 median hops | B3 reached | B3 median hops | B3 from substance reached | B3 from substance median hops | B4 reached | B4 median hops | B5 reached | B5 median hops |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| human (`human-build-v2`) | 1 | 3 | 1 | 1 | 1 | 2 | 1 | 3 | 1 | 1 | 1 | 2 | n/a | n/a |
 | qwen3.5-2b (round 2) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-4b (round 2) | 1 [n=2] | 3 [n=2] | 1 [n=2] | 1 [n=2] | 1 [n=2] | 2 [n=2] | 1 [n=2] | 3.5 (3–4) [n=2] | 1 [n=2] | 1.75 (1–2.5) [n=2] | 1 [n=2] | 3 [n=2] | n/a | n/a |
 | qwen3.5-9b (round 2) | 1 [n=2] | 3 [n=2] | 1 [n=2] | 1 [n=2] | 1 [n=2] | 3 (2–4) [n=2] | 1 [n=2] | 3.5 (3–4) [n=2] | 1 [n=2] | 1.5 (1–2) [n=2] | 1 [n=2] | 3 [n=2] | n/a | n/a |
@@ -140,6 +134,7 @@ Rows give the median of the three seeds, with the range in brackets when the see
 
 | Builder | S1 reached | S1 median hops | T1 reached | T1 median hops | T2 reached | T2 median hops | T3 reached | T3 median hops | B1 reached | B1 median hops | B2 reached | B2 median hops |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| human (`human-build-v2`) | 1 | 1 | 1 | 2 | 1 | 2.5 | 1 | 2 | 1 | 4 | 1 | 1 |
 | qwen3.5-2b (round 2) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-4b (round 2) | 1 [n=2] | 1 [n=2] | 1 [n=2] | 2 [n=2] | 1 [n=2] | 2.5 [n=2] | 1 [n=2] | 2 [n=2] | 1 [n=2] | 4.5 (4–5) [n=2] | 1 [n=2] | 2.5 (1–4) [n=2] |
 | qwen3.5-9b (round 2) | 1 [n=2] | 1 [n=2] | 0.5 (0–1) [n=2] | 2 [n=1] | 0.75 (0.5–1) [n=2] | 2.5 (2–3) [n=2] | 0.5 (0–1) [n=2] | 2 [n=1] | 0.5 (0–1) [n=2] | 5 [n=1] | 1 [n=2] | 2.5 (1–4) [n=2] |
@@ -149,6 +144,7 @@ Rows give the median of the three seeds, with the range in brackets when the see
 
 | Builder | S2 reached | S2 median hops | S3 reached | S3 median hops | T4 reached | T4 median hops | B3 reached | B3 median hops | B3 from substance reached | B3 from substance median hops | B4 reached | B4 median hops | B5 reached | B5 median hops |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| human (`human-build-v2`) | 1 | 3 | 1 | 1 | 1 | 2 | 1 | 4 | 1 | 1 | 1 | 2 | n/a | n/a |
 | qwen3.5-2b (round 2) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-4b (round 2) | 1 [n=2] | 3 [n=2] | 1 [n=2] | 1 [n=2] | 1 [n=2] | 2 [n=2] | 1 [n=2] | 4.5 (4–5) [n=2] | 1 [n=2] | 2 (1–3) [n=2] | 1 [n=2] | 3 [n=2] | n/a | n/a |
 | qwen3.5-9b (round 2) | 1 [n=2] | 3 [n=2] | 1 [n=2] | 1 [n=2] | 0.5 (0–1) [n=2] | 2 [n=1] | 1 [n=2] | 4.5 (4–5) [n=2] | 1 [n=2] | 2 (1–3) [n=2] | 0.87 (0.74–1) [n=2] | 3 [n=2] | n/a | n/a |
@@ -160,23 +156,25 @@ Rows give the median of the three seeds, with the range in brackets when the see
 
 | Builder | Parses | Loader errors | Loads | Consistent (HermiT) | OOPS! critical | OOPS! important | OOPS! minor | Attempts used | Passed loop | New classes | New object props | New datatype props | New individuals | ContaminOSO terms reused |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| human (`human-build-v2`) | yes | 0 | yes | yes | n/a | n/a | n/a | n/a | n/a | 6 | 4 | 10 | 4 | 4 |
 | qwen3.5-2b-r2-s1 | no | 2 | no | n/a | n/a | n/a | n/a | 5 | no | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-2b-r2-s2 | no | 2 | no | n/a | n/a | n/a | n/a | 5 | no | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-2b-r2-s3 | no | 1 | no | n/a | n/a | n/a | n/a | 5 | no | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-4b-r2-s1 | yes | 0 | yes | yes | n/a | n/a | n/a | 4 | yes | 7 | 7 | 9 | 61 | 9 |
 | qwen3.5-4b-r2-s2 | yes | 0 | yes | yes | n/a | n/a | n/a | 4 | yes | 7 | 6 | 7 | 8 | 9 |
 | qwen3.5-4b-r2-s3 | yes | 2 | no | n/a | n/a | n/a | n/a | 5 | no | 3 | 3 | 9 | 85 | 10 |
-| qwen3.5-9b-r2-s1 | yes | 0 | yes | yes | n/a | n/a | n/a | 3 | yes | 5 | 5 | 13 | 0 | 3 |
-| qwen3.5-9b-r2-s2 | yes | 32 | no | n/a | n/a | n/a | n/a | 5 | no | 6 | 8 | 7 | 33 | 2 |
-| qwen3.5-9b-r2-s3 | yes | 0 | yes | yes | n/a | n/a | n/a | 2 | yes | 10 | 9 | 12 | 16 | 8 |
+| qwen3.5-9b-r2-s1 | yes | 0 | yes | yes | 0 | 2 | 2 | 3 | yes | 5 | 5 | 13 | 0 | 3 |
+| qwen3.5-9b-r2-s2 | yes | 32 | no | n/a | 0 | 2 | 2 | 5 | no | 6 | 8 | 7 | 33 | 2 |
+| qwen3.5-9b-r2-s3 | yes | 0 | yes | yes | 0 | 2 | 3 | 2 | yes | 10 | 9 | 12 | 16 | 8 |
 | qwen3.5-27b-r2-s1 | yes | 0 | yes | yes | n/a | n/a | n/a | 2 | yes | 7 | 7 | 11 | 12 | 4 |
-| qwen3.5-27b-r2-s2 | yes | 0 | yes | yes | n/a | n/a | n/a | 2 | yes | 4 | 4 | 6 | 0 | 4 |
-| qwen3.5-27b-r2-s3 | yes | 0 | yes | yes | n/a | n/a | n/a | 1 | yes | 4 | 4 | 9 | 0 | 4 |
+| qwen3.5-27b-r2-s2 | yes | 0 | yes | yes | 0 | 3 | 1 | 2 | yes | 4 | 4 | 6 | 0 | 4 |
+| qwen3.5-27b-r2-s3 | yes | 0 | yes | yes | 0 | 2 | 1 | 1 | yes | 4 | 4 | 9 | 0 | 4 |
 
 ### B. Accurate
 
 | Builder | Recall overall | Compound | Process | Removal value | Scale | Water | Recall overall (outgoing edges only) | Columns unused | Cells failed datatype | Cells not in map | Properties fed by 2+ columns | Column/property range misfits |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| human (`human-build-v2`) | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 0 | 0 | 0 | 0 |
 | qwen3.5-2b-r2-s1 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-2b-r2-s2 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-2b-r2-s3 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
@@ -194,6 +192,7 @@ Rows give the median of the three seeds, with the range in brackets when the see
 
 | Builder | S1 reached | S1 median hops | T1 reached | T1 median hops | T2 reached | T2 median hops | T3 reached | T3 median hops | B1 reached | B1 median hops | B2 reached | B2 median hops | New terms with label | New terms with comment | TDB nodes with label | Join |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| human (`human-build-v2`) | 1 | 1 | 1 | 2 | 1 | 2.5 | 1 | 2 | 1 | 4 | 1 | 1 | 0.75 | 0.75 | 1 | 1 |
 | qwen3.5-2b-r2-s1 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-2b-r2-s2 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-2b-r2-s3 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
@@ -211,6 +210,7 @@ Rows give the median of the three seeds, with the range in brackets when the see
 
 | Builder | S2 reached | S2 median hops | S3 reached | S3 median hops | T4 reached | T4 median hops | B3 reached | B3 median hops | B3 from substance reached | B3 from substance median hops | B4 reached | B4 median hops | B5 reached | B5 median hops |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| human (`human-build-v2`) | 1 | 3 | 1 | 1 | 1 | 2 | 1 | 3 | 1 | 1 | 1 | 2 | n/a | n/a |
 | qwen3.5-2b-r2-s1 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-2b-r2-s2 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-2b-r2-s3 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
@@ -228,6 +228,7 @@ Rows give the median of the three seeds, with the range in brackets when the see
 
 | Builder | S1 reached | S1 median hops | T1 reached | T1 median hops | T2 reached | T2 median hops | T3 reached | T3 median hops | B1 reached | B1 median hops | B2 reached | B2 median hops |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| human (`human-build-v2`) | 1 | 1 | 1 | 2 | 1 | 2.5 | 1 | 2 | 1 | 4 | 1 | 1 |
 | qwen3.5-2b-r2-s1 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-2b-r2-s2 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-2b-r2-s3 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
@@ -245,6 +246,7 @@ Rows give the median of the three seeds, with the range in brackets when the see
 
 | Builder | S2 reached | S2 median hops | S3 reached | S3 median hops | T4 reached | T4 median hops | B3 reached | B3 median hops | B3 from substance reached | B3 from substance median hops | B4 reached | B4 median hops | B5 reached | B5 median hops |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| human (`human-build-v2`) | 1 | 3 | 1 | 1 | 1 | 2 | 1 | 4 | 1 | 1 | 1 | 2 | n/a | n/a |
 | qwen3.5-2b-r2-s1 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-2b-r2-s2 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 | qwen3.5-2b-r2-s3 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
@@ -362,7 +364,7 @@ These values are computed from the base graph, `loader/tdb_pfas.csv` and the cro
 | B5 | Well EGAD sample point 142901 (d.egad.samplePoint.142901): 24 distinct detected substances, 23 with TDB rows. Processes that qualify for all of them: **none**. 11 of the 23 have no process with a Full-scale row at 90 % or more. Most substances covered by one process: Granular Activated Carbon (11), Membrane Separation (7), Ion Exchange (3) |
 | B5 | Well EGAD sample point 143002 (d.egad.samplePoint.143002): 24 distinct detected substances, 23 with TDB rows. Processes that qualify for all of them: **none**. 11 of the 23 have no process with a Full-scale row at 90 % or more. Most substances covered by one process: Granular Activated Carbon (11), Membrane Separation (7), Ion Exchange (3) |
 
-Controls. S1: the same in all 15 builds that load (17 answers, reached 1, median hops 1); S2: the same in all 15 builds that load (30 answers, reached 1, median hops 3); S3: the same in all 15 builds that load (38 answers, reached 1, median hops 1).
+Controls. S1: the same in all 16 builds that load (17 answers, reached 1, median hops 1); S2: the same in all 16 builds that load (30 answers, reached 1, median hops 3); S3: the same in all 16 builds that load (38 answers, reached 1, median hops 1).
 
 B3 with a 12-hop limit gives the same hop counts as B3 with the 6-hop limit in all 15 builds that load, in both searches.
 
@@ -465,7 +467,7 @@ B3 with a 12-hop limit gives the same hop counts as B3 with the 6-hop limit in a
 - **Attempts that did not get the full `max_tokens`.** When earlier answers of a run are each 32,768 tokens long, the history fills the 131,072-token context and vLLM stops the next attempt early. The settings were left as they are (as in round 1). Round 2: 3 attempt(s): `qwen3.5-2b-r2-s1` attempt 5 (7,276 output tokens after a 123,796-token prompt); `qwen3.5-2b-r2-s2` attempt 4 (7,717 output tokens after a 123,355-token prompt); `qwen3.5-2b-r2-s2` attempt 5 (7,647 output tokens after a 123,425-token prompt). Round 1: 2 attempt(s): `qwen3.5-2b-s1` attempt 5 (8,795 output tokens after a 122,277-token prompt); `qwen3.5-2b-s3` attempt 5 (8,383 output tokens after a 122,689-token prompt). Every other attempt of every run had the full 32,768.
 - **Base graph.** `base/maine_base_r2.nt.gz` holds every triple of the round 1 file plus 481,321 triples for Maine facilities, industry codes, flow paths, the S2 cells of sample points and county labels (`base/README_r2.md`). All twelve questions are searched on it, for round 2 and round 1 builds alike.
 - **Evaluation.** Six questions were added to `slm/evaluate.py` (`--round 2`). The six round 1 questions are computed by the same code. Results go to `results/metrics_r2/`; `results/metrics/` and `results/RESULTS.md` are as round 1 left them.
-- OOPS!, round 2 builds: none of the 9 builds with an `extension.ttl` that parses has a result: the service gave no answer (HTTP 503 from `oops.linkeddata.es` itself, from every node tried), so their OOPS! columns read `n/a`. Fill them in with `python slm/oops_fill.py results/metrics_r2` once the service answers.
-- OOPS!, round 1 builds re-scored here: none of the 9 builds with an `extension.ttl` that parses has a result: the service gave no answer (HTTP 503 from `oops.linkeddata.es` itself, from every node tried), so their OOPS! columns read `n/a`. Fill them in with `python slm/oops_fill.py results/metrics_r2` once the service answers. Their round 1 OOPS! results are in `results/metrics/` and `results/RESULTS.md`.
-- **Human build.** Round 1 had two separate human builds (`human-build`, `human-build-sairaj`). Round 2 has one merged build on `human-build-v2`, which serves as the reference; see the note at the top for its status.
+- OOPS!, round 2 builds: 5 of the 9 builds with an `extension.ttl` that parses were scanned; for 4 the service answered with an error document ("OOPS! something went wrong. There was an unexpected error.") instead of a scan, on every try, so their OOPS! columns read `n/a`: `qwen3.5-27b-r2-s1`, `qwen3.5-4b-r2-s1`, `qwen3.5-4b-r2-s2`, `qwen3.5-4b-r2-s3`. 9 of these results were obtained after the evaluation, on 5 Dec 2026, by `slm/oops_fill.py`, because the service was down (HTTP 503) on 29 Nov.
+- OOPS!, round 1 builds re-scored here: 6 of the 9 builds with an `extension.ttl` that parses were scanned; for 3 the service answered with an error document ("OOPS! something went wrong. There was an unexpected error.") instead of a scan, on every try, so their OOPS! columns read `n/a`: `qwen3.5-27b-s3`, `qwen3.5-9b-s1`, `qwen3.5-9b-s3`. 9 of these results were obtained after the evaluation, on 5 Dec 2026, by `slm/oops_fill.py`, because the service was down (HTTP 503) on 29 Nov. For 6 round 1 builds the counts are the same as in `results/RESULTS.md`. **`qwen3.5-9b-s1`, `qwen3.5-9b-s3`, `qwen3.5-27b-s3` read 0 / 0 / 0 in `results/RESULTS.md`.** The round 1 code counted any answer without pitfalls as "no pitfalls", and an error document has none. What the service answered on 12 Nov was not kept, so those round 1 zeros cannot be confirmed; on 5 Dec the service returns the error document for all of them. `results/RESULTS.md` and `results/metrics/` were left as they are.
+- **Human build.** Round 1 had two separate human builds (`human-build`, `human-build-sairaj`). Round 2 has one merged build on `human-build-v2`, which serves as the reference. It was evaluated on 2026-12-05 04:15:35 MST from a separate worktree of `origin/human-build-v2` at commit 39a55ce (Jason Penilla, 04 Dec 2026 22:56); nothing was written into it. It is the `human` row of the round 2 tables. OOPS! answered with the error document for it as well, so its OOPS! columns read `n/a`.
 

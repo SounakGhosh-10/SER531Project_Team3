@@ -251,21 +251,47 @@ def compare_with_round1(m1_all, m2_all):
 
 
 def oops_line(metrics, what):
-    have = [m for m in metrics.values() if m and get(m, "A_valid", "extension_parses")]
-    ok = [m for m in have if get(m, "A_valid", "oops", "status") == "ok"]
-    filled = [m for m in ok if get(m, "A_valid", "oops_filled")]
-    down = ("the service gave no answer (HTTP 503 from `oops.linkeddata.es` itself, from every node tried), so their "
-            "OOPS! columns read `n/a`. Fill them in with `python slm/oops_fill.py results/metrics_r2` once the "
-            "service answers")
-    if not ok:
-        line = f"OOPS!, {what}: none of the {len(have)} builds with an `extension.ttl` that parses has a result: {down}"
-    else:
-        line = f"OOPS!, {what}: {len(ok)} of the {len(have)} builds with an `extension.ttl` that parses have a result"
-        if len(ok) < len(have):
-            line += f"; for the other {len(have) - len(ok)} {down}"
+    have = {b: m for b, m in metrics.items() if m and get(m, "A_valid", "extension_parses")}
+    status = {b: get(m, "A_valid", "oops", "status") for b, m in have.items()}
+    ok = [b for b, st in status.items() if st == "ok"]
+    failed = [b for b, m in have.items() if get(m, "A_valid", "oops", "service_error")]
+    silent = [b for b, st in status.items() if st != "ok" and b not in failed]
+    filled = [b for b in have if get(have[b], "A_valid", "oops_filled")]
+    line = f"OOPS!, {what}: {len(ok)} of the {len(have)} builds with an `extension.ttl` that parses were scanned"
+    if failed:
+        line += (f"; for {len(failed)} the service answered with an error document (\"OOPS! something went wrong. "
+                 "There was an unexpected error.\") instead of a scan, on every try, so their OOPS! columns read "
+                 "`n/a`: " + ", ".join(f"`{b}`" for b in sorted(failed)))
+    if silent:
+        line += (f"; for {len(silent)} the service gave no answer, so their OOPS! columns read `n/a` "
+                 "(`python slm/oops_fill.py results/metrics_r2` fills them in once the service answers): "
+                 + ", ".join(f"`{b}`" for b in sorted(silent)))
     if filled:
-        line += f"; {len(filled)} of the results were added after the evaluation by `slm/oops_fill.py`"
+        line += (f". {len(filled)} of these results were obtained after the evaluation, on 5 Dec 2026, by "
+                 "`slm/oops_fill.py`, because the service was down (HTTP 503) on 29 Nov")
     return line + "."
+
+
+def round1_zero_line(m1_all, m2_all):
+    """Round 1 builds whose round 1 OOPS! result is "no pitfalls" but which the service cannot scan now."""
+    zero = []
+    for s in SIZES:
+        for b in R1[s]:
+            m1, m2 = m1_all.get(b), m2_all.get(b)
+            o1 = get(m1, "A_valid", "oops") if m1 else None
+            if o1 and o1.get("status") == "ok" and not o1.get("pitfalls") and get(m2, "A_valid", "oops", "service_error"):
+                zero.append(b)
+    same = [b for s in SIZES for b in R1[s]
+            if get(m1_all.get(b) or {}, "A_valid", "oops", "status") == "ok" and get(m2_all.get(b) or {}, "A_valid", "oops", "status") == "ok"
+            and get(m1_all[b], "A_valid", "oops", "by_importance") == get(m2_all[b], "A_valid", "oops", "by_importance")]
+    line = (f"For {len(same)} round 1 builds the counts are the same as in `results/RESULTS.md`.")
+    if zero:
+        line += (" **" + ", ".join(f"`{b}`" for b in zero) + f" read 0 / 0 / 0 in `results/RESULTS.md`.** The round 1 "
+                 "code counted any answer without pitfalls as \"no pitfalls\", and an error document has none. "
+                 "What the service answered on 12 Nov was not kept, so those round 1 zeros cannot be confirmed; "
+                 "on 5 Dec the service returns the error document for all of them. `results/RESULTS.md` and "
+                 "`results/metrics/` were left as they are.")
+    return line
 
 
 def settings_line():
@@ -311,6 +337,26 @@ def cut_off_line():
             f"were left as they are (as in round 1). Round 2: {len(c2)} attempt(s)"
             + (": " + "; ".join(c2) if c2 else "") + f". Round 1: {len(c1)} attempt(s)"
             + (": " + "; ".join(c1) if c1 else "") + ". Every other attempt of every run had the full 32,768.")
+
+
+def human_line(human):
+    if not human:
+        return "It has not been evaluated; see the note at the top."
+    build_dir = human.get("build_dir") or ""
+    commit = None
+    try:
+        import subprocess
+        commit = subprocess.run(["git", "-C", build_dir, "log", "-1", "--format=%h (%an, %ad)", "--date=format:%d %b %Y %H:%M"],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=30).stdout.strip() or None
+    except Exception:
+        pass
+    line = (f"It was evaluated on {human.get('evaluated')} from a separate worktree of `origin/human-build-v2`"
+            + (f" at commit {commit}" if commit else "") + "; nothing was written into it. It is the `human` row of "
+            "the round 2 tables.")
+    o = get(human, "A_valid", "oops") or {}
+    if o.get("service_error"):
+        line += " OOPS! answered with the error document for it as well, so its OOPS! columns read `n/a`."
+    return line
 
 
 def prompt_tokens(builder):
@@ -426,9 +472,9 @@ def main():
           "`results/RESULTS.md` are as round 1 left them.",
           "- " + oops_line({b: m2.get(b) for s in SIZES for b in R2[s]}, "round 2 builds"),
           "- " + oops_line({b: m2.get(b) for s in SIZES for b in R1[s]}, "round 1 builds re-scored here")
-          + " Their round 1 OOPS! results are in `results/metrics/` and `results/RESULTS.md`.",
+          + " " + round1_zero_line(m1, m2),
           "- **Human build.** Round 1 had two separate human builds (`human-build`, `human-build-sairaj`). Round 2 has "
-          "one merged build on `human-build-v2`, which serves as the reference; see the note at the top for its status.",
+          "one merged build on `human-build-v2`, which serves as the reference. " + human_line(human),
           ""]
     out = os.path.join(RESULTS, "RESULTS_r2.md")
     with open(out, "w", encoding="utf-8") as f:

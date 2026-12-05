@@ -267,6 +267,15 @@ def oops_scan(build_dir, timeout=120, tries=3):
         res.parse(data=r.text, format="xml")
     except Exception as e:
         return {"status": "error", "message": f"unparseable OOPS! response: {str(e)[:200]} / {r.text[:300]}"}
+    # The service can answer HTTP 200 with an error document instead of a scan (seen 5 Dec 2026 for
+    # some ontologies): <http://www.oeg-upm.net/oops/unexpected_error>, "OOPS! something went wrong."
+    # That is not "no pitfalls", so it is reported as an error.
+    from rdflib import Literal, URIRef
+    failed = URIRef("http://www.oeg-upm.net/oops/unexpected_error")
+    if (failed, None, None) in res:
+        said = " ".join(sorted(str(o) for o in res.objects(failed, None) if isinstance(o, Literal)))
+        return {"status": "error", "service_error": True,
+                "message": "OOPS! answered with an error document instead of a scan: " + said}
     OOPS = Namespace("http://oops.linkeddata.es/def#")
     clean = lambda x: re.sub(r"\s+", " ", html.unescape(html.unescape(str(x or "")))).strip()
     pitfalls = []
