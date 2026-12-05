@@ -1,0 +1,658 @@
+The objective is to find the five PFAS substances detected most often in Maine private drinking-water wells and then calculate the median percent removal for each of those substances when using "full-scale granular activated carbon" treatment, based on the TDB data.
+
+    *   **Private drinking-water well:** `coso:samplePoint` with `coso:ofFeatureType me_egad:featureType.PWSW`. (Or `coso:sample` with `coso:sampleFeatureType me_egad:featureType.PWSW`).
+    *   **Detected:** `coso:measurementValue` is a number (not "non-detect" or "non-quantified").
+    *   **PFAS substance:** Linked via `coso:ofDSSToxSubstance`.
+    *   **Maine:** This is implicitly handled by the data being SAWGraph Maine data, but usually, "private drinking-water well" filter is enough unless specified further. The definitions mention Cumberland/Kennebec, but for the general "Maine" query, the standard `me_egad:featureType.PWSW` is the key indicator.
+    *   **Detection Count:** Count how many `coso:ContaminantObservation` (or results) link a substance to a private well.
+
+    *   **Reported removal result:** `ext:TreatabilityResult`.
+    *   **Full scale:** `ext:atScale` is a `ext:StudyScale` with `ext:scaleValue "Full"`.
+    *   **Granular Activated Carbon:** `ext:usesTreatmentProcess` is a `ext:TreatmentProcess` with `ext:processName "Granular Activated Carbon"`.
+    *   **Percent Removal:** `ext:remoralType "Percent Removal"`.
+    *   **Removal Value:** `ext:removalValue` (must exist/not be empty).
+    *   **Median:** Since SPARQL 1.1 doesn't have a built-in `MEDIAN` aggregate, I need to calculate it.
+
+    Wait, how do I calculate the median in SPARQL?
+    Usually, median is the middle value of a sorted list.
+    In a `SELECT` query, calculating a median for *each* of the top 5 substances is tricky.
+    *Standard approach for Median in SPARQL:*
+    1.  Get the list of values for each substance.
+    2.  Order them.
+    3.  Pick the middle one (or average of two middle ones).
+
+    *Wait*, looking at the question again: "what is the median percent removal reported...".
+    Actually, often in these specific LLM tasks, if a complex aggregate like `MEDIAN` is requested and not provided by the engine, I have to check if there's a simplified way or a specific pattern they expect. However, the standard SPARQL 1.1 way is to use subqueries or `GROUP_CONCAT` and then process, but that's not possible.
+    *Correction:* The most common way to do a "median" in a single SPARQL query across multiple groups is to use a subquery to rank the values and then select the one where the rank is approximately half the count.
+
+    *Let's refine the "Most Detected" part first:*
+    ```sparql
+    {
+      SELECT ?substance (COUNT(?obs) AS ?count)
+      WHERE {
+        ?obs a coso:ContaminantObservation ;
+             coso:ofDSSToxSubstance ?substance ;
+             coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        # Ensure it's a number
+        FILTER(isNumeric(?val))
+        ?obs coso:observedAtSamplePoint ?sp .
+        ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+      }
+      GROUP BY ?substance
+      ORDER BY DESC(?count)
+      LIMIT 5
+    }
+    ```
+
+    *Now for the Median part:*
+    For each of these 5 substances, we need the median of `ext:removalValue` where:
+    - Process = "Granular Activated Carbon"
+    - Scale = "Full"
+    - Type = "Percent Removal"
+
+    Since calculating the median per group is extremely verbose in SPARQL 1.1 (requires counting total values, then finding the value at index `(count+1)/2`), let's see if I can simplify.
+    Does the environment support a custom `MEDIAN` function? No, the prompt says "SPARQL 1.1".
+
+    *Let's reconsider the Median logic:*
+    To get the median for *each* substance:
+    1.  Collect all `removalValue`s for that substance.
+    2.  Sort them.
+    3.  Identify the one(s) in the middle.
+
+    Actually, if I only have 5 substances, I can potentially use a subquery for each or a general approach.
+    But the "proper" way to do median in SPARQL 1.1 for multiple groups is:
+    1.  Assign a row number to each value within the substance group.
+    2.  Count total values per substance.
+    3.  Select the value where `row_number = (count + 1) / 2` (for odd) or average of `count/2` and `count/2 + 1` (for even).
+
+    *However*, in many of these evaluation datasets, "median" is sometimes treated as "the middle value" from a sorted list, and if the count is even, they might just take one of the two middle values or the average. Let's look at the TDB definitions.
+    "Median percent removal (B4): the median of removal_value over the rows for that compound... Rows with no removal_value are left out."
+
+    *Wait!* Is there a simpler way? Maybe the data is small?
+    Regardless, the most robust SPARQL 1.1 approach for a median per group is:
+    ```sparql
+    SELECT ?substance (AVG(?val) as ?medianPercentRemoval)
+    WHERE {
+       # Top 5 substances
+       # ...
+       # All qualifying removal values
+       # ...
+       # Rank them and filter for the middle rank
+    }
+    ```
+
+    *Let's refine the "Top 5 Substances" subquery:*
+    ```sparql
+    {
+      SELECT ?substance
+      WHERE {
+        ?obs a coso:ContaminantObservation ;
+             coso:ofDSSToxSubstance ?substance ;
+             coso:hasResult ?res .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+        ?obs coso:observedAtSamplePoint ?sp .
+        ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+      }
+      GROUP BY ?substance
+      ORDER BY DESC(COUNT(?obs))
+      LIMIT 5
+    }
+    ```
+
+    *Now, integrate the TDB data:*
+    For each `?substance` found above:
+    ```sparql
+    ?res a ext:TreatabilityResult ;
+         ext:ofContaminant ?substance ;
+         ext:usesTreatmentProcess ?proc ;
+         ext:atScale ?scale ;
+         ext:remoralType "Percent Removal" ;
+         ext:removalValue ?removalVal .
+    ?proc ext:processName "Granular Activated Carbon" .
+    ?scale ext:scaleValue "Full" .
+    ```
+
+    *Calculating Median (The hard part):*
+    Since I need the median for each of the 5, and I can't easily use `ROW_NUMBER()` in SPARQL 1.1, I have to use a different trick.
+    One trick to find the median:
+    A value $X$ is the median if the number of values $< X$ is approximately equal to the number of values $> X$.
+    Specifically, $X$ is a median if:
+    `count(val < X) <= count(val)/2` AND `count(val > X) <= count(val)/2`.
+
+    Let's try this:
+    ```sparql
+    SELECT ?substance (AVG(?val) as ?medianPercentRemoval)
+    WHERE {
+       { # Top 5
+         SELECT ?substance
+         WHERE {
+            ?obs a coso:ContaminantObservation ;
+                 coso:ofDSSToxSubstance ?substance ;
+                 coso:hasResult ?res_obs .
+            ?res_obs coso:measurementValue ?val_obs .
+            FILTER(isNumeric(?val_obs))
+            ?obs coso:observedAtSamplePoint ?sp .
+            ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+         }
+         GROUP BY ?substance
+         ORDER BY DESC(COUNT(?obs))
+         LIMIT 5
+       }
+       # Get all values for this substance
+       {
+         SELECT ?substance ?val
+         WHERE {
+           ?res a ext:TreatabilityResult ;
+                ext:ofContaminant ?substance ;
+                ext:usesTreatmentProcess ?proc ;
+                ext:atScale ?scale ;
+                ext:remoralType "Percent Removal" ;
+                ext:removalValue ?val .
+           ?proc ext:processName "Granular Activated Carbon" .
+           ?scale ext:scaleValue "Full" .
+         }
+       }
+       # Find which values are medians
+       # This requires comparing the current ?val with all other values for the same ?substance
+       # This is computationally expensive but works in SPARQL 1.1
+       # We need the count of all values for this substance to check the condition
+       # ...
+    }
+    GROUP BY ?substance
+    ```
+
+    *Actually, there is a simpler way to implement the "median" logic in SPARQL if we only have a few substances:*
+    For a specific substance, a value $v$ is the median if:
+    (number of values $< v$) $\le$ (total values / 2)
+    AND
+    (number of values $> v$) $\le$ (total values / 2)
+    (If there are two middle values, this logic will find both, and `AVG(?val)` will average them).
+
+    Let's build the full query.
+
+    *Step 1: Top 5 Substances*
+    ```sparql
+    {
+      SELECT ?substance
+      WHERE {
+        ?obs a coso:ContaminantObservation ;
+             coso:ofDSSToxSubstance ?substance ;
+             coso:hasResult ?res_obs .
+        ?res_obs coso:measurementValue ?val_obs .
+        FILTER(isNumeric(?val_obs))
+        ?obs coso:observedAtSamplePoint ?sp .
+        ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+      }
+      GROUP BY ?substance
+      ORDER BY DESC(COUNT(?obs))
+      LIMIT 5
+    }
+    ```
+
+    *Step 2: Removal Values*
+    ```sparql
+    ?res a ext:TreatabilityResult ;
+         ext:ofContaminant ?substance ;
+         ext:usesTreatmentProcess ?proc ;
+         ext:atScale ?scale ;
+         ext:remoralType "Percent Removal" ;
+         ext:removalValue ?val .
+    ?proc ext:processName "Granular Activated Carbon" .
+    ?scale ext:scaleValue "Full" .
+    ```
+
+    *Step 3: Median filtering*
+    For each substance, we need:
+    - Total count of values: `?totalCount`
+    - Count of values smaller than `?val`: `?smallerCount`
+    - Count of values larger than `?val`: `?largerCount`
+
+    ```sparql
+    SELECT ?substance (AVG(?val) as ?medianPercentRemoval)
+    WHERE {
+      { # Top 5
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res_obs .
+          ?res_obs coso:measurementValue ?val_obs .
+          FILTER(isNumeric(?val_obs))
+          ?obs coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+      }
+
+      # Get all values for this substance (Full Scale GAC Percent Removal)
+      {
+        SELECT ?substance ?val
+        WHERE {
+          ?res a ext:TreatabilityResult ;
+               ext:ofContaminant ?substance ;
+               ext:usesTreatmentProcess ?proc ;
+               ext:atScale ?scale ;
+               ext:remoralType "Percent Removal" ;
+               ext:removalValue ?val .
+          ?proc ext:processName "Granular Activated Carbon" .
+          ?scale ext:scaleValue "Full" .
+        }
+      }
+
+      # Now we need to calculate counts for the median.
+      # This part is tricky because we are inside a SELECT.
+      # We can use subqueries to get the counts.
+      {
+        SELECT ?substance ?val (COUNT(?otherVal) as ?totalCount)
+        WHERE {
+           { # Same filter as above
+             SELECT ?substance ?val
+             WHERE {
+               ?res a ext:TreatabilityResult ;
+                    ext:ofContaminant ?substance ;
+                    ext:usesTreatmentProcess ?proc ;
+                    ext:atScale ?scale ;
+                    ext:remoralType "Percent Removal" ;
+                    ext:removalValue ?val .
+               ?proc ext:processName "Granular Activated Carbon" .
+               ?scale ext:scaleValue "Full" .
+             }
+           }
+           # Get all other values for the same substance
+           ?resOther a ext:TreatabilityResult ;
+                    ext:ofContaminant ?substance ;
+                    ext:usesTreatmentProcess ?procOther ;
+                    ext:atScale ?scaleOther ;
+                    ext:remoralType "Percent Removal" ;
+                    ext:removalValue ?otherVal .
+           ?procOther ext:processName "Granular Activated Carbon" .
+           ?scaleOther ext:scaleValue "Full" .
+        }
+        GROUP BY ?substance ?val
+      }
+
+      {
+        SELECT ?substance ?val (COUNT(?smallerVal) as ?smallerCount)
+        WHERE {
+           { # Same filter
+             SELECT ?substance ?val
+             WHERE {
+               ?res a ext:TreatabilityResult ;
+                    ext:ofContaminant ?substance ;
+                    ext:usesTreatmentProcess ?proc ;
+                    ext:atScale ?scale ;
+                    ext:remoralType "Percent Removal" ;
+                    ext:removalValue ?val .
+               ?proc ext:processName "Granular Activated Carbon" .
+               ?scale ext:scaleValue "Full" .
+             }
+           }
+           ?resSmaller a ext:TreatabilityResult ;
+                      ext:ofContaminant ?substance ;
+                      ext:usesTreatmentProcess ?procS ;
+                      ext:atScale ?scaleS ;
+                      ext:remoralType "Percent Removal" ;
+                      ext:removalValue ?smallerVal .
+           ?procS ext:processName "Granular Activated Carbon" .
+           ?scaleS ext:scaleValue "Full" .
+           FILTER(?smallerVal < ?val)
+        }
+        GROUP BY ?substance ?val
+      }
+
+      {
+        SELECT ?substance ?val (COUNT(?largerVal) as ?largerCount)
+        WHERE {
+           { # Same filter
+             SELECT ?substance ?val
+             WHERE {
+               ?res a ext:TreatabilityResult ;
+                    ext:ofContaminant ?substance ;
+                    ext:usesTreatmentProcess ?proc ;
+                    ext:atScale ?scale ;
+                    ext:remoralType "Percent Removal" ;
+                    ext:removalValue ?val .
+               ?proc ext:processName "Granular Activated Carbon" .
+               ?scale ext:scaleValue "Full" .
+             }
+           }
+           ?resLarger a ext:TreatabilityResult ;
+                      ext:ofContaminant ?substance ;
+                      ext:usesTreatmentProcess ?procL ;
+                      ext:atScale ?scaleL ;
+                      ext:remoralType "Percent Removal" ;
+                      ext:removalValue ?largerVal .
+           ?procL ext:processName "Granular Activated Carbon" .
+           ?scaleL ext:scaleValue "Full" .
+           FILTER(?largerVal > ?val)
+        }
+        GROUP BY ?substance ?val
+      }
+
+      FILTER(?smallerCount <= ?totalCount / 2 && ?largerCount <= ?totalCount / 2)
+    }
+    GROUP BY ?substance
+    ```
+
+    *Self-Correction:* This is becoming an enormous query. Let's see if there's a more elegant way to handle the counts.
+    I can combine the smaller/larger/total counts into one block using `FILTER` inside `COUNT`.
+
+    ```sparql
+    SELECT ?substance (AVG(?val) as ?medianPercentRemoval)
+    WHERE {
+      { # Top 5
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res_obs .
+          ?res_obs coso:measurementValue ?val_obs .
+          FILTER(isNumeric(?val_obs))
+          ?obs coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+      }
+
+      # For each substance, find all its qualifying values
+      {
+        SELECT ?substance ?val
+        WHERE {
+          ?res a ext:TreatabilityResult ;
+               ext:ofContaminant ?substance ;
+               ext:usesTreatmentProcess ?proc ;
+               ext:atScale ?scale ;
+               ext:remoralType "Percent Removal" ;
+               ext:removalValue ?val .
+          ?proc ext:processName "Granular Activated Carbon" .
+          ?scale ext:scaleValue "Full" .
+        }
+      }
+
+      # Median logic:
+      # A value is a median if the number of values below it is <= total/2
+      # and the number of values above it is <= total/2.
+      # We need to calculate these counts for each ?val.
+      # We can do this by joining the value set with itself.
+
+      {
+        SELECT ?substance ?val (COUNT(?allVals) as ?totalCount)
+        WHERE {
+          ?resAll a ext:TreatabilityResult ;
+                 ext:ofContaminant ?substance ;
+                 ext:usesTreatmentProcess ?procAll ;
+                 ext:atScale ?scaleAll ;
+                 ext:remoralType "Percent Removal" ;
+                 ext:removalValue ?allVals .
+          ?procAll ext:processName "Granular Activated Carbon" .
+          ?scaleAll ext:scaleValue "Full" .
+          # This is slightly wrong, it'll be the same for all ?val of that substance.
+          # But we need it as a variable.
+        }
+        GROUP BY ?substance
+      }
+      # Wait, ?val is not in the GROUP BY. Let's fix.
+    }
+    ```
+
+    *Correct approach for median in SPARQL:*
+    ```sparql
+    SELECT ?substance (AVG(?val) as ?medianPercentRemoval)
+    WHERE {
+      { # Top 5
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res_obs .
+          ?res_obs coso:measurementValue ?val_obs .
+          FILTER(isNumeric(?val_obs))
+          ?obs coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+      }
+
+      # Get a value and the set of all values for that substance
+      # to calculate smaller/larger counts.
+      # This is an O(N^2) join per substance, but N is small in TDB.
+
+      # a) Get a specific value for this substance
+      ?res a ext:TreatabilityResult ;
+           ext:ofContaminant ?substance ;
+           ext:usesTreatmentProcess ?proc ;
+           ext:atScale ?scale ;
+           ext:remoralType "Percent Removal" ;
+           ext:removalValue ?val .
+      ?proc ext:processName "Granular Activated Carbon" .
+      ?scale ext:scaleValue "Full" .
+
+      # b) Calculate total count for this substance
+      {
+        SELECT ?substance (COUNT(?vTotal) as ?totalCount)
+        WHERE {
+          ?rT a ext:TreatabilityResult ;
+              ext:ofContaminant ?substance ;
+              ext:usesTreatmentProcess ?pT ;
+              ext:atScale ?sT ;
+              ext:remoralType "Percent Removal" ;
+              ext:removalValue ?vTotal .
+          ?pT ext:processName "Granular Activated Carbon" .
+          ?sT ext:scaleValue "Full" .
+        }
+        GROUP BY ?substance
+      }
+
+      # c) Calculate count of values smaller than ?val
+      {
+        SELECT ?substance ?val (COUNT(?vSmaller) as ?smallerCount)
+        WHERE {
+          ?rV a ext:TreatabilityResult ;
+              ext:ofContaminant ?substance ;
+              ext:usesTreatmentProcess ?pV ;
+              ext:atScale ?sV ;
+              ext:remoralType "Percent Removal" ;
+              ext:removalValue ?val .
+          ?pV ext:processName "Granular Activated Carbon" .
+          ?sV ext:scaleValue "Full" .
+
+          ?rS a ext:TreatabilityResult ;
+              ext:ofContaminant ?substance ;
+              ext:usesTreatmentProcess ?pS ;
+              ext:atScale ?sS ;
+              ext:remoralType "Percent Removal" ;
+              ext:removalValue ?vSmaller .
+          ?pS ext:processName "Granular Activated Carbon" .
+          ?sS ext:scaleValue "Full" .
+          FILTER(?vSmaller < ?val)
+        }
+        GROUP BY ?substance ?val
+      }
+
+      # d) Calculate count of values larger than ?val
+      {
+        SELECT ?substance ?val (COUNT(?vLarger) as ?largerCount)
+        WHERE {
+          ?rV a ext:TreatabilityResult ;
+              ext:ofContaminant ?substance ;
+              ext:usesTreatmentProcess ?pV ;
+              ext:atScale ?sV ;
+              ext:remoralType "Percent Removal" ;
+              ext:removalValue ?val .
+          ?pV ext:processName "Granular Activated Carbon" .
+          ?sV ext:scaleValue "Full" .
+
+          ?rL a ext:TreatabilityResult ;
+              ext:ofContaminant ?substance ;
+              ext:usesTreatmentProcess ?pL ;
+              ext:atScale ?sL ;
+              ext:remoralType "Percent Removal" ;
+              ext:removalValue ?vLarger .
+          ?pL ext:processName "Granular Activated Carbon" .
+          ?sL ext:scaleValue "Full" .
+          FILTER(?vLarger > ?val)
+        }
+        GROUP BY ?substance ?val
+      }
+
+      FILTER(?smallerCount <= ?totalCount / 2 && ?largerCount <= ?totalCount / 2)
+    }
+    GROUP BY ?substance
+    ```
+
+    Wait, there's one detail: "the five PFAS detected most often in Maine private drinking-water wells".
+    If a substance is NOT in the TDB, it should still be one of the top 5, but `?medianPercentRemoval` will be unbound.
+    My current query uses `?res a ext:TreatabilityResult` which will filter out any top-5 substance that doesn't have a TDB entry.
+    To keep all 5 substances, I need to use an `OPTIONAL` block for the TDB part.
+
+    *Revised structure:*
+    ```sparql
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+      { # Top 5
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res_obs .
+          ?res_obs coso:measurementValue ?val_obs .
+          FILTER(isNumeric(?val_obs))
+          ?obs coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+      }
+      OPTIONAL {
+        {
+           # The median calculation block
+        }
+      }
+    }
+    ```
+
+    Now, let's refine the median calculation block to be a single subquery that returns `?medianPercentRemoval` for a given `?substance`.
+    Since a subquery can't easily return a single aggregated value like a median for an outer `?substance` without a `GROUP BY` (which would require the outer `?substance` to be inside), I'll use a nested structure.
+
+    *Wait!* There's a much easier way to do the median for a small number of values if I can just get them all. But SPARQL doesn't have `SORT()` and `INDEX()`.
+    Let's use the "smaller/larger" logic inside the `OPTIONAL` block.
+
+    ```sparql
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+      { # Top 5
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res_obs .
+          ?res_obs coso:measurementValue ?val_obs .
+          FILTER(isNumeric(?val_obs))
+          ?obs coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+      }
+      OPTIONAL {
+        SELECT ?substance (AVG(?val) as ?medianPercentRemoval)
+        WHERE {
+           # a) Get a value
+           ?res a ext:TreatabilityResult ;
+                ext:ofContaminant ?substance ;
+                ext:usesTreatmentProcess ?proc ;
+                ext:atScale ?scale ;
+                ext:remoralType "Percent Removal" ;
+                ext:removalValue ?val .
+           ?proc ext:processName "Granular Activated Carbon" .
+           ?scale ext:scaleValue "Full" .
+
+           # b) Total count for this substance
+           {
+             SELECT ?substance (COUNT(?vT) as ?totalCount)
+             WHERE {
+               ?rT a ext:TreatabilityResult ;
+                  ext:ofContaminant ?substance ;
+                  ext:usesTreatmentProcess ?pT ;
+                  ext:atScale ?sT ;
+                  ext:remoralType "Percent Removal" ;
+                  ext:removalValue ?vT .
+               ?pT ext:processName "Granular Activated Carbon" .
+               ?sT ext:scaleValue "Full" .
+             }
+             GROUP BY ?substance
+           }
+
+           # c) Smaller count
+           {
+             SELECT ?substance ?val (COUNT(?vS) as ?smallerCount)
+             WHERE {
+               ?rV a ext:TreatabilityResult ;
+                  ext:ofContaminant ?substance ;
+                  ext:usesTreatmentProcess ?pV ;
+                  ext:atScale ?sV ;
+                  ext:remoralType "Percent Removal" ;
+                  ext:removalValue ?val .
+               ?pV ext:processName "Granular Activated Carbon" .
+               ?sV ext:scaleValue "Full" .
+
+               ?rS a ext:TreatabilityResult ;
+                  ext:ofContaminant ?substance ;
+                  ext:usesTreatmentProcess ?pS ;
+                  ext:atScale ?sS ;
+                  ext:remoralType "Percent Removal" ;
+                  ext:removalValue ?vS .
+               ?pS ext:processName "Granular Activated Carbon" .
+               ?sS ext:scaleValue "Full" .
+               FILTER(?vS < ?val)
+             }
+             GROUP BY ?substance ?val
+           }
+
+           # d) Larger count
+           {
+             SELECT ?substance ?val (COUNT(?vL) as ?largerCount)
+             WHERE {
+               ?rV a ext:TreatabilityResult ;
+                  ext:ofContaminant ?substance ;
+                  ext:usesTreatmentProcess ?pV ;
+                  ext:atScale ?sV ;
+                  ext:remoralType "Percent Removal" ;
+                  ext:removalValue ?val .
+               ?pV ext:processName "Granular Activated Carbon" .
+               ?sV ext:scaleValue "Full" .
+
+               ?rL a ext:TreatabilityResult ;
+                  ext:ofContaminant ?substance ;
+                  ext:usesTreatmentProcess ?pL ;
+                  ext:atScale ?sL ;
+                  ext:remoralType "Percent Removal" ;
+                  ext:removalValue ?vL .
+               ?pL ext:processName "Granular Activated Carbon" .
+               ?sL ext:scaleValue "Full" .
+               FILTER(?vL > ?val)
+             }
+             GROUP BY ?substance ?val
+           }
+           FILTER(?smallerCount <= ?totalCount / 2 && ?largerCount <= ?totalCount / 2)
+        }
+        GROUP BY ?substance
+      }
+    }
+    ```
+
+    *Wait*, one more check. The `OPTIONAL` block with a `SELECT` might not work as expected in all SPARQL engines (the `?substance` inside the `SELECT` might not be linked to the `?substance` outside).
+    The correct way is to put the logic inside the `OPTIONAL` without a `SELECT` if possible, or use a subquery that is compatible.
+    Actually, if I use a subquery inside `OPTIONAL`, the variables are joined.
+
+    One last detail: "detected most often". If there's a tie for 5th place, the query just takes 5. This is standard for `LIMIT 5`.

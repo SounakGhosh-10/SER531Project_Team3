@@ -3,14 +3,17 @@
 #SBATCH -p public
 #SBATCH -q public
 #SBATCH -J exec-answers
-#SBATCH -c 8
-#SBATCH --mem=32G
+#SBATCH -c 12
+#SBATCH --mem=128G
 #SBATCH -t 0-06:00
 #SBATCH -o /scratch/sghos104/SER531Project/SER531Project_Team3/slm/jobs/logs/exec_answers_%j.log
 # Run and score queries on the combined graph of one or more builds (CPU only).
 #   sbatch slm/jobs/exec_answers.sbatch answerer human qwen3.5-27b-r2-s1     # method C, both answerers
 #   sbatch slm/jobs/exec_answers.sbatch ported qwen3.5-27b-r2-s1             # method B
-# One time limit for every query: 900 s (slm/exec_answers.py).
+# One time limit for every query: 900 s (slm/exec_answers.py). 128 GB and at most six queries at a time, so
+# that the graph store stays in memory (with 32 GB and nine at a time every query ran about five times slower).
+# Optional: WORKERS=n (queries at a time), TAG=name (trial run into results/work_r2/exec_trials/), REDO=1
+# (answerer mode: score again runs that already have a score).
 # Positive control of method B (exit code 3 unless every gold answer is reproduced):
 #   sbatch --export=ALL,REQUIRE_EXACT=1 slm/jobs/exec_answers.sbatch ported human
 # S1 to S3 (no TDB term, same query text for every build), once on one build:
@@ -27,7 +30,7 @@ trap 'rm -rf "$STORE"' EXIT
 echo "== $(date) host=$(hostname) job=$SLURM_JOB_ID mode=$MODE graphs=$* store=$STORE"
 RC=0
 for G in "$@"; do
-  python slm/exec_answers.py "$MODE" --graph "$G" --store-root "$STORE" ${REQUIRE_EXACT:+--require-exact} ${SAWGRAPH_ONLY:+--sawgraph-only} || RC=$?
+  python slm/exec_answers.py "$MODE" --graph "$G" --store-root "$STORE" ${REQUIRE_EXACT:+--require-exact} ${SAWGRAPH_ONLY:+--sawgraph-only} ${WORKERS:+--workers $WORKERS} ${TAG:+--tag $TAG} ${REDO:+--redo} || RC=$?
   rm -rf "$STORE/$G"
 done
 echo "== $(date) exit $RC"

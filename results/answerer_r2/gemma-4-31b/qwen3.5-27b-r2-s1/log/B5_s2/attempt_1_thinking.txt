@@ -1,0 +1,454 @@
+The goal is to find treatment processes that achieve at least 90% removal for *all* distinct PFAS detected at the private drinking-water well(s) that have the *most* distinct PFAS detected.
+
+    *   Private drinking-water well: Sample point with `coso:ofFeatureType me_egad:featureType.PWSW`.
+    *   Detected PFAS: An observation (`coso:ContaminantObservation`) linked to a sample point (via `coso:observedAtSamplePoint`), where the result's `coso:measurementValue` is a number (not "non-detect" or "non-quantified").
+    *   Distinct PFAS: `coso:ofDSSToxSubstance` links to a substance.
+    *   Well with the most distinct PFAS:
+        1.  Count distinct `coso:ofDSSToxSubstance` for each `coso:SamplePoint` with `coso:ofFeatureType me_egad:featureType.PWSW`.
+        2.  Find the maximum count.
+        3.  Identify the well(s) matching this maximum.
+
+    *   Removal Result: `ext:TreatabilityResult`.
+    *   Full-scale study: `ext:atScale` points to an `ext:StudyScale` with `ext:scaleValue "Full"`.
+    *   At least 90% removal:
+        - `ext:remoralType "Percent Removal"`.
+        - `ext:removalValue >= 90`.
+        - *Or* `ext:hasRemovalQualifier` points to `ext:QualifierGreater` (which is ">"). Note: The definition says "A `>` in `removal_qualifier` means the true value is higher than `removal_value`". So if `ext:hasRemovalQualifier` is `ext:QualifierGreater` and `ext:removalValue` is 90, it counts. Actually, the rule is: `removal_value` is 90 or more AND `removal_type` is "Percent Removal". If `removal_qualifier` is `>`, the true value is higher than `removal_value`. So if `removal_value` is 89 and qualifier is `>`, is it 90%? No, the definition says "removal_value is 90 or more... A `>` in `removal_qualifier` means the true value is higher than `removal_value`". This implies `removal_value >= 90` is the primary condition. Let's re-read: "At least 90% removal: `removal_value` is 90 or more and `removal_type` is "Percent Removal". A `>` in `removal_qualifier` means the true value is higher than `removal_value`."
+        - Wait, if `removal_value` is 90 and the qualifier is `>`, then the result is $>90\%$, which is $\ge 90\%$. If `removal_value` is 95 and no qualifier, it's $\ge 90\%$. If `removal_value` is 85 and qualifier is `>`, it's $>85\%$, but not necessarily $\ge 90\%$. So the condition is simply `ext:removalValue >= 90` and `ext:remoralType = "Percent Removal"`. The qualifier part just adds context but doesn't lower the threshold for `removalValue`.
+
+    1.  **Find the well(s) with the maximum number of distinct PFAS detected.**
+        *   Select sample points with `coso:ofFeatureType me_egad:featureType.PWSW`.
+        *   Join with observations (`coso:observedAtSamplePoint`).
+        *   Join with results (`coso:hasResult`).
+        *   Filter results where `coso:measurementValue` is a number (using `xsd:decimal` or `xsd:integer` check, or just checking it's not "non-detect"/"non-quantified").
+        *   Join with substances (`coso:ofDSSToxSubstance`).
+        *   Group by sample point, count distinct substances.
+        *   Identify the sample point(s) with the max count.
+
+    2.  **Get the list of PFAS detected at those specific well(s).**
+        *   Once the top well(s) are found, retrieve all the distinct substances detected there.
+
+    3.  **Find treatment processes that remove all those PFAS by at least 90% in full-scale studies.**
+        *   For each identified substance, find the treatment processes (`ext:TreatmentProcess`) that have a result (`ext:TreatabilityResult`):
+            - `ext:ofContaminant` = substance.
+            - `ext:atScale` = Full Scale (`ext:scaleValue "Full"`).
+            - `ext:remoralType` = "Percent Removal".
+            - `ext:removalValue >= 90`.
+        *   We need the process that appears for *every* one of those substances.
+
+    *   **Subquery 1: Find the Max Count.**
+        ```sparql
+        SELECT (MAX(?count) AS ?maxCount)
+        WHERE {
+          SELECT ?well (COUNT(DISTINCT ?substance) AS ?count)
+          WHERE {
+            ?well coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs coso:observedAtSamplePoint ?well ;
+                  coso:hasResult ?res ;
+                  coso:ofDSSToxSubstance ?substance .
+            ?res coso:measurementValue ?val .
+            FILTER(isNumeric(?val))
+          }
+          GROUP BY ?well
+        }
+        ```
+
+    *   **Subquery 2: Find the Well(s) and their PFAS.**
+        ```sparql
+        SELECT ?substance
+        WHERE {
+          {
+            SELECT ?well
+            WHERE {
+              ?well coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs coso:observedAtSamplePoint ?well ;
+                    coso:hasResult ?res ;
+                    coso:ofDSSToxSubstance ?substance .
+              ?res coso:measurementValue ?val .
+              FILTER(isNumeric(?val))
+            }
+            GROUP BY ?well
+            HAVING (COUNT(DISTINCT ?substance) = (
+               SELECT (MAX(?c) AS ?maxC)
+               WHERE {
+                 SELECT ?w (COUNT(DISTINCT ?s) AS ?c)
+                 WHERE {
+                   ?w coso:ofFeatureType me_egad:featureType.PWSW .
+                   ?o coso:observedAtSamplePoint ?w ;
+                       coso:hasResult ?r ;
+                       coso:ofDSSToxSubstance ?s .
+                   ?r coso:measurementValue ?v .
+                   FILTER(isNumeric(?v))
+                 }
+                 GROUP BY ?w
+               }
+            ))
+          }
+          ?obs coso:observedAtSamplePoint ?well ;
+                coso:hasResult ?res ;
+                coso:ofDSSToxSubstance ?substance .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        ```
+        *Self-correction:* If there are multiple wells tying for the most, the question says "the answer covers each of them". This means we need to find all PFAS detected at *any* of those top wells. Wait, reread: "For the private drinking-water well with the most distinct PFAS detected, which treatment processes have a full-scale study reporting at least 90% removal for each of those PFAS?"
+        If there are multiple wells (A and B) tying for the most, does "each of those PFAS" mean "the PFAS detected at A" AND "the PFAS detected at B" (union), or does it mean we evaluate the condition separately for each well?
+        Usually, in these tasks, if multiple entities tie for a "most" property, we treat the set of substances as the union or the result is the intersection of processes that work for each. Let's look at the phrasing: "For the private drinking-water well ... which treatment processes ... for each of those PFAS?".
+        If well A has {P1, P2} and well B has {P3, P4}, and both have 2 (the max), then "those PFAS" are {P1, P2} for A and {P3, P4} for B.
+        Wait, the phrasing "the private drinking-water well" (singular) suggests there might be one, but "If several wells tie, the answer covers each of them" clarifies.
+        This means:
+        For each well $W \in \{wells\_with\_max\_PFAS\}$:
+          Find processes $P$ that remove $\ge 90\%$ of all PFAS $S \in \{PFAS\_detected\_at\_W\}$.
+        The final result is the union of these processes? Or processes that work for all PFAS in all top wells?
+        "the answer covers each of them" usually implies that if well A is a top well, the processes that work for A's PFAS are part of the answer, and if well B is also a top well, the processes that work for B's PFAS are also part of the answer.
+        Let's refine:
+        Find the set of wells with the max count.
+        For each such well, find processes that work for *all* of that well's PFAS.
+        The output is the union of such processes.
+
+    *   **Wait, let's re-read again:** "For the private drinking-water well with the most distinct PFAS detected... If several wells tie, the answer covers each of them."
+        This is a bit ambiguous. Does "covers each of them" mean:
+        1.  Find the set of all PFAS detected at *any* of the tied wells, and find processes that remove *all* of those.
+        2.  Find processes that remove all PFAS of well A, and processes that remove all PFAS of well B... and union the process lists.
+        Given the phrasing "for each of those PFAS", it's more likely to mean: "For any well that is 'the' well (i.e., one of the ones with the max), which processes work for that well's PFAS?".
+        Let's assume interpretation 2: Union of (processes that work for all PFAS of well $W_i$).
+
+    *   **Let's refine the logic for "Process $P$ works for all PFAS of well $W$":**
+        This is a classic "all" query.
+        `COUNT(DISTINCT PFAS of well W) = COUNT(DISTINCT PFAS of well W that P removes >= 90%)`
+
+    *   **Step-by-Step Query Construction:**
+
+        *Subquery A: Find max count of distinct PFAS at any PWSW.*
+        ```sparql
+        SELECT (MAX(?cnt) AS ?maxCnt)
+        WHERE {
+          SELECT ?w (COUNT(DISTINCT ?s) AS ?cnt)
+          WHERE {
+            ?w coso:ofFeatureType me_egad:featureType.PWSW .
+            ?o coso:observedAtSamplePoint ?w ;
+                coso:hasResult ?r ;
+                coso:ofDSSToxSubstance ?s .
+            ?r coso:measurementValue ?v .
+            FILTER(isNumeric(?v))
+          }
+          GROUP BY ?w
+        }
+        ```
+
+        *Subquery B: Find the well(s) and their substance sets.*
+        ```sparql
+        SELECT ?well (COUNT(DISTINCT ?substance) AS ?wellPfasCount)
+        WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?well ;
+                coso:hasResult ?res ;
+                coso:ofDSSToxSubstance ?substance .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?well
+        HAVING (COUNT(DISTINCT ?substance) = (
+          SELECT (MAX(?cnt) AS ?maxCnt)
+          WHERE {
+            SELECT ?w (COUNT(DISTINCT ?s) AS ?cnt)
+            WHERE {
+              ?w coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?w ;
+                  coso:hasResult ?r ;
+                  coso:ofDSSToxSubstance ?s .
+              ?r coso:measurementValue ?v .
+              FILTER(isNumeric(?v))
+            }
+            GROUP BY ?w
+          }
+        ))
+        ```
+
+        *Final Query:*
+        ```sparql
+        SELECT DISTINCT ?processName
+        WHERE {
+          # 1. Find the wells with the most distinct PFAS
+          {
+            SELECT ?well (COUNT(DISTINCT ?substance) AS ?wellPfasCount)
+            WHERE {
+              ?well coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs coso:observedAtSamplePoint ?well ;
+                    coso:hasResult ?res ;
+                    coso:ofDSSToxSubstance ?substance .
+              ?res coso:measurementValue ?val .
+              FILTER(isNumeric(?val))
+            }
+            GROUP BY ?well
+            HAVING (COUNT(DISTINCT ?substance) = (
+              SELECT (MAX(?cnt) AS ?maxCnt)
+              WHERE {
+                SELECT ?w (COUNT(DISTINCT ?s) AS ?cnt)
+                WHERE {
+                  ?w coso:ofFeatureType me_egad:featureType.PWSW .
+                  ?o coso:observedAtSamplePoint ?w ;
+                      coso:hasResult ?r ;
+                      coso:ofDSSToxSubstance ?s .
+                  ?r coso:measurementValue ?v .
+                  FILTER(isNumeric(?v))
+                }
+                GROUP BY ?w
+              }
+            ))
+          }
+
+          # 2. For these wells, find processes that cover all their PFAS
+          ?process ext:processName ?processName .
+
+          # Count how many of the well's PFAS are removed by this process at 90%+ Full Scale
+          {
+            SELECT ?well ?process (COUNT(DISTINCT ?substance) AS ?removedCount)
+            WHERE {
+              ?well coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs coso:observedAtSamplePoint ?well ;
+                    coso:hasResult ?res ;
+                    coso:ofDSSToxSubstance ?substance .
+              ?res coso:measurementValue ?val .
+              FILTER(isNumeric(?val))
+
+              ?treatRes ext:ofContaminant ?substance ;
+                        ext:usesTreatmentProcess ?process ;
+                        ext:atScale ?scale .
+              ?scale ext:scaleValue "Full" .
+              ?treatRes ext:remoralType "Percent Removal" ;
+                        ext:removalValue ?remVal .
+              FILTER(?remVal >= 90)
+            }
+            GROUP BY ?well ?process
+          }
+
+          # This process must remove all distinct PFAS found at the well
+          FILTER(?removedCount = ?wellPfasCount)
+        }
+        ```
+
+    Wait, the `?process` in the `{ SELECT ... }` subquery needs to be linked back to `?processName`. The subquery needs to be structured carefully.
+
+    Correcting the subquery structure:
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      # Get the well(s) with the most distinct PFAS and their counts
+      {
+        SELECT ?well (COUNT(DISTINCT ?substance) AS ?wellPfasCount)
+        WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?well ;
+                coso:hasResult ?res ;
+                coso:ofDSSToxSubstance ?substance .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?well
+        HAVING (COUNT(DISTINCT ?substance) = (
+          SELECT (MAX(?cnt) AS ?maxCnt)
+          WHERE {
+            SELECT ?w (COUNT(DISTINCT ?s) AS ?cnt)
+            WHERE {
+              ?w coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?w ;
+                  coso:hasResult ?r ;
+                  coso:ofDSSToxSubstance ?s .
+              ?r coso:measurementValue ?v .
+              FILTER(isNumeric(?v))
+            }
+            GROUP BY ?w
+          }
+        ))
+      }
+
+      # For these wells, find processes that cover all their PFAS
+      ?process ext:processName ?processName .
+
+      # Sub-filter for the specific well
+      {
+        SELECT ?well ?process (COUNT(DISTINCT ?substance) AS ?removedCount)
+        WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?well ;
+                coso:hasResult ?res ;
+                coso:ofDSSToxSubstance ?substance .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+
+          ?treatRes ext:ofContaminant ?substance ;
+                    ext:usesTreatmentProcess ?process ;
+                    ext:atScale ?scale .
+          ?scale ext:scaleValue "Full" .
+          ?treatRes ext:remoralType "Percent Removal" ;
+                    ext:removalValue ?remVal .
+          FILTER(?remVal >= 90)
+        }
+        GROUP BY ?well ?process
+      }
+
+      FILTER(?removedCount = ?wellPfasCount)
+    }
+    ```
+
+    *   `isNumeric(?val)` is a standard SPARQL 1.1 function.
+    *   `ext:removalValue >= 90` is correct.
+    *   `ext:scaleValue "Full"` is correct.
+    *   `ext:remoralType "Percent Removal"` is correct. (Note the typo in the ontology `ext:remoralType`, I must use the one provided in the ontology).
+    *   The `HAVING` clause uses a subquery for the max count, which is valid in SPARQL 1.1.
+    *   The logic for "all PFAS of the well" is handled by comparing the count of PFAS removed by the process to the total count of PFAS at the well.
+
+    One detail: `coso:ofDSSToxSubstance` is used for counting distinct substances. The treatability result `ext:ofContaminant` is also linked to a `coso:Substance`. This alignment is correct.
+
+    Is `?val` really a number? The definition says "the result's `coso:measurementValue` is a number. The other values are the strings 'non-detect' and 'non-quantified'". `isNumeric()` checks if the value is of a numeric type. If it's a string "11.4", `isNumeric()` might be false. However, in the example `coso:measurementValue 11.4`, it's a decimal literal. So `isNumeric` should work.
+
+    One more check: `ext:remoralType` is indeed the property name in the extension ontology.
+
+    Wait, in the final block, I have two `SELECT` blocks. One inside the other? No, they are just joined in the `WHERE` clause.
+    Actually, the structure `?process ext:processName ?processName . { SELECT ... }` means the `?process` and `?well` variables are bound. This is valid.
+
+    Wait, there's a potential problem: the `{ SELECT ?well ?process (COUNT(DISTINCT ?substance) AS ?removedCount) ... }` subquery will calculate `removedCount` for *all* wells and *all* processes in the database, which might be very slow.
+    A more efficient way would be:
+    1. Find the well(s) $W_{max}$.
+    2. Find the set of substances $S_{W}$ for each $W \in W_{max}$.
+    3. Find processes $P$ that remove $\ge 90\%$ of all $s \in S_{W}$.
+
+    Let's try to optimize:
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      {
+        # Get the well(s) with the most distinct PFAS
+        SELECT ?well (COUNT(DISTINCT ?substance) AS ?wellPfasCount)
+        WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?well ;
+                coso:hasResult ?res ;
+                coso:ofDSSToxSubstance ?substance .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?well
+        HAVING (COUNT(DISTINCT ?substance) = (
+          SELECT (MAX(?cnt) AS ?maxCnt)
+          WHERE {
+            SELECT ?w (COUNT(DISTINCT ?s) AS ?cnt)
+            WHERE {
+              ?w coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?w ;
+                  coso:hasResult ?r ;
+                  coso:ofDSSToxSubstance ?s .
+              ?r coso:measurementValue ?v .
+              FILTER(isNumeric(?v))
+            }
+            GROUP BY ?w
+          }
+        ))
+      }
+
+      # Find processes that remove all of this well's PFAS
+      ?process ext:processName ?processName .
+      {
+        SELECT ?well ?process (COUNT(DISTINCT ?substance) AS ?removedCount)
+        WHERE {
+          # Only look at the wells we care about (this part is tricky in a subquery)
+          # Let's just list the constraints here and the outer JOIN will filter ?well
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?well ;
+                coso:hasResult ?res ;
+                coso:ofDSSToxSubstance ?substance .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+
+          ?treatRes ext:ofContaminant ?substance ;
+                    ext:usesTreatmentProcess ?process ;
+                    ext:atScale ?scale .
+          ?scale ext:scaleValue "Full" .
+          ?treatRes ext:remoralType "Percent Removal" ;
+                    ext:removalValue ?remVal .
+          FILTER(?remVal >= 90)
+        }
+        GROUP BY ?well ?process
+      }
+      FILTER(?removedCount = ?wellPfasCount)
+    }
+    ```
+    Actually, to make it more efficient, the `?well` in the inner `SELECT` should be constrained by the `?well` in the outer `SELECT`. But in SPARQL, a `SELECT` subquery is evaluated *independently* first. To pass a variable into a subquery, you can't. You have to use a `FILTER` or a `JOIN` after the subquery.
+    So, the inner `SELECT` must be converted to a set of triples or the logic moved.
+
+    Alternative:
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      # Well with most PFAS
+      {
+        SELECT ?well (COUNT(DISTINCT ?substance) AS ?wellPfasCount)
+        WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?well ;
+                coso:hasResult ?res ;
+                coso:ofDSSToxSubstance ?substance .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?well
+        HAVING (COUNT(DISTINCT ?substance) = (
+          SELECT (MAX(?cnt) AS ?maxCnt)
+          WHERE {
+            SELECT ?w (COUNT(DISTINCT ?s) AS ?cnt)
+            WHERE {
+              ?w coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o coso:observedAtSamplePoint ?w ;
+                  coso:hasResult ?r ;
+                  coso:ofDSSToxSubstance ?s .
+              ?r coso:measurementValue ?v .
+              FILTER(isNumeric(?v))
+            }
+            GROUP BY ?w
+          }
+        ))
+      }
+
+      # Process that removes at least 90% of one of the substances of the well
+      ?process ext:processName ?processName .
+      ?treatRes ext:ofContaminant ?substance ;
+                ext:usesTreatmentProcess ?process ;
+                ext:atScale ?scale .
+      ?scale ext:scaleValue "Full" .
+      ?treatRes ext:remoralType "Percent Removal" ;
+                ext:removalValue ?remVal .
+      FILTER(?remVal >= 90)
+
+      # The substance must be one of those detected at the top well
+      ?obs coso:observedAtSamplePoint ?well ;
+            coso:hasResult ?res ;
+            coso:ofDSSToxSubstance ?substance .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+
+      # Now we need to ensure this process removes ALL substances of the well
+      # We can do this with a second subquery or a HAVING clause
+    }
+    GROUP BY ?processName ?well ?wellPfasCount
+    HAVING (COUNT(DISTINCT ?substance) = ?wellPfasCount)
+    ```
+    Wait, this `GROUP BY` approach is better. Let's refine it.
+    Outer `SELECT DISTINCT ?processName`
+    Inner `WHERE`:
+    1. `?well` and `?wellPfasCount` (the top well(s)).
+    2. `?process` and `?processName`.
+    3. `?substance` is detected at `?well` AND `?process` removes `?substance` $\ge 90\%$ Full Scale.
+    4. `GROUP BY ?processName ?well ?wellPfasCount`
+    5. `HAVING (COUNT(DISTINCT ?substance) = ?wellPfasCount)`
+
+    Wait, if I `GROUP BY ?processName ?well ?wellPfasCount`, then `COUNT(DISTINCT ?substance)` will count how many PFAS of that specific well were removed by that specific process. If that count equals the total PFAS of that well, then the process works for that well.
+
+    This looks solid.
+
+    *   Max Count Subquery: Correct.
+    *   Filtering for PWSW: `coso:ofFeatureType me_egad:featureType.PWSW`.
+    *   Detected PFAS: `coso:measurementValue` is numeric.
+    *   Substances: `coso:ofDSSToxSubstance`.
+    *   TDB Treatment: `ext:usesTreatmentProcess`, `ext:atScale`, `ext:scaleValue "Full"`, `ext:remoralType "Percent Removal"`, `ext:removalValue >= 90`.
+    *   Result Column: `?processName`.

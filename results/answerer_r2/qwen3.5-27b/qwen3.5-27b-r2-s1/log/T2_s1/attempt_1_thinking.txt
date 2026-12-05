@@ -1,0 +1,430 @@
+The user wants a SPARQL query to find the highest percent removal reported for PFOA by ion exchange at full scale, and the study that reported it.
+
+1.  **Identify the target substance**: PFOA.
+    *   From the definitions: "PFOS / PFOA in SAWGraph: the substances `dsstox:DTXSID3031864` and `dsstox:DTXSID8031865`".
+    *   So, PFOA corresponds to `dsstox:DTXSID8031865`.
+    *   I need to check the TDB side to see how PFOA is represented there. The TDB rows use `ext:ofContaminant` linking to DSSTox IDs or local substance IDs.
+    *   The extension ontology defines `ext:ofContaminant` linking `ext:TreatabilityResult` to `coso:Substance`.
+    *   I need to find the TDB result rows where the contaminant is PFOA.
+    *   In the TDB data example, `dsstox:DTXSID3031860` (PFDA) is used. PFOA should be `dsstox:DTXSID8031865`. I should query for results where `ext:ofContaminant` is `dsstox:DTXSID8031865`.
+
+2.  **Identify the treatment process**: Ion exchange.
+    *   The TDB data uses `ext:usesTreatmentProcess` linking to `ext:TreatmentProcess`.
+    *   The `ext:TreatmentProcess` has a property `ext:processName`.
+    *   I need to filter for `ext:processName` containing "Ion Exchange" or exactly matching it. Looking at the example `data:treatment_process.Aeration_and_Air_Stripping`, the name is "Aeration and Air Stripping".
+    *   I should look for a process name like "Ion Exchange". Since I don't have the full list of process names, I'll assume the string is "Ion Exchange".
+
+3.  **Identify the scale**: Full scale.
+    *   The TDB data uses `ext:atScale` linking to `ext:StudyScale`.
+    *   The `ext:StudyScale` has `ext:scaleValue`.
+    *   I need to filter for `ext:scaleValue` = "Full".
+    *   There is a named individual `ext:FullScale` with `ext:scaleValue "Full"`. I can use that or the value.
+
+4.  **Identify the removal metric**: Percent removal.
+    *   The TDB data uses `ext:remoralType` = "Percent Removal".
+    *   The TDB data uses `ext:removalValue` for the numeric value.
+    *   The definition says: "At least 90% removal: `removal_value` is 90 or more and `removal_type` is "Percent Removal". A `>` in `removal_qualifier` means the true value is higher than `removal_value`."
+    *   The question asks for the "highest percent removal reported".
+    *   I need to maximize `ext:removalValue`.
+    *   There is a `ext:hasRemovalQualifier`. If it is `ext:QualifierGreater` (">"), the value is a lower bound. Usually, for "highest reported", we take the number as reported. If there's a ">", it implies > X. But typically queries ask for the value stored. Let's look at the definition of "Reported removal result": "a TDB row for that compound and process with a non-empty `removal_raw`."
+    *   The question asks for "highest percent removal reported". I will select the max `ext:removalValue`.
+    *   Wait, the definition "At least 90% removal" mentions qualifiers. But for "highest percent removal", I just need the max value. If there's a qualifier, it might affect interpretation, but usually, the numeric value is what's queried.
+    *   Let's check the columns required: `?maxRemoval`, `?referenceNumber`.
+
+5.  **Construct the query**:
+    *   Select `?maxRemoval`, `?referenceNumber`.
+    *   Find `?result` (TreatabilityResult).
+    *   Filter `ext:ofContaminant` = `dsstox:DTXSID8031865` (PFOA).
+    *   Filter `ext:usesTreatmentProcess` -> `?process` where `?process` has `ext:processName` "Ion Exchange".
+    *   Filter `ext:atScale` -> `?scale` where `?scale` has `ext:scaleValue` "Full".
+    *   Filter `ext:remoralType` = "Percent Removal".
+    *   Get `ext:removalValue` as `?maxRemoval`.
+    *   Get `ext:hasStudy` -> `?study` where `?study` has `ext:referenceNumber` as `?referenceNumber`.
+    *   Aggregate: I need the *highest* percent removal. So I should use `MAX(?removalValue)` and return the corresponding reference number.
+    *   However, SPARQL aggregation usually groups. If I want the row with the max value, I might need a subquery or `ORDER BY` + `LIMIT 1`.
+    *   Given "one row per study" in the answer columns description ("one row per study" usually implies if multiple studies have the same max, list them? Or just the top one?). The question asks "What is the highest percent removal... and which study reported it?". This implies a single top value. If multiple studies report the exact same highest value, both should probably be returned.
+    *   Let's use a subquery to find the max value, then join back to get the study.
+    *   Or simply `ORDER BY DESC(?removalValue) LIMIT 1`. But if there are ties, `LIMIT 1` might arbitrarily pick one. The instruction says "one row per study". This phrasing is slightly ambiguous. Does it mean "If multiple studies have the max, show all"? Usually "which study reported it" implies the specific study associated with the max value. If there's a tie, there are multiple studies. I should return all studies that reported the max value.
+    *   Strategy:
+        1.  Find all relevant results with their removal values.
+        2.  Find the maximum value among them.
+        3.  Select results that have that maximum value.
+        4.  Project `?maxRemoval` and `?referenceNumber`.
+
+    *   Wait, the instruction says: "Your query must return exactly these columns... `?maxRemoval`: the highest percent removal, `?referenceNumber`: the TDB reference number of the study that reported it; one row per study".
+    *   This suggests if there are multiple studies with the same max removal, I should list them all (one row per study).
+
+    *   Prefixes needed:
+        *   `ext:` for the TDB extension ontology (`http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s1#`).
+        *   `dsstox:` for the substance.
+        *   `xsd:` for datatypes.
+        *   `rdfs:` for labels if needed (though I'll use values).
+        *   Standard prefixes provided in the prompt's Prefixes section.
+
+    *   Substance ID for PFOA: `dsstox:DTXSID8031865`.
+    *   Process Name: "Ion Exchange".
+    *   Scale: "Full".
+    *   Removal Type: "Percent Removal".
+
+    *   Query structure:
+        ```sparql
+        SELECT ?maxRemoval ?referenceNumber
+        WHERE {
+          {
+            SELECT (MAX(?val) AS ?maxVal)
+            WHERE {
+              ?result a ext:TreatabilityResult ;
+                      ext:ofContaminant dsstox:DTXSID8031865 ;
+                      ext:usesTreatmentProcess ?proc ;
+                      ext:atScale ?scale ;
+                      ext:remoralType "Percent Removal" ;
+                      ext:removalValue ?val .
+              ?proc ext:processName "Ion Exchange" .
+              ?scale ext:scaleValue "Full" .
+            }
+          }
+          ?result a ext:TreatabilityResult ;
+                  ext:ofContaminant dsstox:DTXSID8031865 ;
+                  ext:usesTreatmentProcess ?proc ;
+                  ext:atScale ?scale ;
+                  ext:remoralType "Percent Removal" ;
+                  ext:removalValue ?maxRemoval ;
+                  ext:hasStudy ?study .
+          ?proc ext:processName "Ion Exchange" .
+          ?scale ext:scaleValue "Full" .
+          ?study ext:referenceNumber ?referenceNumber .
+          FILTER(?maxRemoval = ?maxVal)
+        }
+        ```
+    *   Wait, I need to make sure I use the correct namespace for `ext`. The prompt says:
+        `@prefix : <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s1#> .` in the extension ontology.
+        In the TDB data example: `@prefix ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s1#> .`
+        So I should declare `PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s1#>`.
+        The prompt's "Prefixes" section does not include `ext:`. I must declare it.
+        The prompt's "Prefixes" section includes `dsstox:`, `xsd:`, `rdfs:`, `rdf:`, `kwgr:`, `frs:`, `fio:`, `hyf:`, `coso:`, etc.
+        I need to add `ext:`.
+
+    *   Wait, checking the TDB data example again.
+        `data:result.r0742 a ext:TreatabilityResult ;`
+        `ext:ofContaminant dsstox:DTXSID3031860, dsstox:DTXSID40892481 ;`
+        `ext:usesTreatmentProcess data:treatment_process.Aeration_and_Air_Stripping .`
+        `data:treatment_process.Aeration_and_Air_Stripping a ext:TreatmentProcess ; ext:processName "Aeration and Air Stripping"^^xsd:string .`
+        `ext:atScale data:scale.Full .`
+        `data:scale.Full a ext:StudyScale ; ext:scaleValue "Full"^^xsd:string .`
+        `ext:hasStudy data:study.2441 .`
+        `data:study.2441 a ext:TreatabilityStudy ; ext:referenceNumber 2441 .`
+        `ext:removalValue -33.0 ;`
+        `ext:remoralType "Percent Removal"^^xsd:string ;`
+
+    *   So the path is correct.
+    *   Substance: PFOA is `dsstox:DTXSID8031865`.
+    *   Process Name: "Ion Exchange".
+    *   Scale Value: "Full".
+    *   Removal Type: "Percent Removal".
+    *   I need to handle the case where `removalRaw` is non-empty (Definition: "Reported removal result: a TDB row for that compound and process with a non-empty `removal_raw`"). I should check `ext:removalRaw`. In the example, it's `"<-33#"^^xsd:string`. It exists.
+    *   Wait, is `removalRaw` guaranteed to exist if `removalValue` exists? The definition says "Reported removal result... with a non-empty `removal_raw`". I should probably filter on `ext:removalRaw` being bound and not empty.
+    *   However, `removalValue` is what I'm maximizing.
+    *   Let's check the definition of "highest percent removal reported".
+    *   I will assume `removalValue` is the number to maximize.
+    *   One detail: "A `>` in `removal_qualifier` means the true value is higher than `removal_value`."
+    *   If a result has `removalValue` 90 and `qualifier` `>`, the true value is > 90. If another result has `removalValue` 95 and no qualifier, 95 is higher than 90.
+    *   If I have `> 99` and `98`, `> 99` is higher.
+    *   However, SPARQL comparisons on strings or numbers might not handle `>` qualifiers natively in the value. The value stored is 99.
+    *   Given the complexity, and the instruction "highest percent removal reported", usually refers to the numeric value stored in `removalValue`. The qualifier is metadata.
+    *   I will simply maximize `ext:removalValue`.
+    *   Wait, I should check if there are multiple `ext:ofContaminant` per result. In the example: `ext:ofContaminant dsstox:DTXSID3031860, dsstox:DTXSID40892481`.
+    *   So a result can apply to multiple substances. I need to ensure `dsstox:DTXSID8031865` is one of them.
+    *   `ext:ofContaminant dsstox:DTXSID8031865` will match if it's in the list.
+
+    *   Refining the query:
+        ```sparql
+        PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s1#>
+        PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+        PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+        PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+
+        SELECT ?maxRemoval ?referenceNumber
+        WHERE {
+          SUBQUERY {
+            SELECT (MAX(?val) AS ?maxVal)
+            WHERE {
+              ?result a ext:TreatabilityResult ;
+                      ext:ofContaminant dsstox:DTXSID8031865 ;
+                      ext:usesTreatmentProcess ?proc ;
+                      ext:atScale ?scale ;
+                      ext:remoralType "Percent Removal" ;
+                      ext:removalValue ?val ;
+                      ext:removalRaw ?raw .
+              FILTER(STRLEN(?raw) > 0)
+              ?proc ext:processName "Ion Exchange" .
+              ?scale ext:scaleValue "Full" .
+            }
+          }
+          ?result a ext:TreatabilityResult ;
+                  ext:ofContaminant dsstox:DTXSID8031865 ;
+                  ext:usesTreatmentProcess ?proc ;
+                  ext:atScale ?scale ;
+                  ext:remoralType "Percent Removal" ;
+                  ext:removalValue ?maxRemoval ;
+                  ext:removalRaw ?raw ;
+                  ext:hasStudy ?study .
+          FILTER(STRLEN(?raw) > 0)
+          ?proc ext:processName "Ion Exchange" .
+          ?scale ext:scaleValue "Full" .
+          ?study ext:referenceNumber ?referenceNumber .
+          FILTER(?maxRemoval = ?maxVal)
+        }
+        ```
+    *   Wait, SPARQL 1.1 `SUBQUERY` syntax is `VALUES` or `SELECT` inside `WHERE`? No, it's `SELECT ... WHERE { SUBQUERY { ... } }`. Actually, standard SPARQL 1.1 uses a subquery in the `WHERE` clause like this:
+        ```sparql
+        {
+          SELECT (MAX(?val) AS ?maxVal)
+          WHERE { ... }
+        }
+        ```
+        This is a subquery block.
+        However, I need to be careful with variable scoping. `?maxVal` is bound in the outer scope.
+        Also, I need to ensure `?maxRemoval` in the outer part matches `?maxVal`.
+        Wait, `?maxRemoval` is the variable I select. In the outer part, I bind `?maxRemoval` to `ext:removalValue`. Then I filter `?maxRemoval = ?maxVal`.
+        This works.
+
+    *   One detail: The prompt says "one row per study".
+    *   If multiple results from the same study have the same max removal, I should deduplicate by study?
+    *   "which study reported it". If study X reported the max removal in two different rows (e.g. different water types), it's still the same study.
+    *   The query selects `?referenceNumber`. If I don't `DISTINCT` on `?referenceNumber`, I might get duplicate rows for the same study if there are multiple results with the same max value from that study.
+    *   I should add `DISTINCT` to the outer SELECT.
+
+    *   Wait, I need to check the prefixes provided in the prompt.
+    *   The prompt provides a "Prefixes" block. I should include `ext:` in my query's prefix declarations, as it's not in the provided block but is required for the TDB data.
+    *   The prompt says "Declare every prefix the query uses."
+    *   I will include the standard ones from the prompt's Prefixes block plus `ext:`.
+
+    *   Double check PFOA ID.
+    *   Definition: "PFOS / PFOA in SAWGraph: the substances `dsstox:DTXSID3031864` and `dsstox:DTXSID8031865`".
+    *   PFOS is 3031864. PFOA is 8031865.
+    *   Correct.
+
+    *   Double check Process Name.
+    *   "Ion Exchange".
+    *   In the example data, process names are like "Aeration and Air Stripping", "Adsorptive Media", "Granular Activated Carbon".
+    *   I will assume "Ion Exchange" is the exact string.
+
+    *   Double check Scale.
+    *   "Full". `ext:scaleValue "Full"`.
+    *   Correct.
+
+    *   Double check Removal Type.
+    *   "Percent Removal".
+    *   Correct.
+
+    *   Double check Removal Raw.
+    *   Definition: "Reported removal result: a TDB row for that compound and process with a non-empty `removal_raw`."
+    *   So I must filter on `ext:removalRaw`.
+
+    *   One nuance: "highest percent removal reported".
+    *   If there is a `>` qualifier, does it mean the reported value is higher?
+    *   Usually, in these databases, the `removalValue` is the number associated with the row. If the qualifier is `>`, the number is a lower bound.
+    *   If I have a row with 90% (no qualifier) and a row with 80% (qualifier `>`), the 90% is higher than the guaranteed 80%. But the 80% could be 99%.
+    *   However, without specific logic to handle the qualifier for comparison (which would be complex and speculative), I will treat `removalValue` as the reported value to maximize. The question asks for the "highest percent removal reported". The reported number is `removalValue`.
+    *   I will maximize `removalValue`.
+
+    *   Wait, I need to make sure I use the correct prefixes.
+    *   The prompt's Prefixes block includes `rdf:`, `kwgr:`, `frs:`, `fio:`, `hyf:`, `coso:`, `dsstox:`, etc.
+    *   I need to add `ext:`.
+    *   I should copy the prefixes from the prompt to ensure consistency, plus add `ext:`.
+    *   Actually, I only need to declare the prefixes I use. I'll declare the necessary ones.
+    *   Necessary: `ext:`, `dsstox:`, `xsd:`, `rdfs:` (maybe not used directly but good practice), `rdf:`.
+    *   I'll stick to the minimal set required for the query to work, but including the standard ones from the prompt is safer.
+    *   I'll include the ones from the "Prefixes" section in the prompt plus `ext:`.
+
+    *   Wait, looking at the TDB data example:
+        `data:scale.Full a ext:StudyScale ; ext:scaleValue "Full"^^xsd:string .`
+        So `ext:scaleValue` is a literal.
+        `ext:processName` is a literal.
+        `ext:removalValue` is a decimal.
+        `ext:referenceNumber` is an integer.
+
+    *   One more check: "one row per study".
+    *   If Study A has two results with max removal 95, I should return Study A once.
+    *   So `DISTINCT ?referenceNumber`?
+    *   The columns are `?maxRemoval` and `?referenceNumber`.
+    *   If I use `DISTINCT`, it ensures unique pairs. Since `?maxRemoval` is the same (the max), unique `?referenceNumber` implies unique rows.
+    *   So `SELECT DISTINCT ?maxRemoval ?referenceNumber`.
+
+    *   Wait, is it possible for different studies to have the same max removal? Yes.
+    *   Is it possible for the same study to have multiple results with the same max removal? Yes.
+    *   So `DISTINCT` on the row (pair) handles both.
+    *   Actually, if the max removal is unique (e.g. 99.5), then `?maxRemoval` is constant.
+    *   So `DISTINCT` is good.
+
+    *   Wait, I should check if `SUBQUERY` is supported in the target SPARQL engine. The prompt says "Write one SPARQL 1.1 SELECT query". SPARQL 1.1 supports subqueries in the WHERE clause.
+    *   Syntax:
+        ```sparql
+        SELECT ?maxRemoval ?referenceNumber
+        WHERE {
+          {
+            SELECT (MAX(?val) AS ?maxVal)
+            WHERE {
+              ...
+            }
+          }
+          ...
+          FILTER(?maxRemoval = ?maxVal)
+        }
+        ```
+    *   This is valid SPARQL 1.1.
+
+    *   One detail: `ext:removalRaw`. In the example: `ext:removalRaw "<-33#"^^xsd:string`.
+    *   I need to check if it's non-empty. `BOUND(?raw)` and `STRLEN(?raw) > 0`.
+
+    *   Let's assemble the query.
+
+    *   Prefixes:
+        I will include the ones provided in the "Prefixes" section of the prompt to be safe, plus `ext:`.
+        Wait, I don't need to include *all* of them, just the ones I use. But to be consistent with the environment, I'll include the relevant ones.
+        Actually, the prompt says "Declare every prefix the query uses."
+        So I will declare `ext:`, `dsstox:`, `xsd:`, `rdfs:`, `rdf:`.
+        I might not need `coso:` unless I link to SAWGraph substances, but I'm using DSSTox IDs directly which are in the TDB data.
+        Wait, the TDB data links `ext:ofContaminant` to `dsstox:DTXSID...`.
+        So I don't need `coso:` for the TDB part.
+        I don't need SAWGraph prefixes for this query (T2 question is purely about TDB data).
+        So I only need TDB extension prefixes and DSSTox.
+
+    *   Wait, I need to check if `dsstox:DTXSID8031865` is the correct URI.
+    *   Prompt: "PFOS / PFOA in SAWGraph: the substances `dsstox:DTXSID3031864` and `dsstox:DTXSID8031865`".
+    *   Yes.
+
+    *   One detail on "Ion Exchange".
+    *   In TDB, process names can vary. "Ion Exchange" is the standard name.
+    *   I'll use exact match "Ion Exchange".
+
+    *   One detail on "Full Scale".
+    *   Definition: "Full scale: `scale` is "Full"."
+    *   In data: `ext:scaleValue "Full"`.
+    *   So `?scale ext:scaleValue "Full"`.
+
+    *   One detail on "Percent Removal".
+    *   Definition: "removal_type is "Percent Removal"".
+    *   In data: `ext:remoralType "Percent Removal"`.
+    *   So `ext:remoralType "Percent Removal"`.
+
+    *   Final check on query logic.
+    *   Find max value.
+    *   Find rows with that value.
+    *   Return study ref.
+
+    *   Wait, I need to ensure `ext:removalValue` is numeric. In the example it is `90.0`.
+    *   I'll use `xsd:decimal` or just compare values.
+
+    *   One edge case: "Reported removal result... with a non-empty `removal_raw`."
+    *   I'll add `FILTER(BOUND(?raw) && STRLEN(?raw) > 0)`.
+
+    *   Wait, I should check if `ext:removalValue` is always present when `removalRaw` is present.
+    *   The example shows both.
+    *   I'll rely on `removalValue` for the max calculation.
+
+    *   One more thing: "one row per study".
+    *   If a study has multiple results with the max value, I should return one row for that study.
+    *   `DISTINCT` on `?referenceNumber` handles this.
+    *   But `?maxRemoval` must also be in the SELECT.
+    *   `SELECT DISTINCT ?maxRemoval ?referenceNumber`.
+
+    *   Wait, I need to make sure I don't return multiple rows for the same study if there are multiple results with the same max value.
+    *   `DISTINCT` on the projection variables `(?maxRemoval, ?referenceNumber)` will ensure unique pairs.
+    *   Since `?maxRemoval` is constant (the max), this effectively deduplicates by `?referenceNumber`.
+
+    *   Wait, I need to check if `ext:` is defined in the prompt's "Prefixes" section.
+    *   It is NOT in the "Prefixes" section provided in the prompt text (which lists `coso:`, `dcterms:`, ..., `hyf:`).
+    *   But it IS defined in the "Extension ontology" and "Three TDB rows" sections.
+    *   The instruction says "Declare every prefix the query uses."
+    *   So I must declare `PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s1#>`.
+
+    *   Wait, I should check the namespace for `ext`.
+    *   Extension ontology: `@prefix : <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s1#> .`
+    *   TDB data: `@prefix ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s1#> .`
+    *   So `ext:` is correct.
+
+    *   Wait, I should check if `dsstox:` is in the "Prefixes" section.
+    *   Yes: `PREFIX dsstox: <http://w3id.org/DSSTox/v1/>`.
+
+    *   Okay, ready to write.
+
+    *   Wait, I need to check if I need to import the SAWGraph prefixes?
+    *   The question T2 is about TDB data ("T2: What is the highest percent removal reported for PFOA by ion exchange at full scale, and which study reported it?").
+    *   It does not ask to link to SAWGraph.
+    *   So I only need TDB prefixes.
+
+    *   Wait, I should check if the TDB data is in the default graph.
+    *   "The graph is one default graph with two parts... 2. The PFAS rows of EPA's Drinking Water Treatability Database (TDB)..."
+    *   So yes, default graph.
+
+    *   Wait, one more check on "Ion Exchange".
+    *   Is it possible the name is "Ion Exchange (IX)" or something?
+    *   Given the examples "Aeration and Air Stripping", "Granular Activated Carbon", "Ion Exchange" is the likely standard name.
+    *   I will use "Ion Exchange".
+
+    *   Wait, I should check if `removalValue` can be a string in some cases?
+    *   In the example: `ext:removalValue -33.0`.
+    *   In the definition: "`removal_value` is 90 or more". Implies numeric.
+    *   I'll treat it as numeric.
+
+    *   Wait, I need to make sure I don't use `SUBQUERY` if it's not standard enough?
+    *   SPARQL 1.1 supports `SELECT` in `WHERE`.
+    *   However, some engines might be picky.
+    *   Alternative: `ORDER BY DESC(?val) LIMIT 1`?
+    *   But that returns one row. If multiple studies have the same max, I need all of them.
+    *   So the subquery approach is better for "all studies with the max value".
+    *   I will use the subquery approach.
+
+    *   Wait, I need to ensure the variable `?maxVal` is accessible in the outer query.
+    *   In SPARQL 1.1, variables bound in a subquery are available in the outer query.
+    *   Yes.
+
+    *   One detail: `ext:removalRaw` check.
+    *   `FILTER(BOUND(?raw) && STRLEN(?raw) > 0)`.
+    *   In the subquery, I also need this filter to ensure I'm finding the max among *reported* results.
+
+    *   Final check on columns: `?maxRemoval`, `?referenceNumber`.
+    *   Order doesn't matter, but I'll follow the list.
+
+    *   Wait, I should check if `dsstox:DTXSID8031865` is the only PFOA ID.
+    *   Definition: "PFOS / PFOA in SAWGraph: the substances `dsstox:DTXSID3031864` and `dsstox:DTXSID8031865`".
+    *   It implies these are the canonical IDs in the SAWGraph context.
+    *   The TDB data uses DSSTox IDs for `ext:ofContaminant`.
+    *   So I should use `dsstox:DTXSID8031865`.
+
+    *   Wait, I need to make sure I don't accidentally select `?val` in the outer query.
+    *   I select `?maxRemoval`.
+    *   I bind `?maxRemoval` from `ext:removalValue`.
+    *   I filter `?maxRemoval = ?maxVal`.
+    *   This is correct.
+
+    *   One detail: `ext:removalValue` might be `xsd:decimal`.
+    *   Comparison `?maxRemoval = ?maxVal` works for numbers.
+
+    *   One detail: `ext:processName`.
+    *   In example: `ext:processName "Aeration and Air Stripping"^^xsd:string`.
+    *   So I use `"Ion Exchange"`.
+
+    *   One detail: `ext:scaleValue`.
+    *   In example: `ext:scaleValue "Full"^^xsd:string`.
+    *   So I use `"Full"`.
+
+    *   One detail: `ext:remoralType`.
+    *   In example: `ext:remoralType "Percent Removal"^^xsd:string`.
+    *   So I use `"Percent Removal"`.
+
+    *   One detail: `ext:removalRaw`.
+    *   In example: `ext:removalRaw "<-33#"^^xsd:string`.
+    *   I check `STRLEN(?raw) > 0`.
+
+    *   One detail: `ext:referenceNumber`.
+    *   In example: `ext:referenceNumber 2441`.
+    *   So I select `?referenceNumber`.
+
+    *   Wait, I should check if I need to import `xsd:` prefix.
+    *   Yes, for literals if I use them, but I'm using bare strings which are `xsd:string` by default in SPARQL.
+    *   But `ext:removalValue` is `xsd:decimal`.
+    *   I'll include `xsd:` prefix.
+
+    *   Okay, I'm ready.

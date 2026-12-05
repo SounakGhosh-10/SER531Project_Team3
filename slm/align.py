@@ -16,9 +16,12 @@ files. Every term gets the role(s) it plays when the loader turns a TDB row into
   property   "carries <column>": a literal of that column; or a link from a row's node to its node
              for that column (process, compound, study, scale, ...); or a map link on that column
              "link <key> to <key>": a link between two node kinds that is not of the form above
-A human term has a counterpart in the build if a build term of the same sort (class or property)
-shares a role with it, and the other way round. A term the mapping never uses has no role and no
-counterpart.
+A human term has a counterpart in the build if a term of the same sort (class or property) that
+the build's mapping uses shares a role with it, and the other way round. The counterpart may be a
+term the build reuses from SAWGraph or another vocabulary for that job (for example
+coso:ofDSSToxSubstance for the link from a row to its compound, where the human ontology has its
+own ext:ofSubstance); the totals count only the terms each ontology declares in its own namespace.
+A term the mapping never uses has no role and no counterpart.
 
   recall     human terms with a counterpart in the build / 15
   precision  build terms with a counterpart in the human build / build terms
@@ -92,6 +95,7 @@ class Onto:
         self.types = defaultdict(set)
         for s, o in g.subject_objects(RDF.type):
             self.types[str(s)].add(str(o))
+        self.use_kind = {}                                           # IRI -> kind, from how the mapping uses the term
         self.roles = defaultdict(set)                                # IRI -> roles
         self.places = defaultdict(set)                               # (IRI, role) -> placements
         self.dtypes = defaultdict(set)                               # (IRI, column) -> datatypes
@@ -103,9 +107,21 @@ class Onto:
         prefix, _, local = curie.partition(":")
         return self.prefixes.get(prefix, prefix + ":") + local
 
-    def _add(self, term, role, place):
+    def _add(self, term, role, place, kind):
         self.roles[term].add(role)
         self.places[(term, role)].add(place)
+        self.use_kind.setdefault(term, kind)
+
+    def kind(self, term):
+        return self.terms.get(term) or self.use_kind.get(term)
+
+    def name(self, term):
+        if term.startswith(self.ns):
+            return term[len(self.ns):].lstrip("#/")
+        for prefix, base in sorted(self.prefixes.items(), key=lambda kv: -len(kv[1])):
+            if term.startswith(base):
+                return f"{prefix}:{term[len(base):]}"
+        return term
 
     def _roles(self):
         kinds = {n["id"]: n for n in self.mapping["nodes"]}
@@ -113,10 +129,10 @@ class Onto:
             key, raw = norm_key(n["one_per"]), raw_key(n["one_per"])
             row = n["one_per"] == "row"
             for cls in ([n["class"]] if isinstance(n["class"], str) else n["class"]):
-                self._add(self.iri(cls), ("node", key), ("nodes per", raw))
+                self._add(self.iri(cls), ("node", key), ("nodes per", raw), "class")
             for v in n.get("values", []):
                 p = self.iri(v["property"])
-                self._add(p, ("carries", v["column"]), ("literal on", key))
+                self._add(p, ("carries", v["column"]), ("literal on", key), "datatype property")
                 self.dtypes[(p, v["column"])].add(v.get("datatype", "xsd:string"))
             for link in n.get("links", []):
                 p = self.iri(link["property"])
@@ -127,15 +143,15 @@ class Onto:
                     tkey = norm_key(t["one_per"])
                     if row and t["one_per"] != "row":
                         for c in tkey:
-                            self._add(p, ("carries", c), ("link from a row node to a node per", raw_key(t["one_per"])))
+                            self._add(p, ("carries", c), ("link from a row node to a node per", raw_key(t["one_per"])), "object property")
                     else:
-                        self._add(p, ("link", key, tkey), ("link", raw, raw_key(t["one_per"])))
+                        self._add(p, ("link", key, tkey), ("link", raw, raw_key(t["one_per"])), "object property")
                 elif "map" in link:
-                    self._add(p, ("carries", link["column"]), ("map link from", key))
+                    self._add(p, ("carries", link["column"]), ("map link from", key), "object property")
                     for ind in link["map"].values():
                         for cls in self.types.get(self.iri(ind), ()):
                             if cls.startswith(self.ns):
-                                self._add(cls, ("node", (link["column"],)), ("fixed individuals chosen by", link["column"]))
+                                self._add(cls, ("node", (link["column"],)), ("fixed individuals chosen by", link["column"]), "class")
 
     def upper(self):
         from rdflib import OWL, RDFS, URIRef
@@ -164,7 +180,7 @@ def sort_of(kind):
 
 def align(human, build):
     def counterparts(a, b, term):
-        return sorted(t for t in b.terms if sort_of(b.terms[t]) == sort_of(a.terms[term]) and a.roles[term] & b.roles[t])
+        return sorted(t for t in list(b.roles) if b.kind(t) and sort_of(b.kind(t)) == sort_of(a.terms[term]) and a.roles[term] & b.roles[t])
 
     h_match = {t: counterparts(human, build, t) for t in human.terms}
     b_match = {t: counterparts(build, human, t) for t in build.terms}
@@ -178,16 +194,16 @@ def align(human, build):
     for t, cps in h_match.items():
         short = t[len(human.ns):].lstrip("#/")
         entry = {"kind": human.terms[t], "roles": sorted(" ".join(map(str, r)) for r in human.roles[t]),
-                 "counterparts": [c[len(build.ns):].lstrip("#/") for c in cps]}
+                 "counterparts": [build.name(c) for c in cps]}
         if cps:
-            same_kind = any(build.terms[c] == human.terms[t] for c in cps)
+            same_kind = any(build.kind(c) == human.terms[t] for c in cps)
             kind_ok += same_kind
             entry["same_kind"] = same_kind
             same_struct = any(human.places[(t, r)] & build.places[(c, r)] for c in cps for r in human.roles[t] & build.roles[c])
             struct_ok += same_struct
             entry["same_structure"] = same_struct
             if human.terms[t] == "datatype property":
-                pairs = [(c, r[1]) for c in cps if build.terms[c] == "datatype property"
+                pairs = [(c, r[1]) for c in cps if build.kind(c) == "datatype property"
                          for r in human.roles[t] & build.roles[c] if r[0] == "carries"]
                 if pairs:
                     dt_n += 1
@@ -206,6 +222,7 @@ def align(human, build):
         "datatype_pairs": dt_n, "same_datatype": dt_ok,
         "build_terms_without_counterpart": sorted(t[len(build.ns):].lstrip("#/") for t, v in b_match.items() if not v),
         "build_terms_not_used_by_the_mapping": sorted(t[len(build.ns):].lstrip("#/") for t in build.terms if not build.roles[t]),
+        "human_terms_matched_by_a_reused_term_only": sorted(human.name(t) for t, v in h_match.items() if v and not any(c in build.terms for c in v)),
         "human_terms_detail": detail,
         "upper_level": build.upper(),
     }

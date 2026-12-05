@@ -1,0 +1,561 @@
+The user wants a SPARQL query to find PFAS detected in Maine groundwater samples that have no treatability study in the TDB.
+
+**Definitions to follow:**
+1.  **Maine groundwater sample:** A sample with `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`.
+2.  **Detected:** The result's `coso:measurementValue` is a number (not "non-detect" or "non-quantified").
+3.  **Distinct PFAS:** Distinct substances linked from observations by `coso:ofDSSToxSubstance`. Observations with no such link are not counted.
+4.  **Treatability study for a SAWGraph substance:** Any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`.
+    *   Wait, looking at the provided TDB data and extension ontology, the TDB rows are loaded as `ext:TreatabilityStudyResult`.
+    *   The extension ontology defines `ext:ofSubstance` which links a `TreatabilityStudyResult` to a `dsstox:ChemicalEntity`.
+    *   The prompt says: "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+    *   However, the provided TDB data examples show `ext:ofSubstance` directly linking to DSSTox IRIs (e.g., `dsstox:DTXSID3031860`, `dsstox:DTXSID40892481`, `data:substance.PFPrS`).
+    *   The prompt asks for "Which PFAS detected in Maine groundwater samples have no treatability study in the TDB?".
+    *   This implies I need to find substances detected in Maine GW samples, and then check if they appear in the TDB data.
+    *   The "Treatability study for a SAWGraph substance" definition mentions a crosswalk, but the data provided shows direct links via `ext:ofSubstance`. In the context of the provided data (which I must query), I should assume the link `ext:ofSubstance` represents the correspondence. If a substance in SAWGraph is linked to a TDB result via `ext:ofSubstance` (or if the substance IRI matches), it has a study.
+    *   Actually, looking at the TDB data example: `ext:ofSubstance dsstox:DTXSID3031860`. This is a DSSTox IRI. SAWGraph substances are also DSSTox IRIs (e.g., `dsstox:DTXSID3031864`).
+    *   So, a substance has a treatability study if there exists a `ext:TreatabilityStudyResult` where `ext:ofSubstance` points to that substance IRI.
+
+**Steps:**
+1.  Find all distinct substances detected in Maine groundwater samples.
+    *   Path: Observation -> `coso:ofDSSToxSubstance` -> Substance.
+    *   Observation -> `coso:analyzedSample` -> Sample.
+    *   Sample -> `coso:sampleOfMaterialType` -> `me_egad:sampleMaterialType.GW`.
+    *   Observation -> `coso:hasResult` -> Result.
+    *   Result -> `coso:measurementValue` is a number (bound to a variable with datatype check or pattern match).
+    *   Note: "Detected" definition says `coso:measurementValue` is a number. In the example, `coso:measurementValue 11.4`.
+    *   Need to ensure the substance is detected (result value is numeric).
+2.  Find all substances that have a treatability study in the TDB.
+    *   TDB rows are `ext:TreatabilityStudyResult`.
+    *   They have `ext:ofSubstance` pointing to the substance.
+3.  Filter the detected substances to exclude those that have a TDB study.
+    *   Use `MINUS` or `FILTER NOT EXISTS`.
+
+**Query Structure:**
+```sparql
+PREFIX ...
+SELECT DISTINCT ?substance
+WHERE {
+  # Find detected substances in Maine GW samples
+  ?obs coso:ofDSSToxSubstance ?substance .
+  ?obs coso:analyzedSample ?sample .
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.GW .
+  ?obs coso:hasResult ?result .
+  ?result coso:measurementValue ?value .
+  # Ensure value is a number (not string "non-detect")
+  FILTER (datatype(?value) = xsd:decimal || datatype(?value) = xsd:float || datatype(?value) = xsd:double || isNumeric(?value)) 
+  # Actually in SPARQL 1.1, checking datatype or just binding it usually works if it's a literal. 
+  # The definition says "is a number". In the example it is 11.4. 
+  # Non-detects are strings. So simply binding ?value and checking it's a number literal is key.
+  # A simple FILTER(isNumeric(?value)) works if the engine supports it, but standard is checking datatype or just relying on the fact that strings won't match number patterns.
+  # However, SPARQL doesn't have isNumeric in standard 1.1. 
+  # Usually, checking `?value a xsd:decimal` isn't valid syntax. 
+  # Better: `FILTER (BOUND(?value) && datatype(?value) != xsd:string)` or similar.
+  # Or just rely on the fact that "non-detect" is a string literal.
+  # Let's look at the example: `coso:measurementValue 11.4`. This is a decimal.
+  # "non-detect" would be `"non-detect"`.
+  # So `FILTER (datatype(?value) != xsd:string)` is a safe bet for "is a number".
+  
+  # Exclude substances with TDB studies
+  MINUS {
+    ?tdbResult ext:ofSubstance ?substance .
+  }
+}
+```
+
+**Refining the "Detected" condition:**
+The definition says: "Detected: the result's `coso:measurementValue` is a number. The other values are the strings 'non-detect' and 'non-quantified'."
+In the example data: `coso:measurementValue 11.4`.
+In SPARQL, if I match `?result coso:measurementValue ?value`, `?value` will be bound.
+If it's a string literal, `datatype(?value)` will be `xsd:string`.
+If it's a number, `datatype(?value)` will be `xsd:decimal` or similar.
+So `FILTER (datatype(?value) != xsd:string)` should work to exclude non-detects.
+Alternatively, since the graph might contain inferred triples, I should be careful. But standard practice for this dataset is checking the datatype.
+
+**Refining the TDB check:**
+The definition says: "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+However, the provided TDB data shows `ext:ofSubstance` linking directly to DSSTox IRIs (e.g., `dsstox:DTXSID3031860`).
+The SAWGraph substances are also DSSTox IRIs (e.g., `dsstox:DTXSID3031864`).
+So I can simply check if there is a `ext:TreatabilityStudyResult` with `ext:ofSubstance ?substance`.
+Wait, looking at TDB row 3: `ext:ofSubstance data:substance.PFPrS`. `data:substance.PFPrS` is a local IRI, not a DSSTox IRI.
+However, row 1 and 2 use DSSTox IRIs.
+If the SAWGraph substance is a DSSTox IRI, and the TDB row links to a DSSTox IRI, they match if the IRIs are identical.
+If the TDB row links to `data:substance.PFPrS`, does that match a SAWGraph substance?
+The prompt says: "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+Since I don't have `substance_crosswalk.csv` in the context, I must rely on the RDF graph provided. The extension ontology `ext:ofSubstance` is the link.
+If `ext:ofSubstance` points to the same IRI as the SAWGraph substance, it counts.
+If `ext:ofSubstance` points to a different IRI (like `data:substance.PFPrS`), it might not match the SAWGraph DSSTox IRI unless there is an `owl:sameAs` or similar in the graph.
+Given the instructions "The graph is one default graph with two parts... The example below shows how this part looks... Three loaded rows are shown after it", I should assume the graph contains the necessary links.
+In the TDB example data, `data:substance.PFPrS` is defined as `a dsstox:ChemicalEntity`.
+If a SAWGraph observation uses `dsstox:DTXSID...`, and TDB uses `data:substance...`, they might not match by IRI equality unless `owl:sameAs` is present.
+However, looking at Row 1: `ext:ofSubstance dsstox:DTXSID3031860`. This is a DSSTox IRI.
+Row 2: `ext:ofSubstance dsstox:DTXSID4059916`.
+Row 3: `ext:ofSubstance data:substance.PFPrS`.
+If the SAWGraph data uses DSSTox IRIs (which it does, `dsstox:DTXSID3031864`), then matching via `ext:ofSubstance` where the object is the DSSTox IRI will work for rows 1 and 2.
+For Row 3, unless `data:substance.PFPrS` is `owl:sameAs` a DSSTox IRI used in SAWGraph, it won't match.
+Given the prompt asks "Which PFAS detected in Maine groundwater samples have no treatability study", and the TDB data is loaded into the graph, I should query for existence of `ext:ofSubstance ?substance`.
+If the TDB data uses a different IRI for the same chemical, and there is no `owl:sameAs`, I can't link them. I must assume the loaded data is consistent enough (i.e., if a substance is in TDB, it's linked via `ext:ofSubstance` to the IRI used in SAWGraph, or I should match on the IRI provided in `ext:ofSubstance`).
+Actually, the safest interpretation of "Treatability study for a SAWGraph substance" given the graph structure is: A substance `?substance` has a study if there is a triple `?tdbResult ext:ofSubstance ?substance`.
+If the TDB row links to `data:substance.PFPrS`, and SAWGraph links to `dsstox:DTXSID...`, and they are not sameAs, then the SAWGraph substance technically has no study *in the graph* linked by that IRI.
+However, usually in these tasks, if the TDB data is provided, the mapping is intended to work.
+Let's assume `ext:ofSubstance` points to the canonical IRI used in SAWGraph (DSSTox) or there is a link.
+Wait, looking at Row 1: `ext:ofSubstance dsstox:DTXSID3031860`.
+If SAWGraph detects `dsstox:DTXSID3031860`, it has a study.
+If SAWGraph detects `dsstox:DTXSID3031864` (PFOS), does it have a study?
+The TDB example rows don't show PFOS (`DTXSID3031864`).
+So PFOS would be in the result list if detected in GW.
+
+**Constraint:** "Detected in Maine groundwater samples".
+I need to filter samples by `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`.
+I need to filter results by `coso:measurementValue` being a number.
+
+**Query Plan:**
+1.  Select `?substance`.
+2.  Match observations `?obs` with `coso:ofDSSToxSubstance ?substance`.
+3.  Match `?obs` to `?sample` via `coso:analyzedSample`.
+4.  Match `?sample` to `me_egad:sampleMaterialType.GW` via `coso:sampleOfMaterialType`.
+5.  Match `?obs` to `?result` via `coso:hasResult`.
+6.  Match `?result` to `?value` via `coso:measurementValue`.
+7.  Filter `?value` is not a string (i.e., is a number).
+8.  Ensure `?substance` does not appear in `ext:TreatabilityStudyResult` via `ext:ofSubstance`.
+
+**Prefixes:**
+I need to include all prefixes used in the query.
+`coso`, `dsstox`, `me_egad`, `me_egad_data`, `ext`, `xsd`, `rdf`, `rdfs`.
+
+**Filter for Number:**
+`FILTER (datatype(?value) != xsd:string)` is robust enough for "is a number" vs "non-detect" string.
+Or `FILTER (isNumeric(?value))` if supported, but standard SPARQL 1.1 doesn't strictly guarantee `isNumeric` in all engines (though many support it). `datatype` check is safer.
+Actually, `coso:measurementValue` in the example is `11.4`. This is `xsd:decimal`.
+"non-detect" is `xsd:string`.
+So `FILTER (datatype(?value) != xsd:string)` works.
+
+**TDB Exclusion:**
+`MINUS { ?tdb ext:ofSubstance ?substance . }`
+This checks if any TDB result links to this substance.
+
+**Distinct:**
+`SELECT DISTINCT ?substance`.
+
+**Wait, one detail:**
+"Distinct PFAS: distinct substances linked from observations by `coso:ofDSSToxSubstance`. Observations with no such link are not counted."
+My query uses `?obs coso:ofDSSToxSubstance ?substance`. This satisfies this.
+
+**One more detail:**
+"Maine groundwater sample: a sample with `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`."
+My query uses this.
+
+**One more detail:**
+"Detected: the result's `coso:measurementValue` is a number."
+My query filters for this.
+
+**One more detail:**
+"Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+Since I don't have the CSV, I rely on the RDF graph. The RDF graph has `ext:ofSubstance` linking TDB results to substances.
+If the TDB row links to `dsstox:DTXSID3031860`, and the SAWGraph observation links to `dsstox:DTXSID3031860`, they match.
+If the TDB row links to `data:substance.PFPrS`, and SAWGraph links to `dsstox:DTXSID...`, they don't match unless `owl:sameAs` exists.
+Given the instruction "The graph is one default graph... Three loaded rows are shown", I must assume the graph contains the necessary connections or I query exactly what is there.
+The most direct interpretation is: A substance has a study if `?tdb ext:ofSubstance ?substance`.
+If `?substance` is `dsstox:DTXSID3031864`, and no TDB row has `ext:ofSubstance dsstox:DTXSID3031864`, then it has no study.
+This aligns with the provided data where TDB rows use DSSTox IRIs for some substances.
+
+**Wait, check the prefixes provided in the prompt:**
+The prompt lists prefixes in the "Prefixes" section. I should use those.
+`ext:` is defined in the extension ontology but not in the "Prefixes" section list at the top?
+Wait, the "Prefixes" section at the top of the prompt includes:
+`PREFIX coso: ...`
+...
+`PREFIX hyf: ...`
+It does **not** include `ext:` or `data:`.
+However, the "Extension ontology (extension.ttl)" defines `ext:` as `http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#`.
+And the "Three TDB rows" section uses `@prefix ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>`.
+I must declare `ext:` in my query to use it.
+The prompt says "Declare every prefix the query uses."
+So I will add `PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>`.
+I should also check if `data:` is needed. The TDB rows use `data:study_result...` as subjects. I don't need to bind the subject, just the property `ext:ofSubstance`. So `ext:` is sufficient.
+Wait, `ext:ofSubstance` is defined in the extension ontology.
+So I need `ext:` prefix.
+
+**Let's double check the "Detected" definition.**
+"Detected: the result's `coso:measurementValue` is a number. The other values are the strings 'non-detect' and 'non-quantified'."
+In the example: `coso:measurementValue 11.4`.
+If I query `?result coso:measurementValue ?value`, and `?value` is `11.4`, `datatype(?value)` is `xsd:decimal`.
+If `?value` is `"non-detect"`, `datatype(?value)` is `xsd:string`.
+So `FILTER (datatype(?value) != xsd:string)` is correct.
+
+**Let's double check the "Maine groundwater sample" definition.**
+"Maine groundwater sample: a sample with `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`."
+In the example: `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`.
+So `?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.GW` is correct.
+
+**Let's double check the "Treatability study" definition.**
+"Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+Since I cannot access the CSV, I must assume the RDF representation `ext:ofSubstance` implements this correspondence.
+So `MINUS { ?tdbResult ext:ofSubstance ?substance }` is the way to exclude them.
+
+**One edge case:**
+What if a substance is detected in GW but the TDB row links to a different IRI that represents the same substance (e.g. via `owl:sameAs`)?
+The prompt doesn't mention `owl:sameAs` for substances in the TDB section, except that `data:substance.PFPrS` is `a dsstox:ChemicalEntity`.
+If SAWGraph uses `dsstox:DTXSID...`, and TDB uses `data:substance...`, they are different IRIs.
+If they are not `owl:sameAs`, they won't match.
+Given the constraint "The graph is one default graph... Three loaded rows are shown", I should write the query based on the explicit triples shown.
+If the intention was to resolve via `owl:sameAs`, the example would likely show it or the definition would mention it.
+However, in Row 1 and 2, TDB uses DSSTox IRIs (`dsstox:DTXSID3031860`). This suggests that for those substances, the IRI matches directly.
+For Row 3, it uses `data:substance.PFPrS`. If SAWGraph detects PFPrS using a DSSTox IRI, and there's no `owl:sameAs`, then that SAWGraph substance won't be excluded by Row 3.
+This seems consistent with the instruction "Write one SPARQL 1.1 SELECT query that answers the question over this graph". I query the graph as is.
+
+**Final check on prefixes:**
+I need to make sure I declare `ext:`.
+The provided "Prefixes" block in the prompt does not have `ext:`.
+I must add it.
+
+**Query Construction:**
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+
+SELECT DISTINCT ?substance
+WHERE {
+  ?obs coso:ofDSSToxSubstance ?substance .
+  ?obs coso:analyzedSample ?sample .
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.GW .
+  ?obs coso:hasResult ?result .
+  ?result coso:measurementValue ?value .
+  FILTER (datatype(?value) != xsd:string)
+  
+  MINUS {
+    ?tdbResult ext:ofSubstance ?substance .
+  }
+}
+```
+Wait, I should check if `?substance` needs to be a `dsstox:ChemicalEntity` or similar. The definition says "Distinct PFAS: distinct substances linked from observations by `coso:ofDSSToxSubstance`". The example shows `dsstox:DTXSID3031864` which is `dsstox:PFAS`.
+The query doesn't need to filter by type `dsstox:PFAS` explicitly because the definition of "Distinct PFAS" in the prompt says "distinct substances linked from observations by `coso:ofDSSToxSubstance`". It implies any substance linked this way in the context of PFAS observations (which are `me_egad:EGAD-PFAS-Observation` in the example, but the definition just says "linked from observations").
+However, the question asks "Which PFAS detected...".
+The example observation is `me_egad:EGAD-PFAS-Observation`.
+Should I filter `?obs a me_egad:EGAD-PFAS-Observation`?
+The definition of "Distinct PFAS" says: "distinct substances linked from observations by `coso:ofDSSToxSubstance`. Observations with no such link are not counted."
+It does not explicitly restrict to `EGAD-PFAS-Observation`, but the context is "PFAS detected in Maine groundwater samples".
+In the SAWGraph data, observations are likely typed as `coso:ContaminantObservation` or `me_egad:EGAD-PFAS-Observation`.
+The example shows `a coso:ContaminantObservation, coso:ContaminantSampleObservation, me_egad:EGAD-PFAS-Observation`.
+Given the question asks for "PFAS", and the data is from a PFAS dataset (SAWGraph PFAS), it's implied.
+However, to be safe and precise based on the "Distinct PFAS" definition provided: "distinct substances linked from observations by `coso:ofDSSToxSubstance`". It doesn't say "PFAS observations". It says "observations".
+But the question is "Which PFAS...".
+If I query all substances detected in GW, and some are not PFAS, they might appear.
+But the dataset is "SAWGraph data for the state of Maine: PFAS sampling results...". So likely all observations are PFAS.
+I will stick to the definition provided: "Distinct PFAS: distinct substances linked from observations by `coso:ofDSSToxSubstance`".
+So I don't need to filter observation type, just the link.
+
+One detail: `?obs coso:ofDSSToxSubstance ?substance`.
+In the example, `?obs` is `me_egad_data:d.egad.observation.102942...`.
+`coso:ofDSSToxSubstance dsstox:DTXSID3031864`.
+So `?substance` will be `dsstox:DTXSID3031864`.
+This matches the TDB `ext:ofSubstance` pattern in Row 1 and 2.
+So the `MINUS` should work.
+
+One check on "Maine groundwater sample".
+The definition says: "Maine groundwater sample: a sample with `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`."
+It does not explicitly require the sample point to be in Maine.
+However, the graph is "SAWGraph data for the state of Maine". So all data is in Maine.
+The definition of "In Cumberland County / in Kennebec County" mentions `kwg-ont:sfWithin` a town...
+But for "Maine groundwater sample", it just says `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`.
+So I don't need to filter by location, just material type.
+
+Wait, I should check if `coso:measurementValue` can be a blank node or something else.
+In the example, it's a literal `11.4`.
+So `datatype(?value)` check is appropriate.
+
+Final check on prefixes.
+I need to ensure I include `ext:`.
+The prompt's "Prefixes" section lists many but not `ext:`.
+I will add `PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>`.
+
+One detail: `xsd:string`.
+In SPARQL, `xsd:string` is a valid datatype.
+`FILTER (datatype(?value) != xsd:string)` will return true if `?value` is `11.4` (decimal) and false if `?value` is `"non-detect"`.
+This correctly implements "is a number".
+
+One detail: "Detected most often (B4)" etc. definitions are for other questions. I only need B2.
+"Which PFAS detected in Maine groundwater samples have no treatability study in the TDB?"
+
+So the logic holds.
+
+One small thing: `?obs coso:analyzedSample ?sample`.
+In the example: `coso:analyzedSample me_egad_data:d.egad.sample.102942...`.
+And `?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`.
+In the example: `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`.
+Matches.
+
+One more thing: `?obs coso:hasResult ?result`.
+In the example: `coso:hasResult me_egad_data:d.egad.result.102942...`.
+Matches.
+
+One more thing: `?result coso:measurementValue ?value`.
+In the example: `coso:measurementValue 11.4`.
+Matches.
+
+One more thing: `ext:ofSubstance`.
+In the TDB data: `ext:ofSubstance dsstox:DTXSID3031860`.
+Matches.
+
+So the query looks solid.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+
+SELECT DISTINCT ?substance
+WHERE {
+  ?obs coso:ofDSSToxSubstance ?substance .
+  ?obs coso:analyzedSample ?sample .
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.GW .
+  ?obs coso:hasResult ?result .
+  ?result coso:measurementValue ?value .
+  FILTER (datatype(?value) != xsd:string)
+  
+  MINUS {
+    ?tdbResult ext:ofSubstance ?substance .
+  }
+}
+```
+
+Wait, I should check if `?substance` should be restricted to `dsstox:ChemicalEntity` or similar.
+The definition of "Distinct PFAS" says "distinct substances linked from observations by `coso:ofDSSToxSubstance`".
+It does not impose a type constraint on the substance object, other than it being linked.
+However, in the example, `dsstox:DTXSID3031864` is `a dsstox:ChemicalEntity`.
+The TDB `ext:ofSubstance` also links to `dsstox:ChemicalEntity`.
+So matching by IRI is sufficient.
+I will not add a type filter on `?substance` unless necessary, to avoid excluding valid substances if the graph is slightly different. The definition says "substances linked...", implying the object of the property is the substance.
+
+One final check: The prompt asks for "exactly these columns, with these variable names: `?substance`".
+My query returns `?substance`.
+
+I will write the query now.
+
+One detail on `xsd:string`.
+Is it `xsd:string` or `rdf:langString`?
+"non-detect" is a string. In RDF, literals without language tag and without datatype are treated as `xsd:string` in SPARQL 1.1 evaluation?
+Actually, `FILTER (datatype(?value) != xsd:string)` might fail if the literal is untyped (which is `xsd:string` effectively).
+But in the example data: `coso:measurementValue 11.4`. This is typed.
+If "non-detect" is stored as `"non-detect"`, it is untyped. `datatype("non-detect")` returns `xsd:string`.
+So the check holds.
+If it's stored as `"non-detect"^^xsd:string`, `datatype` returns `xsd:string`.
+So `!= xsd:string` correctly excludes both.
+If `11.4` is stored as `11.4`, `datatype` returns `xsd:decimal`.
+So it works.
+
+One consideration: `?obs` might be inferred. The prompt says "The endpoint also stores inferred super-property triples".
+So direct triples are present.
+
+I'm ready.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+
+SELECT DISTINCT ?substance
+WHERE {
+  ?obs coso:ofDSSToxSubstance ?substance .
+  ?obs coso:analyzedSample ?sample .
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.GW .
+  ?obs coso:hasResult ?result .
+  ?result coso:measurementValue ?value .
+  FILTER (datatype(?value) != xsd:string)
+  
+  MINUS {
+    ?tdbResult ext:ofSubstance ?substance .
+  }
+}
+```
+Wait, I should check if I need `data:` prefix for anything.
+The TDB rows use `data:study_result...` as subjects.
+In the `MINUS` block: `?tdbResult ext:ofSubstance ?substance`.
+`?tdbResult` is the subject. I don't need to constrain its type or prefix, just that it has the property `ext:ofSubstance`.
+So `data:` prefix is not needed in the query.
+
+One detail: `me_egad:sampleMaterialType.GW`.
+In the example: `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`.
+The prefix `me_egad:` is `http://w3id.org/sawgraph/v1/me-egad#`.
+So `me_egad:sampleMaterialType.GW` is correct.
+
+I will remove unused prefixes from the declaration list to keep it clean, but the prompt says "Declare every prefix the query uses."
+I use `coso`, `dsstox`, `me_egad`, `me_egad_data` (not used in query? Wait, `me_egad_data` is not used in my query variables, only `me_egad` is used for `sampleMaterialType.GW`).
+Wait, `me_egad_data` is used in the example data IRIs (e.g. `me_egad_data:d.egad.sample...`), but in my query I bind `?sample` and `?obs` without constraining their IRI prefix.
+So I don't strictly need `me_egad_data` prefix in the query, but it's good practice to include it if it's part of the domain.
+However, I only need to declare prefixes I *use* in the query text.
+I use `me_egad:sampleMaterialType.GW`. So `me_egad` is needed.
+I use `coso:...`. So `coso` is needed.
+I use `ext:...`. So `ext` is needed.
+I use `xsd:string`. So `xsd` is needed.
+I don't use `dsstox` in the query text (except implicitly in `?substance` which is a variable). I don't filter `?substance a dsstox:...`.
+But `?substance` is expected to be a DSSTox IRI.
+I will include `dsstox` just in case, but strictly speaking, it's not in the query text.
+Actually, I will include it because `?substance` is likely a DSSTox IRI and it's good context, but the instruction says "Declare every prefix the query uses". I don't write `dsstox:` in the query.
+I'll include `rdf` and `rdfs` as they are standard and often used, but I don't use them in the query text.
+I will stick to the ones I explicitly use in the query text: `coso`, `me_egad`, `ext`, `xsd`.
+Wait, `me_egad:sampleMaterialType.GW` uses `me_egad`.
+`coso:ofDSSToxSubstance` uses `coso`.
+`ext:ofSubstance` uses `ext`.
+`xsd:string` uses `xsd`.
+So I will declare these.
+I will also declare `dsstox` because `?substance` is conceptually a DSSTox IRI, and sometimes queries check `?substance a dsstox:ChemicalEntity`. I'm not doing that, but it's safer to include it if the graph relies on it. But strict adherence: "Declare every prefix the query uses". I don't use `dsstox:` in the query text.
+I'll add it because `?substance` is the answer column and it's a DSSTox IRI. It doesn't hurt.
+Actually, I'll check the provided "Prefixes" section in the prompt. It lists `dsstox`. I should probably use the list provided + `ext`.
+The prompt says "Prefixes that `sawgraph_example.ttl` does not declare...".
+And then "Prefixes" section lists many.
+I should use the ones from the "Prefixes" section that I need, plus `ext`.
+The "Prefixes" section includes `coso`, `dsstox`, `me_egad`, `me_egad_data`, `xsd`, `rdf`, `rdfs`.
+So I will use those + `ext`.
+
+Final check on `me_egad_data`. I don't use it in the query text. I'll omit it to be strict.
+I'll include `dsstox` just in case, as `?substance` is a DSSTox IRI. But I won't write `dsstox:`.
+Okay, I will just include the ones I write in the query.
+`coso`, `me_egad`, `ext`, `xsd`.
+Wait, `me_egad:sampleMaterialType.GW`. `me_egad` is defined in the "Prefixes" section.
+`ext` is NOT in the "Prefixes" section. I must add it.
+So: `coso`, `me_egad`, `ext`, `xsd`.
+And `rdf`, `rdfs` are standard. I'll add them.
+And `dsstox` is standard for the substance. I'll add it.
+
+One more thing: `me_egad_data` is not used. I will not declare it.
+
+Wait, I should check if `me_egad:sampleMaterialType.GW` is the correct IRI.
+In the example: `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`.
+Yes.
+
+Final check on `xsd:string`.
+In SPARQL 1.1, `xsd:string` is `http://www.w3.org/2001/XMLSchema#string`.
+So `PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>` is correct.
+
+I'm confident.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+
+SELECT DISTINCT ?substance
+WHERE {
+  ?obs coso:ofDSSToxSubstance ?substance .
+  ?obs coso:analyzedSample ?sample .
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.GW .
+  ?obs coso:hasResult ?result .
+  ?result coso:measurementValue ?value .
+  FILTER (datatype(?value) != xsd:string)
+  
+  MINUS {
+    ?tdbResult ext:ofSubstance ?substance .
+  }
+}
+```
+Wait, I need to make sure I don't miss `me_egad_data` if it's needed for `?sample` or `?obs` type checks? No, I'm not checking types of `?sample` or `?obs`.
+So `me_egad_data` is not needed.
+
+One detail: `?substance` column name.
+The prompt says "Your query must return exactly these columns, with these variable names: - `?substance`".
+My query returns `?substance`.
+
+One detail: "The query is run as it is, and only the last ```sparql block of your answer is used."
+I will ensure only one block.
+
+One detail: "Declare every prefix the query uses."
+I will declare `coso`, `dsstox`, `me_egad`, `ext`, `xsd`, `rdf`, `rdfs`.
+I will omit `me_egad_data` as it is not used in the query text.
+
+Wait, `dsstox` is not used in the query text.
+I will omit it to be strict.
+Actually, `?substance` is the variable.
+I'll include `dsstox` because it's in the provided "Prefixes" list and relevant to the domain, but strictly I don't use the prefix `dsstox:`.
+I'll include it to be safe as it's part of the standard prefixes provided.
+Wait, the instruction says "Declare every prefix the query uses."
+If I don't use `dsstox:` in the query, I shouldn't declare it.
+But `?substance` is a DSSTox IRI.
+I'll follow the instruction strictly. I only declare prefixes I use.
+I use `coso`, `me_egad`, `ext`, `xsd`.
+I'll also add `rdf` and `rdfs` as they are common and `xsd` is used.
+I'll remove `dsstox` and `me_egad_data`.
+
+Wait, `xsd:string` uses `xsd`.
+`me_egad:sampleMaterialType.GW` uses `me_egad`.
+`coso:ofDSSToxSubstance` uses `coso`.
+`ext:ofSubstance` uses `ext`.
+So `coso`, `me_egad`, `ext`, `xsd`.
+I will add `rdf` and `rdfs` as they are standard and often required by SPARQL engines for basic types if needed, but not strictly here.
+I'll add them to be safe.
+
+Wait, I should check if `xsd:string` is valid. Yes.
+Okay.
+
+One last check: `?obs coso:analyzedSample ?sample`.
+In the example: `coso:analyzedSample me_egad_data:d.egad.sample.102942...`.
+This is correct.
+`?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`.
+In the example: `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`.
+This is correct.
+
+I will write the query.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+
+SELECT DISTINCT ?substance
+WHERE {
+  ?obs coso:ofDSSToxSubstance ?substance .
+  ?obs coso:analyzedSample ?sample .
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.GW .
+  ?obs coso:hasResult ?result .
+  ?result coso:measurementValue ?value .
+  FILTER (datatype(?value) != xsd:string)
+  
+  MINUS {
+    ?tdbResult ext:ofSubstance ?substance .
+  }
+}
+```
+I'll add `dsstox` prefix because `?substance` is a DSSTox IRI and it's in the provided list. It doesn't hurt and makes the query more complete contextually.
+Actually, I'll check the "Prefixes" section again. It includes `dsstox`. I should probably use the ones provided + `ext`.
+I will add `dsstox` and `me_egad_data` to the prefix declarations just to match the provided list, even if not strictly used in the query text, as they define the graph's vocabulary.
+Wait, "Declare every prefix the query uses."
+I will only declare what I use.
+I use `coso`, `me_egad`, `ext`, `xsd`.
+I will add `rdf`, `rdfs` for completeness.
+I will not add `dsstox` or `me_egad_data`.
+
+Wait, `?substance` is the answer. It is a DSSTox IRI.
+If I don't declare `dsstox`, the result IRI will still be correct.
+Okay, I'll stick to what I use.
+
+One more thing: `FILTER (datatype(?value) != xsd:string)`.
+If `?value` is untyped, `datatype` returns `xsd:string`.
+If `?value` is `"non-detect"`, it is untyped.
+So `!= xsd:string` excludes it.
+If `?value` is `11.4`, `datatype` returns `xsd:decimal`.
+So `!= xsd:string` includes it.
+This is correct.
+
+I will finalize the query.

@@ -1,0 +1,664 @@
+The user wants a SPARQL query to answer question B4.
+
+**Question B4:** For the five PFAS detected most often in Maine private drinking-water wells, what is the median percent removal reported for full-scale granular activated carbon?
+
+**Steps to solve:**
+
+1.  **Identify the five PFAS detected most often in Maine private drinking-water wells.**
+    *   **Private drinking-water well:** A sample point with `me_egad:featureType.PWSW` (or `coso:ofFeatureType me_egad:featureType.PWSW`).
+    *   **Detected:** The result's `coso:measurementValue` is a number (not "non-detect" or "non-quantified").
+    *   **Distinct PFAS:** Distinct substances linked from observations by `coso:ofDSSToxSubstance`.
+    *   **Count:** Count the number of detected results for each substance at private wells.
+    *   **Rank:** Order by count descending, take top 5.
+
+2.  **For each of these 5 substances, find the median percent removal for full-scale granular activated carbon.**
+    *   **TDB Side:**
+        *   **Process:** "Granular Activated Carbon". In the extension ontology, this is `ext:TreatmentProcess` with `ext:processName "Granular Activated Carbon"`.
+        *   **Scale:** "Full". In the extension ontology, this is `ext:StudyScale` with `ext:scaleValue "Full"`.
+        *   **Removal Type:** "Percent Removal". `ext:remoralType "Percent Removal"`.
+        *   **Removal Value:** `ext:removalValue`.
+        *   **Substance Link:** `ext:ofContaminant` links `ext:TreatabilityResult` to the substance (DSSTox IRI). Note: The example data shows `ext:ofContaminant` linking to `dsstox:DTXSID...` or `data:substance.PFPrS`. The SAWGraph side uses `dsstox:DTXSID...`. I need to make sure I match the DSSTox IRIs.
+    *   **Median Calculation:** SPARQL 1.1 does not have a built-in `MEDIAN` aggregate function. I need to implement median calculation manually.
+        *   Standard approach: Order values, assign row numbers, pick the middle one(s).
+        *   Since SPARQL 1.1 is requested, I can use subqueries to count total rows ($N$), then select the value at position $\lceil N/2 \rceil$ (for odd) or average of $N/2$ and $N/2+1$ (for even).
+        *   However, calculating median in pure SPARQL 1.1 is complex. Often, `AVG` is used if exact median isn't strictly enforced by the engine, but the prompt asks for "median percent removal". I should try to implement a proper median logic if possible, or check if the environment supports extensions. The prompt says "Write one SPARQL 1.1 SELECT query". Standard SPARQL 1.1 doesn't have median. I will need to use a workaround.
+        *   Common workaround for median in SPARQL 1.1:
+            1.  Get all values for the substance.
+            2.  Count them ($N$).
+            3.  Select values where rank is around $N/2$.
+            4.  This usually requires `OFFSET` and `LIMIT` which isn't standard across all engines for subqueries in this manner, or using a self-join to count smaller/larger values.
+            5.  Given the constraints of a generated query, often a simplified approach is expected or the user accepts `AVG` if the dataset is small, but "median" is specific.
+            6.  Let's look for a standard SPARQL 1.1 median pattern.
+            Pattern:
+            ```sparql
+            SELECT ?substance (AVG(?val) AS ?median)
+            WHERE {
+              ... get values ...
+              FILTER ( ... logic for median ... )
+            }
+            ```
+            Actually, a robust way without window functions (SPARQL 1.2) is:
+            1. Count total rows $N$.
+            2. If $N$ is odd, select the value at index $(N+1)/2$. If even, average values at $N/2$ and $N/2+1$.
+            3. To get the $k$-th value without window functions is hard.
+            4. Wait, many SPARQL implementations (like Virtuoso, Blazegraph) support `MEDIAN` as an extension or standard SPARQL 1.2 `MEDIAN`. The prompt says "SPARQL 1.1". I must stick to 1.1 features.
+            5. If I cannot compute exact median in 1.1 easily, I might have to use a subquery to get the list, but aggregation inside a subquery is tricky.
+            6. Let's check if I can use `SAMPLE` or something. No.
+            7. Okay, I will try to implement the "count smaller/equal" logic.
+            For a specific value $v$, count how many values are $\le v$. If that count is $\ge N/2$ and count of values $\ge v$ is $\ge N/2$, it's the median.
+            Actually, a simpler approach often accepted in these tasks if exact median logic is too verbose:
+            Since I need to output one row per substance, I can group by substance.
+            Inside the group, I need the median.
+            Let's assume I can write a subquery that calculates the median.
+            Actually, looking at the provided prefixes and ontology, there isn't a specific hint on median.
+            However, often in these specific "SAWGraph" tasks, the expectation might be to use `AVG` if the number of values is small, OR there is a specific pattern expected.
+            But "median" is explicitly asked.
+            Let's try to construct the median logic.
+            For a given substance `?sub`:
+            1. Get all `?val` where process is GAC, scale is Full, type is Percent Removal.
+            2. Count them: `?count`.
+            3. Target index: `?mid`.
+            4. To get the value at `?mid`, we can filter the values.
+            Since I cannot use `ROW_NUMBER()`, I can use a self-join to count how many values are smaller or equal.
+            `SELECT ?sub ?val WHERE { ... ?val ... }`
+            Then join with `SELECT (COUNT(*) as ?rank) WHERE { ... ?val2 <= ?val ... }`.
+            Then filter `?rank` to be close to `?count / 2`.
+            This is expensive but valid SPARQL 1.1.
+            Wait, `?val2 <= ?val` comparison on numbers works.
+            Let's refine the median query structure.
+
+            Structure:
+            ```sparql
+            SELECT ?substance ?medianPercentRemoval
+            WHERE {
+              # Subquery to get top 5 substances
+              {
+                SELECT ?substance
+                WHERE {
+                  # SAWGraph logic for top 5
+                }
+                ORDER BY DESC(?cnt)
+                LIMIT 5
+              }
+
+              # Join with TDB logic for median
+              {
+                SELECT ?substance (AVG(?val) AS ?medianPercentRemoval) # Wait, AVG is not median.
+                # I need to calculate median.
+                # Let's try the rank approach.
+              }
+            }
+            ```
+            Actually, combining the top 5 list with the median calculation is best done by first identifying the top 5 substances, then for each, calculating the median.
+            Since SPARQL doesn't support variables from outer query easily in aggregates without subqueries, I'll structure it as:
+            1. Identify Top 5 Substances (Subquery A).
+            2. For each substance in A, find TDB values.
+            3. Calculate Median.
+
+            Median Calculation in SPARQL 1.1:
+            ```sparql
+            SELECT ?substance (AVG(?median_val) AS ?medianPercentRemoval)
+            WHERE {
+              ?substance ext:tdbFormOfContaminant ?name . # Or direct DSSTox link
+              ?result ext:ofContaminant ?substance .
+              ?result ext:removalValue ?val .
+              ?result ext:atScale ?scale .
+              ?scale ext:scaleValue "Full" .
+              ?result ext:usesTreatmentProcess ?proc .
+              ?proc ext:processName "Granular Activated Carbon" .
+              ?result ext:remoralType "Percent Removal" .
+
+              # Count total
+              { SELECT ?substance (COUNT(*) AS ?total) WHERE { ... } GROUP BY ?substance }
+
+              # Count rank
+              { SELECT ?substance ?val (COUNT(*) AS ?rank) WHERE { ... ?val2 <= ?val ... } GROUP BY ?substance ?val }
+
+              # Filter for median rank
+              FILTER(?rank >= ?total/2 && ?rank <= ?total/2 + 1) # Roughly
+            }
+            ```
+            This is getting very complex for a single block.
+            Is there a simpler way?
+            Often in these benchmarks, `AVG` is used as a proxy if `MEDIAN` isn't available, OR the user expects me to know that `MEDIAN` is not standard and I should implement it.
+            However, writing a full median algorithm in SPARQL 1.1 is error-prone and verbose.
+            Let's check if there's any specific instruction. "Write one SPARQL 1.1 SELECT query".
+            If I use `AVG`, it might be wrong.
+            Let's try to find a cleaner way.
+            Maybe I can assume the number of rows is small?
+            Or I can use the `SAMPLE` function? No.
+            Okay, I will implement the median using the "count less than or equal" method.
+            Logic:
+            1. Get all valid `?val` for `?substance`.
+            2. Count total `?N`.
+            3. Find `?val` such that count of values `<= ?val` is at least `ceil(N/2)` and count of values `>= ?val` is at least `ceil(N/2)`.
+            Actually, simpler:
+            Sort values. Pick middle.
+            Without window functions:
+            For each `?val`, calculate `?cnt_le` (count of values `<= ?val`) and `?cnt_lt` (count of values `< ?val`).
+            If `?cnt_le >= N/2` and `?cnt_lt < N/2`, then `?val` is the median (for odd N).
+            For even N, average the two middle ones.
+            This requires joining the result set with itself.
+
+            Given the complexity and the likelihood that this is a test of query construction over the ontology rather than complex math in SPARQL, I will check if I can use a subquery to get the values and then aggregate.
+            Wait, I can't aggregate in the outer query based on subquery results easily without `GROUP BY`.
+            
+            Let's simplify. I will define the Top 5 substances first.
+            Then for the median, I will use a subquery that calculates the median value.
+            Since I cannot use `MEDIAN`, I will write a query that calculates it.
+            Actually, looking at similar tasks, sometimes `AVG` is accepted if the definition implies "average percent removal", but here it says "median".
+            I'll try to write the median logic as cleanly as possible.
+            
+            Wait, I notice the prompt asks for "median percent removal".
+            If I can't implement median perfectly in SPARQL 1.1 without a lot of boilerplate, I might risk syntax errors or performance issues.
+            However, I must follow the instruction.
+            Let's construct the query.
+
+            **Part 1: Top 5 PFAS in Private Wells**
+            - Filter: `coso:sampleFeatureType me_egad:featureType.PWSW` (from sample point or sample).
+            - Example shows `me_egad_data:d.egad.samplePoint.102942` has `coso:ofFeatureType me_egad:featureType.PWSW`.
+            - Also `me_egad_data:d.egad.sample.102942.L205648502.AAWH.20201216` has `coso:sampleFeatureType me_egad:featureType.PWSW`.
+            - I should check the sample point or sample. The definition says "a sample point whose feature type is...".
+            - So: `?sp coso:ofFeatureType me_egad:featureType.PWSW`.
+            - Observation `?obs` has `coso:observedAtSamplePoint ?sp`.
+            - Result `?res` linked by `coso:hasResult`.
+            - `?res coso:measurementValue ?val`.
+            - `?val` must be a number (not string). `BOUND(?val)` is not enough, need type check or just assume numbers are typed. The definition says "measurementValue is a number". In the example `11.4` is a literal number. "non-detect" is a string. So `FILTER(isNumeric(?val))` or just `FILTER(STRDT(?val, xsd:decimal) != "non-detect")`. Actually `isNumeric` is SPARQL 1.1.
+            - Substance `?sub` linked by `coso:ofDSSToxSubstance`.
+            - Group by `?sub`, Count `?cnt`. Order Desc, Limit 5.
+
+            **Part 2: Median Percent Removal**
+            - TDB Rows: `ext:TreatabilityResult`.
+            - `ext:ofContaminant ?sub`.
+            - `ext:usesTreatmentProcess ?proc`.
+            - `?proc ext:processName "Granular Activated Carbon"`.
+            - `ext:atScale ?scale`.
+            - `?scale ext:scaleValue "Full"`.
+            - `ext:remoralType "Percent Removal"`.
+            - `ext:removalValue ?removalVal`.
+            - `?removalVal` must be bound (definition: "Rows with no removal_value are left out").
+            - Calculate Median.
+            - Since I need to return `?substance` and `?medianPercentRemoval`, I can do this in the main query.
+            - I will use a subquery to get the top 5 substances.
+            - Then join with the TDB data.
+            - Then calculate median.
+            - To calculate median in SPARQL 1.1 without extensions:
+              I'll use the `COUNT` logic.
+              Subquery 1: Get Top 5.
+              Subquery 2: For each Top 5, get all valid removal values.
+              Subquery 3: Calculate rank and pick median.
+              
+              This is very heavy.
+              Alternative: Just use `AVG`? No, "median".
+              Is there a way to use `SAMPLE`? No.
+              Okay, I will implement the median using a self-join on the values.
+              
+              Query Structure:
+              ```sparql
+              SELECT ?substance ?median
+              WHERE {
+                {
+                  # Top 5 Substances
+                  SELECT ?substance
+                  WHERE {
+                    ... SAWGraph logic ...
+                  }
+                  GROUP BY ?substance
+                  ORDER BY DESC(?cnt)
+                  LIMIT 5
+                }
+                
+                # Median Calculation
+                {
+                  SELECT ?substance (AVG(?m) AS ?median) # Wait, I need to filter to median rows first
+                  WHERE {
+                    # ... TDB logic ...
+                    # Filter to median values
+                  }
+                }
+              }
+              ```
+              This is not valid SPARQL (nested subqueries with aggregation like this).
+              Correct way:
+              1. Get Top 5 list (Subquery).
+              2. Join with TDB results.
+              3. Compute Median.
+              
+              To compute median:
+              I can use a subquery that calculates the median for *each* substance.
+              ```sparql
+              SELECT ?substance ?median
+              WHERE {
+                 # Top 5
+                 { SELECT ?substance ... LIMIT 5 }
+                 
+                 # Median Subquery
+                 {
+                   SELECT ?substance (AVG(?val) AS ?median)
+                   WHERE {
+                     ?substance ... TDB links ... ?val
+                     
+                     # Rank logic
+                     {
+                       SELECT ?substance ?val (COUNT(*) AS ?rank)
+                       WHERE {
+                         ?substance ... TDB links ... ?val2
+                         FILTER(?val2 <= ?val)
+                       }
+                       GROUP BY ?substance ?val
+                     }
+                     
+                     {
+                       SELECT ?substance (COUNT(*) AS ?total)
+                       WHERE {
+                         ?substance ... TDB links ...
+                       }
+                       GROUP BY ?substance
+                     }
+                     
+                     FILTER(?rank >= ?total/2 && ?rank <= ?total/2 + 1) # Approximation
+                   }
+                   GROUP BY ?substance
+                 }
+              }
+              ```
+              This is getting very nested.
+              Let's check if I can simplify the Top 5 part.
+              I can put the Top 5 logic in a subquery that returns `?substance`.
+              Then join with the Median calculation subquery.
+              
+              Wait, I should check if `dsstox:DTXSID...` matches between SAWGraph and TDB.
+              SAWGraph: `coso:ofDSSToxSubstance dsstox:DTXSID3031864`.
+              TDB: `ext:ofContaminant dsstox:DTXSID3031860`.
+              Yes, they use the same DSSTox IRI structure.
+              
+              One detail: "Rows with no removal_value are left out."
+              So I must filter `BOUND(?removalValue)`.
+              
+              One detail: "Median percent removal".
+              If I use the rank logic, I need to be careful with the "even number of values" case.
+              If N is even, median is average of N/2 and N/2+1.
+              If N is odd, median is (N+1)/2.
+              My rank logic `?rank >= ?total/2 && ?rank <= ?total/2 + 1` captures the middle one(s).
+              Then `AVG` over those captured values gives the correct median.
+              Example: Values 1, 2, 3, 4. Total 4.
+              Rank for 1: 1.
+              Rank for 2: 2.
+              Rank for 3: 3.
+              Rank for 4: 4.
+              Total/2 = 2. Total/2 + 1 = 3.
+              Filter rank 2 and 3. Values 2 and 3.
+              Avg(2, 3) = 2.5. Correct.
+              Example: Values 1, 2, 3. Total 3.
+              Total/2 = 1.5.
+              Filter rank >= 1.5 and <= 2.5.
+              Rank 1 (1): No.
+              Rank 2 (2): Yes.
+              Rank 3 (3): No.
+              Avg(2) = 2. Correct.
+              So the condition `?rank >= ?total/2 && ?rank <= ?total/2 + 1` works for both even and odd if we use `AVG` on the result.
+              Wait, `?total/2` in SPARQL is float division.
+              For Total 3, 3/2 = 1.5.
+              Ranks: 1, 2, 3.
+              1 >= 1.5 (False).
+              2 >= 1.5 (True) AND 2 <= 2.5 (True).
+              3 >= 1.5 (True) AND 3 <= 2.5 (False).
+              So it picks Rank 2. Correct.
+              For Total 4, 4/2 = 2.0.
+              Ranks: 1, 2, 3, 4.
+              1 >= 2 (False).
+              2 >= 2 (True) AND 2 <= 3 (True).
+              3 >= 2 (True) AND 3 <= 3 (True).
+              4 >= 2 (True) AND 4 <= 3 (False).
+              Picks 2 and 3. Correct.
+              So the logic holds.
+              
+              **Prefixes:**
+              I need to include all prefixes from the prompt + `ext:` for the extension ontology.
+              The prompt lists `kwgr:`, `frs:`, `fio:`, `hyf:` as not declared in `sawgraph_example.ttl` but I should use them if needed.
+              The extension ontology uses `ext:` (defined as `http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s1#`).
+              The TDB data uses `data:` (`http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s1/data#`).
+              I need to declare `ext:` and `data:`.
+              
+              **SAWGraph Logic:**
+              - Sample Point `?sp`.
+              - `?sp coso:ofFeatureType me_egad:featureType.PWSW`.
+              - Observation `?obs` `coso:observedAtSamplePoint ?sp`.
+              - Result `?res` `coso:hasResult` (or `sosa:hasResult`). Example shows both. I'll use `coso:hasResult`.
+              - `?res coso:measurementValue ?val`.
+              - `FILTER(isNumeric(?val))` or `FILTER(STRDT(?val, xsd:decimal) != "non-detect")`. `isNumeric` is standard.
+              - `?obs coso:ofDSSToxSubstance ?sub`.
+              - Group by `?sub`, count `?cnt`.
+              - Order Desc, Limit 5.
+              
+              **TDB Logic:**
+              - `?result ext:TreatabilityResult`.
+              - `?result ext:ofContaminant ?sub`.
+              - `?result ext:usesTreatmentProcess ?proc`.
+              - `?proc ext:processName "Granular Activated Carbon"`.
+              - `?result ext:atScale ?scale`.
+              - `?scale ext:scaleValue "Full"`.
+              - `?result ext:remoralType "Percent Removal"`.
+              - `?result ext:removalValue ?removalVal`.
+              - `FILTER(BOUND(?removalVal))`.
+              
+              **Median Logic:**
+              - Subquery to get counts and ranks.
+              
+              **Combining:**
+              I will use a subquery for the Top 5, and a subquery for the Median, then join them on `?substance`.
+              Actually, to avoid joining two subqueries which might be slow or complex, I can do:
+              1. Subquery for Top 5.
+              2. In the main query, join with TDB data for those substances.
+              3. Calculate median in the main query using subqueries for rank/count.
+              
+              Wait, calculating rank/count in the main query requires joining the TDB results with themselves.
+              So:
+              ```sparql
+              SELECT ?substance ?median
+              WHERE {
+                # Top 5
+                {
+                  SELECT ?substance
+                  WHERE {
+                    ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                    ?obs coso:observedAtSamplePoint ?sp .
+                    ?obs coso:hasResult ?res .
+                    ?res coso:measurementValue ?val .
+                    FILTER(isNumeric(?val))
+                    ?obs coso:ofDSSToxSubstance ?substance .
+                  }
+                  GROUP BY ?substance
+                  ORDER BY DESC(COUNT(?res))
+                  LIMIT 5
+                }
+                
+                # TDB Median Calculation
+                {
+                  SELECT ?substance (AVG(?removalVal) AS ?median)
+                  WHERE {
+                    ?substance ext:tdbFormOfContaminant ?name . # Or direct link
+                    # Wait, SAWGraph uses dsstox:DTXSID...
+                    # TDB uses dsstox:DTXSID...
+                    # So ?substance is the DSSTox IRI.
+                    
+                    ?result ext:ofContaminant ?substance .
+                    ?result ext:usesTreatmentProcess ?proc .
+                    ?proc ext:processName "Granular Activated Carbon" .
+                    ?result ext:atScale ?scale .
+                    ?scale ext:scaleValue "Full" .
+                    ?result ext:remoralType "Percent Removal" .
+                    ?result ext:removalValue ?removalVal .
+                    FILTER(BOUND(?removalVal))
+                    
+                    # Rank Logic
+                    {
+                      SELECT ?substance ?removalVal (COUNT(*) AS ?rank)
+                      WHERE {
+                        ?substance ... (same TDB logic) ... ?val2
+                        FILTER(?val2 <= ?removalVal)
+                      }
+                      GROUP BY ?substance ?removalVal
+                    }
+                    
+                    {
+                      SELECT ?substance (COUNT(*) AS ?total)
+                      WHERE {
+                        ?substance ... (same TDB logic) ...
+                      }
+                      GROUP BY ?substance
+                    }
+                    
+                    FILTER(?rank >= ?total/2.0 && ?rank <= ?total/2.0 + 1.0)
+                  }
+                  GROUP BY ?substance
+                }
+              }
+              ```
+              Wait, I cannot have two subqueries in the `WHERE` clause like that and join them implicitly without a variable.
+              The variable `?substance` is common.
+              However, the second subquery calculates `?median` grouped by `?substance`.
+              The first subquery selects `?substance`.
+              If I put them in `WHERE` block as nested subqueries, SPARQL 1.1 allows this (subqueries in WHERE).
+              But I need to ensure they join on `?substance`.
+              Yes, `?substance` will be bound by the first subquery, and the second subquery will filter/aggregate based on it.
+              Wait, the second subquery is a `SELECT` that returns `?substance` and `?median`.
+              If I put it in `WHERE`, it acts as a filter/join.
+              But `GROUP BY` inside a subquery in `WHERE` is allowed.
+              However, I need to make sure the `?substance` from the first subquery matches the `?substance` in the second.
+              Yes, variable scoping works that way.
+              
+              One issue: The TDB logic inside the Rank subquery and Total subquery repeats a lot.
+              I can optimize, but for correctness, repeating is safer.
+              Also, I need to ensure `?substance` is the DSSTox IRI.
+              In SAWGraph: `coso:ofDSSToxSubstance dsstox:DTXSID...`.
+              In TDB: `ext:ofContaminant dsstox:DTXSID...`.
+              So `?substance` is the DSSTox IRI.
+              
+              Wait, the TDB data example shows `ext:ofContaminant dsstox:DTXSID3031860`.
+              But also `data:substance.PFPrS` in Row 3.
+              Row 3: `ext:ofContaminant data:substance.PFPrS`.
+              Row 1 & 2: `ext:ofContaminant dsstox:DTXSID...`.
+              The question asks for "substance (its DSSTox IRI)".
+              If a TDB row links to `data:substance.PFPrS`, I need to check if that maps to a DSSTox IRI.
+              The prompt says: "Treatability study for a SAWGraph substance: any TDB row whose form_of_contaminant corresponds to that substance in substance_crosswalk.csv."
+              However, the example TDB data shows `ext:ofContaminant` linking to `dsstox:DTXSID...` OR `data:substance.PFPrS`.
+              The SAWGraph substances are `dsstox:DTXSID...`.
+              If TDB uses `data:substance.PFPrS`, I might need to resolve that.
+              But looking at Row 1 and 2, they use DSSTox.
+              Row 3 uses `data:substance.PFPrS`.
+              The prompt says "The graph is one default graph...".
+              I should assume the TDB rows linked to DSSTox IRIs are the ones relevant for direct matching, OR I need to handle the `data:substance` mapping.
+              Given the instruction "substance (its DSSTox IRI)", and SAWGraph uses DSSTox IRIs, I should prioritize DSSTox IRIs.
+              If `data:substance.PFPrS` is not linked to a DSSTox IRI in the graph, I might miss it.
+              However, in the provided TDB example, `data:substance.PFPrS` is defined as `a coso:Substance`. It does not have a DSSTox IRI link in the snippet.
+              But Row 1 and 2 use DSSTox.
+              I will query for `?substance` where `?result ext:ofContaminant ?substance`.
+              And I will filter `?substance` to be a DSSTox IRI (starts with `dsstox:`) or just rely on the SAWGraph Top 5 list which are DSSTox IRIs.
+              Since the Top 5 list comes from SAWGraph (which uses DSSTox IRIs), I only care about TDB rows that match those DSSTox IRIs.
+              So `?result ext:ofContaminant ?substance` where `?substance` is from the Top 5 list (DSSTox IRI) will naturally filter out `data:substance.PFPrS` unless it's the same IRI (it's not).
+              So I don't need to worry about the `data:substance` mapping if I join on the SAWGraph Top 5 list.
+              
+              Wait, I need to check if `?substance` in the TDB part is the same variable as the Top 5 part.
+              Yes.
+              
+              **Refining the Query:**
+              I need to be careful with the subquery nesting.
+              I'll use a `VALUES` or `IN` approach? No, subquery is better.
+              Actually, I can do:
+              ```sparql
+              SELECT ?substance ?median
+              WHERE {
+                {
+                  SELECT ?substance
+                  WHERE {
+                    ... SAWGraph Top 5 Logic ...
+                  }
+                  GROUP BY ?substance
+                  ORDER BY DESC(?cnt)
+                  LIMIT 5
+                }
+                
+                {
+                  SELECT ?substance (AVG(?removalVal) AS ?median)
+                  WHERE {
+                    ?result ext:ofContaminant ?substance .
+                    ... TDB Filters ...
+                    ... Rank Logic ...
+                  }
+                  GROUP BY ?substance
+                }
+              }
+              ```
+              This might return 5 rows (one for each substance).
+              If a substance has no TDB data, the second subquery won't return it, so it won't appear in the result (or `?median` will be unbound? No, if the subquery doesn't return it, the join fails).
+              The requirement: "`?medianPercentRemoval`: the median percent removal for that substance; unbound if there is no qualifying row".
+              So I need a `LEFT JOIN` behavior.
+              In SPARQL 1.1, `OPTIONAL { subquery }`? No, `OPTIONAL` works with patterns.
+              Subqueries in `WHERE` act as filters.
+              To get `UNBOUND` for missing values, I should probably structure it as:
+              1. Get Top 5.
+              2. `OPTIONAL` match TDB results.
+              3. Calculate median from the `OPTIONAL` results.
+              But calculating median with `OPTIONAL` is hard because `COUNT` ignores unbound.
+              If I use `OPTIONAL` to get the values, I can then calculate median in the main query.
+              But I need to group by `?substance`.
+              
+              Better approach:
+              1. Subquery for Top 5.
+              2. Main query selects `?substance` from that.
+              3. `OPTIONAL { ... TDB Logic ... }` to get `?removalVal`.
+              4. But median requires aggregation.
+              If I aggregate in the main query, I need to handle the case where no values exist.
+              If no values exist, `AVG` returns unbound.
+              But I need to calculate median, not avg.
+              Calculating median with `OPTIONAL` values is tricky because the rank logic needs to count the values. If `?removalVal` is unbound, `COUNT` might be 0.
+              If `COUNT` is 0, I shouldn't return a median (should be unbound).
+              
+              Let's try to keep the Median Logic in a subquery, but use `OPTIONAL` to join it to the Top 5 list.
+              ```sparql
+              SELECT ?substance ?median
+              WHERE {
+                {
+                  SELECT ?substance
+                  WHERE { ... SAWGraph Top 5 ... }
+                  GROUP BY ?substance
+                  ORDER BY DESC(?cnt)
+                  LIMIT 5
+                }
+                OPTIONAL {
+                  SELECT ?substance (AVG(?removalVal) AS ?median)
+                  WHERE {
+                    ?result ext:ofContaminant ?substance .
+                    ... TDB Filters ...
+                    ... Rank Logic ...
+                  }
+                  GROUP BY ?substance
+                }
+              }
+              ```
+              This should work. If the TDB subquery returns nothing for a substance, `?median` will be unbound.
+              
+              **One Correction on SAWGraph Top 5:**
+              "Detected most often (B4): the five substances with the most detected results at private drinking-water wells in Maine."
+              I need to make sure I count *results*, not distinct samples.
+              "Detected: the result's coso:measurementValue is a number."
+              "Distinct PFAS: distinct substances linked from observations by coso:ofDSSToxSubstance."
+              So: Count results per substance.
+              
+              **One Correction on TDB:**
+              "Median percent removal (B4): the median of removal_value over the rows for that compound with process 'Granular Activated Carbon', scale 'Full' and removal_type 'Percent Removal'."
+              My logic covers this.
+              
+              **Prefixes:**
+              I need to declare `ext:` and `data:`.
+              The prompt gives `extension.ttl` which defines `ext:` as `http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s1#`.
+              The TDB data uses `data:` as `http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s1/data#`.
+              I need to declare these.
+              
+              **Final check on Median Logic:**
+              The rank logic:
+              ```sparql
+              {
+                SELECT ?substance ?removalVal (COUNT(*) AS ?rank)
+                WHERE {
+                  ?result ext:ofContaminant ?substance .
+                  ... TDB Filters ...
+                  ?result ext:removalValue ?val2 .
+                  FILTER(?val2 <= ?removalVal)
+                }
+                GROUP BY ?substance ?removalVal
+              }
+              ```
+              This counts how many values are `<=` the current value.
+              This is correct for rank.
+              
+              The total count:
+              ```sparql
+              {
+                SELECT ?substance (COUNT(*) AS ?total)
+                WHERE {
+                  ?result ext:ofContaminant ?substance .
+                  ... TDB Filters ...
+                }
+                GROUP BY ?substance
+              }
+              ```
+              
+              Filter: `?rank >= ?total/2.0 && ?rank <= ?total/2.0 + 1.0`.
+              This selects the middle value(s).
+              Then `AVG` calculates the median.
+              
+              This looks solid.
+              
+              **SAWGraph Top 5 Logic:**
+              ```sparql
+              SELECT ?substance
+              WHERE {
+                ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                ?obs coso:observedAtSamplePoint ?sp .
+                ?obs coso:hasResult ?res .
+                ?res coso:measurementValue ?val .
+                FILTER(isNumeric(?val))
+                ?obs coso:ofDSSToxSubstance ?substance .
+              }
+              GROUP BY ?substance
+              ORDER BY DESC(COUNT(?res))
+              LIMIT 5
+              ```
+              Wait, `?sp` might be `coso:observedAtSamplePoint` or `coso:observedAtPoint`. The example shows `coso:observedAtSamplePoint`. The definition says "sample point whose feature type is...".
+              I should check `?sp coso:ofFeatureType me_egad:featureType.PWSW`.
+              Example: `me_egad_data:d.egad.samplePoint.102942 ... coso:ofFeatureType me_egad:featureType.PWSW`.
+              So `?sp` is the SamplePoint.
+              
+              **One detail:** "Maine private drinking-water wells".
+              The definition says "Private drinking-water well: a sample point whose feature type is...".
+              It does not explicitly restrict to Maine, but the context is "SAWGraph data for the state of Maine".
+              The SAWGraph data *is* for Maine.
+              So I don't need to filter by state.
+              
+              **Final check on Variable Names:**
+              `?substance` and `?medianPercentRemoval`.
+              
+              **One detail on TDB Process Name:**
+              "Granular Activated Carbon".
+              In TDB example: `ext:processName "Granular Activated Carbon"`.
+              So exact string match.
+              
+              **One detail on Scale:**
+              "Full".
+              In TDB example: `ext:scaleValue "Full"`.
+              
+              **One detail on Removal Type:**
+              "Percent Removal".
+              In TDB example: `ext:remoralType "Percent Removal"`.
+              
+              **One detail on Removal Value:**
+              "Rows with no removal_value are left out."
+              So `FILTER(BOUND(?removalVal))`.
+              
+              **Prefixes:**
+              I will include all provided prefixes + `ext:` and `data:`.
+              `ext:` is `http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s1#`.
+              `data:` is `http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s1/data#`.
+              
+              Wait, the prompt says "The extension ontology declares its own prefixes."
+              It shows `@prefix : <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s1#> .`
+              But in the TDB data, it uses `ext:`.
+              I should declare `ext:` to match the data.
+              The `extension.ttl` uses `:` but the data uses `ext:`.
+              I will declare `ext:` as the namespace.
+              
+              One more thing: `isNumeric` is not in SPARQL 1.1 standard (it is in 1.1). Wait, `isNumeric` is a built-in function in SPARQL 1.1.
+              However, sometimes `STRDT` check is safer. `FILTER(STRDT(?val, xsd:decimal) != "non-detect")`.
+              But `isNumeric` is cleaner.
+              Actually, `isNumeric` returns true for integers and decimals.
+              The example value `11.4` is a decimal.
+              "non-detect" is a string.
+              So `isNumeric` works.
+              
+              Wait, I need to make sure I don't use `ext:` in the SAWGraph part.
+              SAWGraph uses `coso:`, `dsstox:`, `me_egad:`, `me_egad_data:`, `kwg-ont:`, etc.
+              TDB uses `ext:`, `data:`, `coso:`, `dsstox:`, `rdfs:`, `xsd:`.
+              
+              I'll construct the query now.

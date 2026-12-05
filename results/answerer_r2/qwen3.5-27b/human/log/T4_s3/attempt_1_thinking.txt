@@ -1,0 +1,484 @@
+The user wants a SPARQL query to find treatment processes that have only bench-scale evidence for GenX.
+
+**Question:** T4: Which treatment processes have only bench-scale evidence for GenX?
+
+**Definitions:**
+- **GenX (T4):** `form_of_contaminant` is "GenX".
+- **Only bench-scale evidence (T4):** the process has at least one reported removal result for the compound, and every such row has `scale` "Bench".
+- **Reported removal result:** a TDB row for that compound and process with a non-empty `removal_raw`.
+
+**TDB side data structure:**
+- `ext:RemovalResult` represents a TDB row.
+- `ext:ofSubstance` links to the substance.
+- `ext:usedProcess` links to the treatment process (`ext:TreatmentProcess`).
+- `ext:hasScale` links to the scale (`ext:Scale`).
+- `ext:removalRaw` is the removal raw value (non-empty means reported).
+- `ext:BenchScale` is the individual for "Bench" scale.
+
+**Substance identification:**
+- I need to find the substance corresponding to "GenX".
+- Looking at the TDB data examples, substances are linked via `ext:ofSubstance`.
+- The definition says "GenX (T4): `form_of_contaminant` is 'GenX'".
+- In the TDB data provided, substances have `rdfs:label`. For example, `data:substance.PFPrS` has label "PFPrS".
+- I need to find the substance resource where the label (or some identifier) corresponds to "GenX".
+- However, the definition says `form_of_contaminant` is "GenX". In the TDB schema provided (`extension.ttl`), the `ext:RemovalResult` doesn't have a direct `form_of_contaminant` property. Instead, it links to `ext:ofSubstance`.
+- The comment on `ext:ofSubstance` says: "Links a removal result to the PFAS compound it reports on (TDB column form_of_contaminant)."
+- So I need to find the substance(s) labeled "GenX" or associated with the string "GenX".
+- In the provided TDB example data, `data:substance.PFPrS` has `rdfs:label "PFPrS"`.
+- I should look for a substance with `rdfs:label "GenX"` or similar. Since I don't have the full graph, I have to assume there is a substance with label "GenX" or I can search for the label directly.
+- Wait, the definition says: "GenX (T4): `form_of_contaminant` is 'GenX'". Since `ext:ofSubstance` corresponds to `form_of_contaminant`, I need to find the substance node that represents GenX. Usually, this is done by matching the label or a specific URI. Given the examples, `rdfs:label` seems to be the name (e.g., "PFDA", "PFBA", "PFPrS"). So I should look for a substance with `rdfs:label "GenX"`.
+- Let's assume the substance for GenX is identified by `rdfs:label "GenX"`.
+
+**Logic for "Only bench-scale evidence":**
+1. Find all processes that have at least one removal result for GenX with non-empty `removalRaw`.
+2. For each of these processes, check if *all* removal results for GenX have `scale` "Bench".
+3. This implies:
+   - There exists a result for GenX with this process and non-empty removalRaw.
+   - There does NOT exist a result for GenX with this process and non-empty removalRaw where scale is NOT "Bench".
+
+**Steps:**
+1. Identify the GenX substance.
+   - `?genx a coso:Substance ; rdfs:label "GenX" .`
+2. Find processes with at least one reported result for GenX.
+   - `?result a ext:RemovalResult ; ext:ofSubstance ?genx ; ext:usedProcess ?process ; ext:removalRaw ?raw .`
+   - `FILTER(BOUND(?raw) && STRLEN(?raw) > 0)` (Definition: non-empty `removal_raw`)
+3. Ensure no result for this process and GenX has a scale other than Bench.
+   - Use a `NOT EXISTS` subquery or `MINUS`.
+   - `NOT EXISTS { ?result2 a ext:RemovalResult ; ext:ofSubstance ?genx ; ext:usedProcess ?process ; ext:removalRaw ?raw2 ; ext:hasScale ?scale2 . FILTER(?scale2 != ext:BenchScale) }`
+   - Wait, the definition says "every such row has `scale` 'Bench'".
+   - What if a row has no scale? The definition says "Results with a blank scale have no link" (from `ext:hasScale` comment). If there is no link, it's not "Bench". So if a row has no scale link, it violates "every such row has scale 'Bench'".
+   - However, usually "Only bench-scale evidence" implies we are looking at the scale information available. If a row has no scale, does it count as evidence? The definition says "the process has at least one reported removal result for the compound, and every such row has `scale` 'Bench'".
+   - "every such row" refers to "reported removal result".
+   - If a reported removal result does not have a scale link, it does not have scale "Bench". So it would be excluded.
+   - So I need to ensure that for the process and GenX, all reported results have `ext:hasScale ext:BenchScale`.
+   - This means:
+     - There is at least one result with `ext:hasScale ext:BenchScale` (implied by "at least one reported removal result... and every such row has scale Bench"). Actually, if *every* row has scale Bench, then there must be at least one row with scale Bench if there is at least one row.
+     - There is NO result with `ext:hasScale` different from `ext:BenchScale`.
+     - There is NO result with no `ext:hasScale` (since that wouldn't be "Bench").
+   - So:
+     - `?result ext:hasScale ext:BenchScale`
+     - `NOT EXISTS { ?result2 ext:ofSubstance ?genx ; ext:usedProcess ?process ; ext:removalRaw ?raw2 . FILTER(BOUND(?raw2) && STRLEN(?raw2) > 0) . OPTIONAL { ?result2 ext:hasScale ?scale2 } . FILTER(!BOUND(?scale2) || ?scale2 != ext:BenchScale) }`
+     - Actually simpler: `NOT EXISTS { ?result2 ext:ofSubstance ?genx ; ext:usedProcess ?process ; ext:removalRaw ?raw2 . FILTER(BOUND(?raw2) && STRLEN(?raw2) > 0) . FILTER NOT EXISTS { ?result2 ext:hasScale ext:BenchScale } }`
+     - Wait, if a result has no scale, it is not Bench. So I need to ensure all results have Bench.
+     - So: `NOT EXISTS { ?result2 ext:ofSubstance ?genx ; ext:usedProcess ?process ; ext:removalRaw ?raw2 . FILTER(BOUND(?raw2) && STRLEN(?raw2) > 0) . FILTER NOT EXISTS { ?result2 ext:hasScale ext:BenchScale } }`
+     - This checks that there is no reported result that does not have Bench scale.
+     - Wait, `FILTER NOT EXISTS { ?result2 ext:hasScale ext:BenchScale }` means "there is no link to BenchScale". This includes rows with no scale link OR rows with Pilot/Full scale link.
+     - So `NOT EXISTS { ... FILTER NOT EXISTS { ?result2 ext:hasScale ext:BenchScale } }` ensures that for every reported result, there IS a link to BenchScale.
+     - But wait, a row could have multiple scale links? Unlikely based on schema.
+     - So the logic is:
+       1. Select processes `?process`.
+       2. Ensure there is at least one reported result for GenX with this process.
+       3. Ensure there is NO reported result for GenX with this process that does NOT have `ext:hasScale ext:BenchScale`.
+       - "Does not have BenchScale" means: (No scale link) OR (Scale link is not BenchScale).
+       - So: `NOT EXISTS { ?r2 ext:ofSubstance ?genx ; ext:usedProcess ?process ; ext:removalRaw ?raw2 . FILTER(BOUND(?raw2) && STRLEN(?raw2) > 0) . FILTER NOT EXISTS { ?r2 ext:hasScale ext:BenchScale } }`
+       - This ensures every reported result has a BenchScale link.
+       - Wait, if a result has `ext:hasScale ext:BenchScale`, the inner `FILTER NOT EXISTS` is false, so the outer `NOT EXISTS` doesn't match that result.
+       - If a result has `ext:hasScale ext:FullScale`, the inner `FILTER NOT EXISTS` is true (no BenchScale link), so the outer `NOT EXISTS` matches it, and the whole query fails for that process.
+       - If a result has no `ext:hasScale`, the inner `FILTER NOT EXISTS` is true, so the outer `NOT EXISTS` matches it, and the query fails.
+       - This seems correct for "every such row has scale 'Bench'".
+       - However, I also need to ensure there is *at least one* reported result. The `NOT EXISTS` logic alone might return processes with no results if not careful (vacuously true). But I'm selecting `?process` from a pattern that requires a result.
+       - Pattern: `?result ext:ofSubstance ?genx ; ext:usedProcess ?process ; ext:removalRaw ?raw .`
+       - This ensures at least one result exists.
+       - Then I add the `NOT EXISTS` to ensure no *other* (or same) result violates the condition.
+       - Actually, if I select `?process` from a result that *is* Bench, I still need to check other results for that process.
+       - So:
+         ```sparql
+         SELECT DISTINCT ?processName
+         WHERE {
+           # Find GenX substance
+           ?genx a coso:Substance ; rdfs:label "GenX" .
+
+           # Find a process that has at least one reported result for GenX
+           ?result ext:ofSubstance ?genx ;
+                   ext:usedProcess ?process ;
+                   ext:removalRaw ?raw .
+           FILTER(BOUND(?raw) && STRLEN(?raw) > 0)
+
+           # Ensure this process has ONLY bench-scale evidence for GenX
+           # i.e., there is no reported result for this process and GenX that is not Bench-scale
+           FILTER NOT EXISTS {
+             ?result2 ext:ofSubstance ?genx ;
+                      ext:usedProcess ?process ;
+                      ext:removalRaw ?raw2 .
+             FILTER(BOUND(?raw2) && STRLEN(?raw2) > 0)
+             FILTER NOT EXISTS {
+               ?result2 ext:hasScale ext:BenchScale
+             }
+           }
+
+           ?process rdfs:label ?processName
+         }
+         ```
+       - Wait, `?result` in the main block binds to a specific result. The `FILTER NOT EXISTS` checks *all* results (`?result2`) for that process and substance.
+       - If `?result` itself is not Bench-scale, the `FILTER NOT EXISTS` will fail (because `?result2` can match `?result`, and `?result` doesn't have BenchScale).
+       - If `?result` is Bench-scale, the `FILTER NOT EXISTS` checks if there are *other* results that are not Bench-scale.
+       - This logic holds.
+       - One detail: `rdfs:label "GenX"`. Is it exact match? The definition says `form_of_contaminant` is "GenX". In the TDB data, `rdfs:label` of the substance seems to be the name (e.g. "PFDA"). I will assume `rdfs:label "GenX"`.
+       - Also, need to handle the prefix `ext:`. In the provided prefixes block, `ext:` is not defined. The `extension.ttl` uses `: <http://w3id.org/sawgraph-tdb/human#>`. The `tdb_data.ttl` uses `ext: <http://w3id.org/sawgraph-tdb/human#>`.
+       - I should define `PREFIX ext: <http://w3id.org/sawgraph-tdb/human#>`.
+       - I also need to define `PREFIX data: <http://w3id.org/sawgraph-tdb/human/data#>` if I refer to data resources, but I can use variables.
+       - I need to define `PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>`.
+       - I need to define `PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>`.
+       - The provided prefix block in the prompt includes `PREFIX ext:`? No, it lists `PREFIX rdf:`, `PREFIX kwgr:`, `PREFIX frs:`, `PREFIX fio:`, `PREFIX naics:`, `PREFIX hyf:`. It does NOT include `ext:`.
+       - However, the prompt says "The extension ontology declares its own prefixes." and shows `@prefix : <http://w3id.org/sawgraph-tdb/human#>`.
+       - In the TDB data example, it uses `ext: <http://w3id.org/sawgraph-tdb/human#>`.
+       - I must declare `PREFIX ext: <http://w3id.org/sawgraph-tdb/human#>` in my query.
+
+**Refining the Substance Identification:**
+- The definition says: "GenX (T4): `form_of_contaminant` is 'GenX'".
+- In the TDB ontology, `ext:ofSubstance` links to `coso:Substance`.
+- The comment says: "Links a removal result to the PFAS compound it reports on (TDB column form_of_contaminant)."
+- So `?genx` is the substance resource.
+- How to identify "GenX"?
+- In the example TDB data: `data:substance.PFPrS a coso:Substance ; rdfs:label "PFPrS" .`
+- So I should look for `?genx rdfs:label "GenX"`.
+- Is it possible the label is different? e.g. "GenX Chemical"?
+- Given the examples "PFDA", "PFBA", "PFPrS", "GenX" is likely the label.
+- I will use `rdfs:label "GenX"`.
+
+**Refining the "Reported removal result":**
+- Definition: "a TDB row for that compound and process with a non-empty `removal_raw`."
+- In the data: `ext:removalRaw` is a datatype property.
+- So `FILTER(BOUND(?raw) && STRLEN(?raw) > 0)` is correct.
+- Wait, `removalRaw` might be `xsd:string`.
+- In the example: `ext:removalRaw "<-33#"^^xsd:string`.
+- So `STRLEN` works.
+
+**Refining "Only bench-scale evidence":**
+- Definition: "the process has at least one reported removal result for the compound, and every such row has `scale` 'Bench'."
+- My logic:
+  1. Select `?process` where there exists a reported result for GenX.
+  2. Filter out `?process` where there exists a reported result for GenX that does NOT have `ext:hasScale ext:BenchScale`.
+- This covers "at least one" (from the main pattern) and "every such row" (from the filter).
+- One edge case: What if a process has results, but none are reported (all `removalRaw` empty)?
+  - The main pattern requires `ext:removalRaw ?raw` with `STRLEN > 0`. So it won't select such a process.
+  - So "at least one reported removal result" is satisfied.
+- What if a process has reported results, all Bench?
+  - Main pattern matches one Bench result.
+  - Filter checks if any result is NOT Bench. None found. Process kept.
+- What if a process has reported results, one Bench, one Full?
+  - Main pattern matches Bench result.
+  - Filter checks if any result is NOT Bench. Finds Full result. Process excluded.
+  - Main pattern matches Full result.
+  - Filter checks if any result is NOT Bench. Finds Full result (itself). Process excluded.
+- What if a process has reported results, all Full?
+  - Main pattern matches Full result.
+  - Filter checks if any result is NOT Bench. Finds Full result. Process excluded.
+- What if a process has reported results, one has no scale?
+  - Main pattern matches that result (if it has removalRaw).
+  - Filter checks if any result is NOT Bench. Finds result with no scale (inner `FILTER NOT EXISTS { ?r2 ext:hasScale ext:BenchScale }` is true). Process excluded.
+- This seems robust.
+
+**Variables:**
+- `?processName` is required.
+- `?genx`, `?process`, `?result`, `?raw` are internal.
+
+**Prefixes:**
+- I need to include all prefixes used.
+- `ext:` is crucial.
+- `coso:`, `rdfs:` are used.
+- I should include the standard prefixes provided in the prompt's "Prefixes" section, plus `ext:`.
+
+**Query Structure:**
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/human#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT DISTINCT ?processName
+WHERE {
+  # Identify GenX substance
+  ?genx a coso:Substance ;
+        rdfs:label "GenX" .
+
+  # Find process with at least one reported result for GenX
+  ?result a ext:RemovalResult ;
+          ext:ofSubstance ?genx ;
+          ext:usedProcess ?process ;
+          ext:removalRaw ?raw .
+  FILTER(BOUND(?raw) && STRLEN(?raw) > 0)
+
+  # Ensure all reported results for this process and GenX are Bench-scale
+  FILTER NOT EXISTS {
+    ?result2 a ext:RemovalResult ;
+             ext:ofSubstance ?genx ;
+             ext:usedProcess ?process ;
+             ext:removalRaw ?raw2 .
+    FILTER(BOUND(?raw2) && STRLEN(?raw2) > 0)
+    FILTER NOT EXISTS {
+      ?result2 ext:hasScale ext:BenchScale
+    }
+  }
+
+  ?process rdfs:label ?processName
+}
+```
+
+**Wait, checking `ext:BenchScale`:**
+- In `extension.ttl`: `:BenchScale rdf:type owl:NamedIndividual , :Scale ; rdfs:label "Bench" .`
+- URI: `http://w3id.org/sawgraph-tdb/human#BenchScale`.
+- So `ext:BenchScale` is correct.
+
+**Checking `ext:RemovalResult`:**
+- URI: `http://w3id.org/sawgraph-tdb/human#RemovalResult`.
+- Correct.
+
+**Checking `ext:ofSubstance`, `ext:usedProcess`, `ext:removalRaw`, `ext:hasScale`:**
+- All defined in `extension.ttl`.
+- Correct.
+
+**One detail on `rdfs:label "GenX"`:**
+- Is it possible the label is "GenX" or "GenX (Compound)"?
+- Given the instruction "GenX (T4): `form_of_contaminant` is 'GenX'", and the TDB data maps `form_of_contaminant` to `ext:ofSubstance`, and substances have labels like "PFDA", "PFBA", "PFPrS", it is highly probable the label is exactly "GenX".
+- I will proceed with `rdfs:label "GenX"`.
+
+**One detail on `STRLEN(?raw) > 0`:**
+- `removalRaw` is `xsd:string`.
+- In SPARQL, `STRLEN` works on strings.
+- `BOUND(?raw)` ensures it's not unbound.
+- `STRLEN` on empty string is 0.
+- So `STRLEN(?raw) > 0` ensures non-empty.
+- Wait, is `removalRaw` guaranteed to be a string literal? Yes, `xsd:string`.
+- What if it's a blank node or URI? `STRLEN` might behave differently or error. But `xsd:string` implies literal.
+- The example shows `ext:removalRaw "<-33#"^^xsd:string`.
+- So `STRLEN` is safe.
+
+**One detail on `FILTER NOT EXISTS`:**
+- SPARQL 1.1 supports `FILTER NOT EXISTS`.
+- Nested `FILTER NOT EXISTS` is valid.
+
+**One detail on `?processName`:**
+- The query asks for `?processName`.
+- `?process rdfs:label ?processName`.
+- In the example, `data:process.Aeration_and_Air_Stripping` has `rdfs:label "Aeration and Air Stripping"`.
+- So this retrieves the name.
+
+**One detail on `DISTINCT`:**
+- Since `?result` can vary for the same `?process`, `?processName` might be returned multiple times. `DISTINCT` is needed.
+
+**Final check on constraints:**
+- "Your query must return exactly these columns, with these variable names: `?processName`"
+- "Give the query in one fenced block that starts with ```sparql."
+- "Declare every prefix the query uses."
+
+I will include the standard prefixes from the prompt plus `ext:`.
+Actually, I should check if I need `data:` prefix. I'm not using `data:` in the query (using variables).
+I need `xsd:` for `STRLEN`? No, `STRLEN` is a built-in function. But `xsd:` is used in the data for types. I don't explicitly use `xsd:` in the query logic except maybe implicitly. I'll include it if I use it. I don't use `xsd:` in the query text.
+Wait, `STRLEN` is a function. `BOUND` is a function.
+I don't need `xsd:` prefix in the query unless I reference `xsd:string` etc. I'm not constraining types in the query, just using values.
+However, I will include the common prefixes provided in the prompt to be safe, plus `ext:`.
+The prompt says "Declare every prefix the query uses."
+I will include `coso:`, `ext:`, `rdfs:`, `rdf:` (maybe not needed but safe), `xsd:` (maybe not needed).
+I'll stick to what's strictly needed + `ext:`.
+Actually, the prompt provides a "Prefixes" block. I should probably use those and add `ext:`.
+The prompt says "The graph is one default graph with two parts...".
+The prefixes provided in the prompt's "Prefixes" section do NOT include `ext:`.
+So I must add `PREFIX ext: <http://w3id.org/sawgraph-tdb/human#>`.
+
+I will write the query now.
+
+One small thing: `rdfs:label "GenX"`.
+Is it case sensitive? Yes, string literals are.
+Is it possible the label is "GenX Chemical"?
+Given the definition "GenX (T4): `form_of_contaminant` is 'GenX'", and the mapping of `form_of_contaminant` to `ext:ofSubstance`, and the substance labels in the example being the compound names ("PFDA", "PFBA", "PFPrS"), "GenX" is the most logical label.
+
+Wait, looking at the TDB data example again:
+`data:substance.PFPrS a coso:Substance ; rdfs:label "PFPrS" .`
+`data:substance.PFPrS` is used in `ext:ofSubstance`.
+So `?genx` should match `rdfs:label "GenX"`.
+
+Wait, one more check: `ext:hasScale ext:BenchScale`.
+In the example: `ext:hasScale ext:FullScale`.
+So `ext:BenchScale` is the individual.
+The query uses `ext:BenchScale`.
+
+One potential issue: `FILTER NOT EXISTS` inside `FILTER NOT EXISTS`.
+SPARQL 1.1 allows this.
+`FILTER NOT EXISTS { ... FILTER NOT EXISTS { ... } }`
+This is valid.
+
+One more thing: `?result2` in the `FILTER NOT EXISTS` block.
+It must be a `ext:RemovalResult`.
+I should ensure `?result2` is typed as `ext:RemovalResult` to be precise, though `ext:ofSubstance` and `ext:usedProcess` usually imply it.
+The schema says `ext:ofSubstance` domain is `ext:RemovalResult`.
+So `?result2 ext:ofSubstance ?genx` implies `?result2` is a `ext:RemovalResult`.
+But adding `?result2 a ext:RemovalResult` is safer.
+
+Wait, `STRLEN` on a blank node or URI?
+If `removalRaw` is not bound, `BOUND(?raw)` is false.
+If `removalRaw` is bound to a literal, `STRLEN` works.
+If `removalRaw` is bound to a URI (unlikely for `xsd:string` property), `STRLEN` converts to string.
+Given `ext:removalRaw` range is `xsd:string`, it should be a literal.
+
+I'll finalize the query.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/human#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+
+SELECT DISTINCT ?processName
+WHERE {
+  # Identify GenX substance
+  ?genx a coso:Substance ;
+        rdfs:label "GenX" .
+
+  # Find process with at least one reported result for GenX
+  ?result a ext:RemovalResult ;
+          ext:ofSubstance ?genx ;
+          ext:usedProcess ?process ;
+          ext:removalRaw ?raw .
+  FILTER(BOUND(?raw) && STRLEN(?raw) > 0)
+
+  # Ensure all reported results for this process and GenX are Bench-scale
+  FILTER NOT EXISTS {
+    ?result2 a ext:RemovalResult ;
+             ext:ofSubstance ?genx ;
+             ext:usedProcess ?process ;
+             ext:removalRaw ?raw2 .
+    FILTER(BOUND(?raw2) && STRLEN(?raw2) > 0)
+    FILTER NOT EXISTS {
+      ?result2 ext:hasScale ext:BenchScale
+    }
+  }
+
+  ?process rdfs:label ?processName
+}
+```
+Wait, I should check if I need to import `xsd` for `STRLEN`? No, `STRLEN` is a standard SPARQL function.
+I will include `xsd` prefix just in case, or omit if not used. I'm not using `xsd:` in the query text.
+I'll include `rdf` and `rdfs` as they are used.
+I'll include `coso` and `ext`.
+
+Double check the `FILTER NOT EXISTS` logic.
+Outer `FILTER NOT EXISTS`: "There is no result2 that is reported and does not have BenchScale".
+Inner `FILTER NOT EXISTS`: "There is no link to BenchScale".
+If `?result2` has `ext:hasScale ext:BenchScale`, Inner is False. Outer `FILTER NOT EXISTS` condition (Inner) is False, so Outer `FILTER NOT EXISTS` does NOT match this `?result2`.
+If `?result2` has `ext:hasScale ext:FullScale`, Inner is True (no BenchScale link). Outer `FILTER NOT EXISTS` condition (Inner) is True, so Outer `FILTER NOT EXISTS` matches this `?result2`.
+If `?result2` has no scale, Inner is True. Outer matches.
+So if Outer matches, we exclude the process.
+We want to exclude the process if there is ANY result2 that is reported and NOT Bench.
+So `FILTER NOT EXISTS { ... }` where the inner block finds such a result2.
+Yes, this is correct.
+If the inner block finds a result2 (reported + not Bench), the `FILTER NOT EXISTS` evaluates to False, excluding the process.
+If the inner block finds NO such result2 (all reported results are Bench), the `FILTER NOT EXISTS` evaluates to True, keeping the process.
+Correct.
+
+One detail: `?result2` in the inner block is a variable.
+The pattern `?result2 a ext:RemovalResult ; ...` finds all reported results for the process and substance.
+Then `FILTER NOT EXISTS { ?result2 ext:hasScale ext:BenchScale }` checks if that specific `?result2` lacks BenchScale.
+So the block `FILTER NOT EXISTS { ... FILTER NOT EXISTS { ... } }` effectively says:
+"There does not exist a reported result for this process/substance that does not have BenchScale".
+This is logically equivalent to "All reported results for this process/substance have BenchScale".
+And since the main pattern ensures "At least one reported result exists", the condition "Only bench-scale evidence" is fully met.
+
+Final check on prefixes.
+The prompt asks to "Declare every prefix the query uses."
+I will list `coso:`, `ext:`, `rdfs:`, `rdf:`.
+I'll omit `xsd:` since I don't use it in the query text (no `xsd:string` constraint in query).
+Wait, `STRLEN` doesn't need `xsd`.
+I will add `xsd` just in case, it's standard. No, better to be minimal and correct.
+Actually, I'll include the ones from the "Prefixes" section in the prompt to be consistent with the environment, plus `ext:`.
+The prompt's "Prefixes" section includes `xsd:`. I'll include it.
+
+Wait, I should check if `ext:BenchScale` is the right URI.
+In `extension.ttl`: `:BenchScale rdf:type ...`. Base is `http://w3id.org/sawgraph-tdb/human#`.
+So `ext:BenchScale` resolves to `http://w3id.org/sawgraph-tdb/human#BenchScale`.
+This matches the data example `ext:hasScale ext:FullScale` where `ext:` is `http://w3id.org/sawgraph-tdb/human#`.
+So `ext:BenchScale` is correct.
+
+One last check: `rdfs:label "GenX"`.
+Is it possible there are multiple substances labeled "GenX"?
+If so, `?genx` will bind to all of them.
+The query logic works per `?genx`.
+If multiple substances are labeled "GenX", they are effectively the same substance for the purpose of the query (same label).
+The results will be the same processes.
+`DISTINCT` on `?processName` handles duplicates.
+
+One more thing: `?result` in the main pattern binds to *one* result.
+If a process has multiple Bench results, `?result` binds to each one.
+The `FILTER NOT EXISTS` checks all results (`?result2`).
+Since all are Bench, `FILTER NOT EXISTS` passes for all bindings of `?result`.
+So the process is returned (once, due to `DISTINCT`).
+This is correct.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/human#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT DISTINCT ?processName
+WHERE {
+  # Identify GenX substance
+  ?genx a coso:Substance ;
+        rdfs:label "GenX" .
+
+  # Find process with at least one reported result for GenX
+  ?result a ext:RemovalResult ;
+          ext:ofSubstance ?genx ;
+          ext:usedProcess ?process ;
+          ext:removalRaw ?raw .
+  FILTER(BOUND(?raw) && STRLEN(?raw) > 0)
+
+  # Ensure all reported results for this process and GenX are Bench-scale
+  FILTER NOT EXISTS {
+    ?result2 a ext:RemovalResult ;
+             ext:ofSubstance ?genx ;
+             ext:usedProcess ?process ;
+             ext:removalRaw ?raw2 .
+    FILTER(BOUND(?raw2) && STRLEN(?raw2) > 0)
+    FILTER NOT EXISTS {
+      ?result2 ext:hasScale ext:BenchScale
+    }
+  }
+
+  ?process rdfs:label ?processName
+}
+```
+I will remove `rdf` and `xsd` if not strictly needed, but `xsd` is in the prompt's prefix list. I'll keep `rdf` and `xsd` to be safe as they are standard. `rdf` is not used in the query text (I use `a` which is `rdf:type`). `xsd` is not used in the query text.
+I'll keep them to match the environment's likely expectations.
+Actually, the instruction says "Declare every prefix the query uses."
+I use `a` which is `rdf:type`. So I should declare `rdf:`.
+I use `STRLEN`. No prefix needed.
+I use `rdfs:label`. So `rdfs:`.
+I use `coso:Substance`. So `coso:`.
+I use `ext:...`. So `ext:`.
+So `rdf:`, `rdfs:`, `coso:`, `ext:` are the ones I explicitly use.
+I will include `xsd:` as well because it's in the provided prefix block and good practice.
+
+Wait, `a` is shorthand for `rdf:type`. So `rdf:` is needed.
+Okay, ready.
+
+One check: "The graph is one default graph".
+So no `FROM` clause needed.
+"Your query is run as it is".
+Okay.
+
+Final check on "GenX".
+Is there any other way to identify GenX?
+The definition says "GenX (T4): `form_of_contaminant` is 'GenX'".
+In TDB, `form_of_contaminant` is mapped to `ext:ofSubstance`.
+The substance resource has `rdfs:label`.
+In the example data, `rdfs:label` is "PFDA", "PFBA", "PFPrS".
+So "GenX" is the expected label.
+I will assume this is correct.
+
+One detail: `STRLEN(?raw) > 0`.
+If `?raw` is "0", `STRLEN` is 1.
+If `?raw` is "", `STRLEN` is 0.
+So `> 0` correctly excludes empty strings.
+The definition says "non-empty `removal_raw`".
+So this is correct.
+
+One detail: `FILTER NOT EXISTS` with `?result2`.
+Does `?result2` need to be distinct from `?result`?
+No, `?result2` iterates over *all* results for the process/substance.
+If `?result` is Bench, `?result2` matching `?result` will have BenchScale, so Inner `FILTER NOT EXISTS` is False, so Outer `FILTER NOT EXISTS` doesn't match `?result`.
+If `?result` is not Bench, `?result2` matching `?result` will not have BenchScale, so Inner `FILTER NOT EXISTS` is True, so Outer `FILTER NOT EXISTS` matches `?result`, excluding the process.
+This is correct.
+
+I'm confident.

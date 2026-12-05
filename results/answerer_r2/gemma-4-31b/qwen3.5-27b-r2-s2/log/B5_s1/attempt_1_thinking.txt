@@ -1,0 +1,402 @@
+The goal is to find treatment processes that have a full-scale study reporting at least 90% removal for *every* distinct PFAS detected in the private drinking-water well(s) that had the most distinct PFAS detected.
+
+    *   Private drinking-water well: `coso:ofFeatureType me_egad:featureType.PWSW` (from the example, `me_egad_data:d.egad.samplePoint.102942` has this). Wait, the definition says "a sample point whose feature type is `me_egad:featureType.PWSW`". Looking at the data, `coso:ofFeatureType` is used on the sample point.
+    *   Detected: `coso:measurementValue` is a number (not "non-detect" or "non-quantified").
+    *   Distinct PFAS: substances linked via `coso:ofDSSToxSubstance`.
+    *   Observation linkage: `Observation` -> `coso:observedAtSamplePoint` (or `coso:observedAtPoint`) -> `SamplePoint`.
+    *   Observation linkage to substance: `Observation` -> `coso:ofDSSToxSubstance` -> `Substance`.
+    *   Observation linkage to result: `Observation` -> `coso:hasResult` -> `Result`.
+    *   Detection check: `Result` -> `coso:measurementValue`.
+
+    *   Identify all private drinking-water wells.
+    *   For each such well, count the number of distinct substances (`coso:ofDSSToxSubstance`) that were detected (result value is a number).
+    *   Find the well(s) with the maximum count.
+
+    *   For the identified well(s), get the set of all detected distinct PFAS substances.
+
+    *   Treatment process: `ext:TreatmentProcess`.
+    *   Full-scale study: `ext:scale` has label "Full" (or is the specific URI `data:scale.Full`).
+    *   Removal >= 90%: `ext:removalType` = "Percent Removal" AND (`ext:removalValue` >= 90 OR `ext:removalQualifier` = ">").
+    *   Condition: For a specific process, *all* the substances from the target well must have at least one TDB result meeting these criteria.
+
+    *   *Step 1: Find the well(s) with the most distinct PFAS.*
+        ```sparql
+        SELECT ?well (COUNT(DISTINCT ?substance) AS ?count)
+        WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?well ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?well
+        ORDER BY DESC(?count)
+        LIMIT 1
+        ```
+        *Wait*, the prompt says "If several wells tie, the answer covers each of them." `LIMIT 1` isn't sufficient. I need to find the max count first.
+
+    *   *Step 2: Get the substances for those wells.*
+        For the well(s) with the max count, list all detected substances.
+
+    *   *Step 3: Filter processes.*
+        A process `?process` qualifies if for every substance `?sub` in the target set, there exists a result `?res` where:
+        - `?res ext:treatmentProcess ?process`
+        - `?res ext:ofSubstance ?sub`
+        - `?res ext:scale data:scale.Full` (or label "Full")
+        - `?res ext:removalType "Percent Removal"`
+        - (`?res ext:removalValue >= 90` OR `?res ext:removalQualifier = ">"`)
+
+    *   *Subquery to find the max count:*
+        ```sparql
+        SELECT (MAX(?cnt) as ?maxCnt)
+        WHERE {
+           SELECT (COUNT(DISTINCT ?sub) as ?cnt)
+           WHERE {
+             ?well coso:ofFeatureType me_egad:featureType.PWSW .
+             ?obs coso:observedAtSamplePoint ?well ;
+                  coso:ofDSSToxSubstance ?sub ;
+                  coso:hasResult ?res .
+             ?res coso:measurementValue ?val .
+             FILTER(isNumeric(?val))
+           }
+           GROUP BY ?well
+        }
+        ```
+
+    *   *Subquery to find the well(s) matching that max count:*
+        ```sparql
+        SELECT ?well
+        WHERE {
+           ?well coso:ofFeatureType me_egad:featureType.PWSW .
+           {
+             SELECT (COUNT(DISTINCT ?sub) as ?cnt) ?well
+             WHERE {
+               ?obs coso:observedAtSamplePoint ?well ;
+                    coso:ofDSSToxSubstance ?sub ;
+                    coso:hasResult ?res .
+               ?res coso:measurementValue ?val .
+               FILTER(isNumeric(?val))
+             }
+             GROUP BY ?well
+           }
+           # match with maxCnt
+        }
+        ```
+
+    *   *Combining them into a cohesive query:*
+        I can use a `HAVING` clause or a subquery.
+
+    *   *Getting the set of substances for the winning wells:*
+        If multiple wells tie, the substances are the *union* of those detected in any of those wells?
+        "For the private drinking-water well with the most distinct PFAS detected... which treatment processes... for each of those PFAS?"
+        If there are multiple such wells, and they have different sets of PFAS, the question becomes slightly ambiguous. Usually, this implies the condition must be met for the substances of *any* such well, but let's look closer. "which treatment processes have ... removal for each of those PFAS?"
+        Usually, "those PFAS" refers to the PFAS detected in the well identified in the first part. If there are multiple wells, we should probably handle them.
+        Actually, if Well A and Well B both have 5 PFAS, and the set is {P1..P5} and {P6..P10}, the process must remove all substances in the set of the well it's being compared to. But the phrasing "the private drinking-water well" (singular) suggests we are looking for a property of the well(s).
+        Wait: "If several wells tie, the answer covers each of them." This means if Well A and Well B both tie, we find processes that work for Well A's PFAS AND processes that work for Well B's PFAS? Or just the union?
+        Re-reading: "For the private drinking-water well... which treatment processes... for each of those PFAS?"
+        This likely means:
+        1. Find the set of wells $W = \{w \mid \text{well } w \text{ has the max number of distinct detected PFAS}\}$.
+        2. For each $w \in W$, let $S_w$ be the set of detected PFAS in $w$.
+        3. Find processes $p$ such that for some $w \in W$, $p$ removes all $s \in S_w$? Or for all $w \in W$, $p$ removes all $s \in S_w$?
+        Usually, it means: find the well(s), and for that set of substances, find the processes.
+        If there are multiple wells, "those PFAS" likely refers to the union of substances across all tie-breaking wells, or the condition must hold for each well's set. Let's assume the substances are the union of all detected PFAS across the tying wells (or effectively, treat the tie as one group). No, "each of those PFAS" refers to the substances belonging to the well.
+        If Well A has $\{P_1, P_2\}$ and Well B has $\{P_3, P_4\}$, and both are "the well with the most", and Process X removes $\{P_1, P_2\}$ and Process Y removes $\{P_3, P_4\}$, both X and Y should be returned.
+        Wait, the most common interpretation in these SPARQL challenges is:
+        - Find the substances $S$ for the winning well.
+        - If there's a tie, $S$ is the union of substances for all winning wells? Or do we find processes that work for *at least one* of the winning wells?
+        Let's use:
+        1. Find the max count $N$.
+        2. Find all wells with count $N$.
+        3. For each such well $w$, find the set of substances $S_w$.
+        4. A process $p$ is returned if there exists a $w$ such that for all $s \in S_w$, $p$ removes $s$.
+        Actually, a simpler interpretation: Find all substances detected in *any* of the wells that tie for the maximum. Let this set be $S_{total}$. Find processes that remove *all* of $S_{total}$.
+        Let's look at the wording again: "For the private drinking-water well... for each of those PFAS".
+        If there's a tie, "the well" becomes "the wells". "each of those PFAS" becomes "each of the PFAS detected in those wells".
+        This usually means the union. Let's proceed with the union. (If I find all substances detected in any well that has the max count).
+
+    *   *Correct logic for " removal for each of those PFAS":*
+        This is a universal quantification ($\forall s \in S, \text{Process } p \text{ removes } s$).
+        In SPARQL, $\forall s \in S, P(s)$ is equivalent to $\neg \exists s \in S, \neg P(s)$.
+        Or, $\text{count}(\{s \in S \mid P(s)\}) = \text{count}(S)$.
+
+    *   *Max count subquery:*
+        ```sparql
+        SELECT ?maxCnt WHERE {
+          {
+            SELECT (COUNT(DISTINCT ?sub) as ?cnt)
+            WHERE {
+              ?well coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs coso:observedAtSamplePoint ?well ;
+                   coso:ofDSSToxSubstance ?sub ;
+                   coso:hasResult ?res .
+              ?res coso:measurementValue ?val .
+              FILTER(isNumeric(?val))
+            }
+            GROUP BY ?well
+          }
+          BIND(?cnt AS ?maxCnt)
+          # This isn't quite right for max.
+        }
+        ```
+        Correct way to find max in SPARQL 1.1:
+        ```sparql
+        SELECT ?maxCnt WHERE {
+          {
+            SELECT (COUNT(DISTINCT ?sub) as ?cnt)
+            WHERE {
+              ?well coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs coso:observedAtSamplePoint ?well ;
+                   coso:ofDSSToxSubstance ?sub ;
+                   coso:hasResult ?res .
+              ?res coso:measurementValue ?val .
+              FILTER(isNumeric(?val))
+            }
+            GROUP BY ?well
+          }
+          # How to get the max of ?cnt? 
+          # Use ORDER BY DESC(?cnt) LIMIT 1
+        }
+        ```
+
+    *   *Refined Strategy:*
+        1. Subquery `?well_with_max`:
+           Find wells where `COUNT(DISTINCT ?sub)` is equal to the maximum `COUNT(DISTINCT ?sub)` across all private wells.
+        2. Subquery `?target_substances`:
+           Find all `?sub` detected in those `?well_with_max`.
+        3. Main query:
+           Find `?process` where the count of `?target_substances` it removes is equal to the total count of `?target_substances`.
+
+    *   *Wait, the removal condition:*
+        - `ext:scale data:scale.Full` (or label "Full")
+        - `ext:removalType "Percent Removal"`
+        - `ext:removalValue >= 90` OR `ext:removalQualifier = ">"`
+
+    *   *Wait, if the target set of substances is empty?*
+        The problem says "most distinct PFAS detected", so the set will not be empty unless no substances were detected in any private well.
+
+    *   *Subquery 1: Get the target substances*
+        ```sparql
+        {
+          SELECT DISTINCT ?substance
+          WHERE {
+            {
+              SELECT ?well (COUNT(DISTINCT ?s) AS ?cnt)
+              WHERE {
+                ?well coso:ofFeatureType me_egad:featureType.PWSW .
+                ?obs coso:observedAtSamplePoint ?well ;
+                     coso:ofDSSToxSubstance ?s ;
+                     coso:hasResult ?res .
+                ?res coso:measurementValue ?val .
+                FILTER(isNumeric(?val))
+              }
+              GROUP BY ?well
+            }
+            {
+              SELECT (MAX(?cnt_all) AS ?maxCnt)
+              WHERE {
+                {
+                  SELECT (COUNT(DISTINCT ?s_all) AS ?cnt_all)
+                  WHERE {
+                    ?well_all coso:ofFeatureType me_egad:featureType.PWSW .
+                    ?obs_all coso:observedAtSamplePoint ?well_all ;
+                             coso:ofDSSToxSubstance ?s_all ;
+                             coso:hasResult ?res_all .
+                    ?res_all coso:measurementValue ?val_all .
+                    FILTER(isNumeric(?val_all))
+                  }
+                  GROUP BY ?well_all
+                }
+              }
+            }
+            FILTER(?cnt = ?maxCnt)
+            ?obs_final coso:observedAtSamplePoint ?well ;
+                      coso:ofDSSToxSubstance ?substance ;
+                      coso:hasResult ?res_final .
+            ?res_final coso:measurementValue ?val_final .
+            FILTER(isNumeric(?val_final))
+          }
+        }
+        ```
+
+    *   *Subquery 2: Get the total number of target substances*
+        ```sparql
+        {
+          SELECT (COUNT(DISTINCT ?substance) as ?totalTarget)
+          WHERE {
+            # ... same as above ...
+          }
+        }
+        ```
+
+    *   *Putting it all together:*
+        Instead of counting, I can use `NOT EXISTS`.
+        Process $p$ qualifies if there is no substance $s$ in the target set $S$ that $p$ does *not* remove.
+
+        Wait, the "removal" condition:
+        "which treatment processes have a full-scale study reporting at least 90% removal for each of those PFAS?"
+        This means for every $s \in S$, there exists *at least one* study result $r$ such that:
+        - $r$ is full-scale
+        - $r$ is for substance $s$
+        - $r$ uses process $p$
+        - $r$ reports $\ge 90\%$ removal.
+
+        Correct logic:
+        `SELECT ?processName WHERE {`
+        `  ?process rdfs:label ?processName .`
+        `  # For all s in S, p removes s`
+        `  FILTER NOT EXISTS {`
+        `    SELECT ?substance WHERE {`
+        `      # ... s is in S ...`
+        `      FILTER NOT EXISTS {`
+        `        ?res ext:treatmentProcess ?process ;`
+        `             ext:ofSubstance ?substance ;`
+        `             ext:scale ?scale .`
+        `        ?scale rdfs:label "Full" .`
+        `        ?res ext:removalType "Percent Removal" .`
+        `        # removalValue >= 90 or removalQualifier = ">"`
+        `        # Need to handle the numeric check`
+        `      }`
+        `    }`
+        `  }`
+        `}`
+
+    *   *Self-correction on "Full scale":*
+        The data example shows `ext:scale data:scale.Full` and `data:scale.Full rdfs:label "Full"`. I should use the label or the URI. The label "Full" is safer as a definition.
+
+    *   *Handling the removal value:*
+        `?res ext:removalValue ?val . FILTER(?val >= 90)`
+        `?res ext:removalQualifier ">" .`
+        These should be in an `OR`.
+
+    *   *Target substances subquery:*
+        Let's make a common subquery for the target substances.
+
+    *   *Is `isNumeric(?val)` correct?*
+        The prompt says "the result's `coso:measurementValue` is a number. The other values are the strings 'non-detect' and 'non-quantified'". In SPARQL, `isNumeric` checks if a value is a numeric literal.
+
+    *   *Wait, what if multiple wells tie?*
+        "If several wells tie, the answer covers each of them."
+        If Well A has substances $\{S_1, S_2\}$ and Well B has $\{S_3, S_4\}$.
+        If Process X removes $\{S_1, S_2\}$ and Process Y removes $\{S_3, S_4\}$.
+        Does the answer include X, Y, or both?
+        "which treatment processes have ... removal for each of those PFAS?"
+        If we treat them as a group, "those PFAS" would be $\{S_1, S_2, S_3, S_4\}$.
+        But "the well... with the most" (singular) and "covers each of them" suggests we evaluate the condition for each well.
+        If Well A is a "well with the most", and Process X removes all of its PFAS, X is an answer.
+        If Well B is also a "well with the most", and Process Y removes all of its PFAS, Y is an answer.
+
+        Let's refine:
+        Find all wells with the max count.
+        For each such well, find processes that remove all its detected PFAS.
+        The final answer is the union of these processes.
+
+    *   *Refined logic:*
+        ```sparql
+        SELECT DISTINCT ?processName
+        WHERE {
+          # Find winning wells
+          {
+            SELECT ?well
+            WHERE {
+              {
+                SELECT ?well (COUNT(DISTINCT ?sub) AS ?cnt)
+                WHERE {
+                  ?well coso:ofFeatureType me_egad:featureType.PWSW .
+                  ?obs coso:observedAtSamplePoint ?well ;
+                       coso:ofDSSToxSubstance ?sub ;
+                       coso:hasResult ?res .
+                  ?res coso:measurementValue ?val .
+                  FILTER(isNumeric(?val))
+                }
+                GROUP BY ?well
+              }
+              {
+                SELECT (MAX(?cnt_all) AS ?maxCnt)
+                WHERE {
+                  {
+                    SELECT (COUNT(DISTINCT ?s_all) AS ?cnt_all)
+                    WHERE {
+                      ?well_all coso:ofFeatureType me_egad:featureType.PWSW .
+                      ?obs_all coso:observedAtSamplePoint ?well_all ;
+                               coso:ofDSSToxSubstance ?s_all ;
+                               coso:hasResult ?res_all .
+                      ?res_all coso:measurementValue ?val_all .
+                      FILTER(isNumeric(?val_all))
+                    }
+                    GROUP BY ?well_all
+                  }
+                }
+              }
+              FILTER(?cnt = ?maxCnt)
+            }
+          }
+          
+          # Find processes that remove all PFAS of THIS well
+          ?process rdfs:label ?processName .
+          FILTER NOT EXISTS {
+            # Find a substance detected in ?well that ?process does NOT remove
+            ?obs coso:observedAtSamplePoint ?well ;
+                  coso:ofDSSToxSubstance ?sub ;
+                  coso:hasResult ?res_det .
+            ?res_det coso:measurementValue ?val_det .
+            FILTER(isNumeric(?val_det))
+            
+            FILTER NOT EXISTS {
+              ?res ext:treatmentProcess ?process ;
+                   ext:ofSubstance ?sub ;
+                   ext:scale ?scale .
+              ?scale rdfs:label "Full" .
+              ?res ext:removalType "Percent Removal" .
+              FILTER (
+                EXISTS { ?res ext:removalValue ?rv . FILTER(?rv >= 90) } ||
+                EXISTS { ?res ext:removalQualifier ">" }
+              )
+            }
+          }
+        }
+        ```
+
+    *   The `FILTER NOT EXISTS` for removal might be tricky. Let's double check.
+        "removal for each of those PFAS" -> $\forall s \in S_{well}, \exists r \in \text{Results}(p, s) : \text{isFullScale}(r) \land \text{removes90}(r)$.
+        This is equivalent to: $\neg \exists s \in S_{well} : \neg (\exists r \in \text{Results}(p, s) : \text{isFullScale}(r) \land \text{removes90}(r))$.
+        My `FILTER NOT EXISTS` structure does exactly this:
+        `FILTER NOT EXISTS {` (exists $s \in S_{well}$ such that `FILTER NOT EXISTS {` (exists $r \in \text{Results}(p, s)$ that is full-scale and removes 90%)) `}`.
+
+    *   Is `?scale rdfs:label "Full"` correct?
+        TDB data: `data:scale.Full a ext:StudyScale ; rdfs:label "Full" .`
+        Yes.
+
+    *   Is the removal value check correct?
+        `ext:removalValue` is `xsd:decimal`. `ext:removalQualifier` is `xsd:string`.
+        `FILTER ( EXISTS { ?res ext:removalValue ?rv . FILTER(?rv >= 90) } || EXISTS { ?res ext:removalQualifier ">" } )`
+        Wait, if `removalQualifier` is `>`, then `removalValue` is the floor. So if `removalValue` is 90 and `qualifier` is `>`, it's $>90$, which is $\ge 90$.
+        What if `removalValue` is 85 and `qualifier` is `>`? That's $>85$, but not necessarily $\ge 90$.
+        The definition says: "At least 90% removal: `removal_value` is 90 or more and `removal_type` is "Percent Removal". A `>` in `removal_qualifier` means the true value is higher than `removal_value`."
+        This means:
+        - If `removal_value` $\ge 90$, it's at least 90% (regardless of qualifier, unless qualifier is `<`).
+        - If `removal_value` $< 90$ and `removal_qualifier` is `>`, is it at least 90%? No, it's just $> \text{value}$.
+        Wait, the definition says "A `>` in `removal_qualifier` means the true value is higher than `removal_value`."
+        Does this mean if `removal_value` is 90 and `qualifier` is `>`, it's $>90$? Yes.
+        Does it mean if `removal_value` is 89 and `qualifier` is `>`, it's $\ge 90$? Not necessarily.
+        So the condition "at least 90% removal" is:
+        (`removal_value` $\ge 90$) OR (`removal_value` is something and `removal_qualifier` is `>` and the *true value* is $\ge 90$).
+        Wait, if `removal_value` is 90 and `qualifier` is `>`, the true value is $> 90$, which is $\ge 90$.
+        If `removal_value` is 89 and `qualifier` is `>`, the true value is $> 89$, which *could* be $89.1$, which is not $\ge 90$.
+        So the only way `removal_qualifier = ">"` helps is if `removal_value` is already 90 (in which case it's already $\ge 90$) or if the `removal_value` is something like 89.9.
+        But the definition says: "`removal_value` is 90 or more... A `>` in `removal_qualifier` means the true value is higher than `removal_value`."
+        Actually, the most straightforward reading is:
+        Condition = (`removal_value` $\ge 90$ AND `removal_type` = "Percent Removal").
+        The part about `>` is probably to clarify that `> 90` also counts as $\ge 90$.
+        Let's re-read: "`removal_value` is 90 or more... A `>` in `removal_qualifier` means the true value is higher than `removal_value`."
+        This implies:
+        If `removal_value` = 90 and `qualifier` = " ", then value = 90 ($\ge 90$).
+        If `removal_value` = 90 and `qualifier` = ">", then value $> 90$ ($\ge 90$).
+        If `removal_value` = 89 and `qualifier` = ">", then value $> 89$ (not necessarily $\ge 90$).
+        So the condition is simply `?rv >= 90`.
+
+    *   Wait, let's look at the "At least 90% removal" definition one more time.
+        "At least 90% removal: `removal_value` is 90 or more and `removal_type` is "Percent Removal". A `>` in `removal_qualifier` means the true value is higher than `removal_value`."
+        This is slightly contradictory. If it only requires `removal_value` to be 90 or more, then the `>` qualifier is irrelevant because if `removal_value` is 90, it's already "90 or more". If `removal_value` is 89, it's not "90 or more", and a `>` doesn't make it "90 or more" in a guaranteed way.
+        Unless... the `>` qualifier is meant to be used *with* the value.
+        Let's assume the condition is: `?removalValue >= 90`.

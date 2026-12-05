@@ -1,0 +1,157 @@
+The objective is to identify PFAS substances that meet two criteria:
+    *   Detected in surface water downstream of a paper manufacturing facility in the SAWGraph.
+    *   Have *no* full-scale treatability study in the TDB.
+
+        *   `coso:sampleOfMaterialType me_egad:sampleMaterialType.SW` identifies surface water samples.
+        *   `coso:measurementValue` is a number (not "non-detect" or "non-quantified") identifies "Detected".
+        *   The result is linked to a substance via `coso:ofDSSToxSubstance`.
+
+        *   Industry code NAICS 322 or any subcode (use `fio:subcodeOf+`).
+        *   Facility linked to industry via `fio:ofIndustry`.
+
+        *   Facility $\to$ S2 cell (level 13) via `kwg-ont:sfWithin`.
+        *   S2 cell $\to$ Stream flow path via `kwg-ont:sfCrosses`.
+        *   Stream flow path $\to$ Stream flow path (downstream) via `hyf:downstreamFlowPath*` (any number of times, including 0).
+        *   Downstream path $\to$ S2 cell via `kwg-ont:sfCrosses`.
+        *   S2 cell $\to$ Sample point via `kwg-ont:sfWithin`.
+
+        *   Substance linked to a TDB study result (`ext:TreatabilityStudyResult`) via `ext:ofSubstance`.
+        *   Full-scale study result has `ext:scale` with `rdfs:label "Full"`.
+        *   "No full-scale treatability study" means: (The substance has no TDB row) OR (All its TDB rows have `ext:scale` other than "Full"). This is best handled using `NOT EXISTS` or `FILTER NOT EXISTS`.
+
+    *   *Step 1: Find paper manufacturing facilities.*
+        ```sparql
+        ?facility fio:ofIndustry ?industry .
+        {
+          ?industry rdfs:label "322" . # Wait, NAICS codes are often IRIs, not labels.
+          # Definitions say: "NAICS code 322 or a code below it (fio:subcodeOf, followed upwards)".
+          # Actually, the NAICS code 322 is typically an IRI like <http://w3id.org/fio/v1/naics#322>.
+          # Let's check the definition: "industry is NAICS code 322 or a code below it".
+          # It's more likely that the industry IRI itself represents the code or is linked to it.
+          # Since the prefix is naics:, the code 322 would be naics:322.
+        }
+        ```
+        Wait, the definition says: "whose industry is NAICS code 322 or a code below it (`fio:subcodeOf`, followed upwards)".
+        Correct logic: `?industry (fio:subcodeOf*) naics:322`.
+
+    *   *Step 2: Downstream logic.*
+        ```sparql
+        ?facility kwg-ont:sfWithin ?cell1 .
+        # cell1 is level 13 (implied by definition, but check if needs explicit check)
+        ?path kwg-ont:sfCrosses ?cell1 .
+        ?path hyf:downstreamFlowPath* ?downPath .
+        ?downPath kwg-ont:sfCrosses ?cell2 .
+        ?samplePoint kwg-ont:sfWithin ?cell2 .
+        ```
+
+    *   *Step 3: Surface water detection.*
+        ```sparql
+        ?sample coso:fromSamplePoint ?samplePoint .
+        ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW .
+        ?observation coso:analyzedSample ?sample . # or coso:hasFeatureOfInterest
+        # Looking at the example: me_egad_data:d.egad.observation... coso:analyzedSample me_egad_data:d.egad.sample...
+        # Also coso:hasResult ?result .
+        ?observation coso:hasResult ?result .
+        ?result coso:measurementValue ?val .
+        FILTER(isNumber(?val))
+        ?observation coso:ofDSSToxSubstance ?substance .
+        ```
+
+    *   *Step 4: No full-scale study in TDB.*
+        ```sparql
+        FILTER NOT EXISTS {
+           ?study ext:ofSubstance ?substance .
+           ?study ext:scale ?scale .
+           ?scale rdfs:label "Full" .
+        }
+        ```
+
+    *   Industry: `?industry (fio:subcodeOf*) naics:322`.
+    *   Facility: `?facility fio:ofIndustry ?industry`.
+    *   S2 Cell: `?facility kwg-ont:sfWithin ?cell1`. (Definition: "facility lies in an S2 cell (kwg-ont:sfWithin a level-13 cell)").
+    *   Path: `?path kwg-ont:sfCrosses ?cell1`.
+    *   Downstream: `?path hyf:downstreamFlowPath* ?downPath`.
+    *   Sample Point: `?downPath kwg-ont:sfCrosses ?cell2` and `?samplePoint kwg-ont:sfWithin ?cell2`.
+    *   Sample: `?sample coso:fromSamplePoint ?samplePoint` and `?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW`.
+    *   Observation: `?obs coso:analyzedSample ?sample` (looking at the example).
+    *   Result: `?obs coso:hasResult ?res` and `?res coso:measurementValue ?val` where `isNumber(?val)`.
+    *   Substance: `?obs coso:ofDSSToxSubstance ?substance`.
+
+    Wait, let's double check the "Detected" definition: "the result's `coso:measurementValue` is a number. The other values are the strings 'non-detect' and 'non-quantified'."
+    This means `FILTER(isNumber(?val))` is correct.
+
+    Double check the "Paper manufacturing facility" definition: "whose industry is NAICS code 322 or a code below it (`fio:subcodeOf`, followed upwards)".
+    So, `?industry fio:subcodeOf* naics:322`.
+
+    Double check the "Downstream" definition:
+    - Facility $\to$ S2 cell (`kwg-ont:sfWithin` a level-13 cell).
+    - Stream flow path crosses that cell (`kwg-ont:sfCrosses`).
+    - Sample point lies in a cell crossed by that flow path or by any flow path downstream of it (`hyf:downstreamFlowPath`, followed any number of times).
+
+    *Correction on downstream logic:*
+    Facility $\to$ `?cell1`
+    `?cell1` $\leftarrow$ `?path`
+    `?path` $\xrightarrow{hyf:downstreamFlowPath*}$ `?downPath`
+    `?downPath` $\xrightarrow{kwg-ont:sfCrosses}$ `?cell2`
+    `?cell2` $\leftarrow$ `?samplePoint`
+
+    Wait, the "S2 cells" are `kwgr:s2.level13...`. Let's check if I need to restrict `?cell1` to be a level-13 cell. The definition says "the facility lies in an S2 cell (`kwg-ont:sfWithin` a level-13 cell)". It doesn't explicitly give a type for the cell, but the `kwgr:` prefix and the example `kwgr:s2.level13.552...` imply the IRI contains the level. Usually, just using the property is enough unless we need to filter.
+
+    The TDB rows use `ext:ofSubstance` to link to a substance.
+    "No full-scale treatability study (B3): the substance has no such row with `scale` 'Full'. A substance with no TDB rows at all also counts."
+    `FILTER NOT EXISTS { ?study ext:ofSubstance ?substance ; ext:scale ?scale . ?scale rdfs:label "Full" . }`
+
+    ```sparql
+    SELECT DISTINCT ?substance
+    WHERE {
+      # Paper manufacturing facility
+      ?facility fio:ofIndustry ?industry .
+      ?industry (fio:subcodeOf*) naics:322 .
+
+      # Facility in S2 cell
+      ?facility kwg-ont:sfWithin ?cell1 .
+
+      # Path crossing facility cell
+      ?path kwg-ont:sfCrosses ?cell1 .
+
+      # Downstream paths
+      ?path hyf:downstreamFlowPath* ?downPath .
+
+      # Sample point in cell crossed by downstream path
+      ?downPath kwg-ont:sfCrosses ?cell2 .
+      ?samplePoint kwg-ont:sfWithin ?cell2 .
+
+      # Surface water sample and detection
+      ?sample coso:fromSamplePoint ?samplePoint .
+      ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW .
+      ?obs coso:analyzedSample ?sample .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumber(?val))
+      ?obs coso:ofDSSToxSubstance ?substance .
+
+      # No full-scale TDB study
+      FILTER NOT EXISTS {
+        ?study ext:ofSubstance ?substance .
+        ?study ext:scale ?scale .
+        ?scale rdfs:label "Full" .
+      }
+    }
+    ```
+
+    *   `coso:analyzedSample` is in the example.
+    *   `coso:ofDSSToxSubstance` is in the example.
+    *   `coso:measurementValue` is in the example.
+    *   `coso:sampleOfMaterialType` is in the example.
+    *   `coso:fromSamplePoint` is in the example.
+    *   `kwg-ont:sfWithin` is in the example.
+    *   `fio:ofIndustry` and `fio:subcodeOf` are from the definitions.
+    *   `hyf:downstreamFlowPath` is from the definitions.
+    *   `ext:ofSubstance` and `ext:scale` are from the extension ontology.
+
+    One detail: `naics:322` is used as the root. Is the root industry code actually an IRI `naics:322`?
+    Definitions: "Industry of a facility (S3, B3): the industry linked by `fio:ofIndustry`... an industry code under `http://w3id.org/fio/v1/naics#`. Its label is its `rdfs:label`."
+    "Paper manufacturing facility (B3): a facility whose industry is NAICS code 322 or a code below it (`fio:subcodeOf`, followed upwards)."
+    This strongly suggests the industry is represented by an IRI from the `naics` namespace, and that `naics:322` is the identifier for the paper manufacturing root.
+
+    `naics:322` - Yes, the definition says "NAICS code 322", and the prefix is `naics: <http://w3id.org/fio/v1/naics#>`.

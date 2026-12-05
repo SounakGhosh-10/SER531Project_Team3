@@ -1,0 +1,149 @@
+The error is in the HAVING clause where I'm trying to compare a count with a subquery. In SPARQL, you can't directly use a subquery in a HAVING clause like that. I need to restructure the query.
+
+Let me think through the logic again:
+
+1. Find the private drinking-water well with the most distinct PFAS detected
+2. Get the list of distinct PFAS substances detected at that well (or wells if there's a tie)
+3. Find treatment processes from TDB that have at least 90% removal (full-scale) for EACH of those PFAS
+
+The approach should be:
+1. First, find the max count of distinct PFAS at PWSW wells
+2. Find all wells that have this max count
+3. Get all distinct substances from those wells
+4. Find processes that have ≥90% full-scale removal for ALL of those substances
+
+The issue with my query is the complex HAVING clause with nested subqueries. Let me simplify this.
+
+Actually, looking at the error more carefully, it seems to be around line 85, column 20. Let me count the lines... The issue is likely in the HAVING clause where I'm trying to use a subquery.
+
+A better approach would be to:
+1. Use a subquery to get the target substances
+2. Then match them with TDB processes
+3. Use GROUP BY and HAVING to ensure all target substances are covered
+
+Let me rewrite this more carefully:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+
+
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/human#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/human/data#>
+
+SELECT ?processName
+WHERE {
+  # Get the target substances from wells with max distinct PFAS
+  {
+    SELECT ?targetSubstance
+    WHERE {
+      # Find max count
+      {
+        SELECT (MAX(?cnt) AS ?maxCount)
+        WHERE {
+          SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+          WHERE {
+            ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs coso:observedAtSamplePoint ?sp .
+            ?obs coso:hasResult ?res .
+            ?res coso:measurementValue ?val .
+            FILTER(isNumeric(?val)) .
+            ?obs coso:ofDSSToxSubstance ?sub .
+          }
+          GROUP BY ?sp
+        }
+      }
+      
+      # Get substances from wells with maxCount
+      {
+        SELECT ?sp (COUNT(DISTINCT ?s) AS ?cnt)
+        WHERE {
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+          ?o coso:observedAtSamplePoint ?sp .
+          ?o coso:hasResult ?r .
+          ?r coso:measurementValue ?m .
+          FILTER(isNumeric(?m)) .
+          ?o coso:ofDSSToxSubstance ?s .
+        }
+        GROUP BY ?sp
+        HAVING (?cnt = ?maxCount)
+      }
+      
+      ?obs coso:observedAtSamplePoint ?sp .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val)) .
+      ?obs coso:ofDSSToxSubstance ?targetSubstance .
+    }
+  }
+  
+  # Get qualifying TDB processes
+  ?resTDB ext:usedProcess ?proc .
+  ?proc rdfs:label ?processName .
+  ?resTDB ext:hasScale ext:FullScale .
+  ?resTDB ext:removalType "Percent Removal" .
+  ?resTDB ext:removalValue ?valTDB .
+  FILTER(?valTDB >= 90) .
+  ?resTDB ext:ofSubstance ?procSubstance .
+  
+  # Match target substances with process substances
+  ?targetSubstance = ?procSubstance .
+  
+  GROUP BY ?processName
+  HAVING (COUNT(DISTINCT ?targetSubstance) = 
+    (SELECT (COUNT(DISTINCT ?ts))
+     WHERE {
+       ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+       ?obs coso:observedAtSamplePoint ?sp .
+       ?obs coso:hasResult ?res .
+       ?res coso:measurementValue ?val .
+       FILTER(isNumeric(?val)) .
+       ?obs coso:ofDSSToxSubstance ?ts .
+       
+       {
+         SELECT ?sp (COUNT(DISTINCT ?s) AS ?cnt)
+         WHERE {
+           ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+           ?o coso:observedAtSamplePoint ?sp .
+           ?o coso:hasResult ?r .
+           ?r coso:measurementValue ?m .
+           FILTER(isNumeric(?m)) .
+           ?o coso:ofDSSToxSubstance ?s .
+         }
+         GROUP BY ?sp
+         HAVING (?cnt = ?maxCount)
+       }
+     })
+  )
+}
+```
+
+I'm realizing the subquery approach in HAVING is problematic. I need a different strategy to ensure I'm capturing all target substances from the wells with the maximum distinct PFAS count.
+
+The core challenge is identifying the specific substances from wells with the highest number of unique PFAS detections, then finding treatment processes that can remove all of them effectively.
+
+My current query structure is becoming too complex. I'll need to simplify the approach to make it more manageable and SPARQL-compliant.
+
+The key steps involve carefully filtering wells, counting distinct substances, and matching treatment processes with high removal rates. I'll focus on creating a more streamlined query that can handle these requirements efficiently.

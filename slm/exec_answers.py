@@ -25,6 +25,16 @@ One time limit for every query in both methods: TIMEOUT_S seconds, the limit the
 first run with. A query that hits it, fails, or does not parse counts as no answer (an empty
 answer set). Scoring follows slm/answer_keys.json (slm/score_answers.py). Queries run several at
 a time; each has its own process and opens the graph read-only.
+
+Run conditions matter for the time limit. The first human-to-human control (job 3196001: 32 GB,
+nine queries at once) read 168 GB from disk and ran every query about five times slower than the
+gold runs, so three queries hit the limit: the graph store did not stay in memory. The job script
+therefore asks for 128 GB and runs at most six queries at a time.
+
+Two consequences of the rules, both shown in results/COMPARISON_r2.md: the gold answer of B5 is
+empty, so a B5 query that fails or times out (no answer) scores 1, which is why B5 is reported
+separately with its execution status; and in method B a question labelled "not expressible" has no
+query and scores 0 on every question, B5 included.
 """
 import argparse
 import glob
@@ -100,6 +110,8 @@ def cmd_answerer(args, store_dir, scorer):
 def cmd_ported(args, store_dir, scorer):
     folder = os.path.join(PORTED, "sawgraph_only" if args.sawgraph_only else args.graph)
     out_folder = os.path.join(folder, args.graph) if args.sawgraph_only else folder
+    if args.tag:                                             # a trial run: results go to the work folder, not to the result files
+        out_folder = os.path.join(ROOT, "results", "work_r2", "exec_trials", args.tag, args.graph)
     os.makedirs(out_folder, exist_ok=True)
     meta_path = os.path.join(folder, "port.json")           # written by slm/port_query.py: label, method per question
     meta = json.load(open(meta_path, encoding="utf-8")) if os.path.exists(meta_path) else {}
@@ -110,6 +122,11 @@ def cmd_ported(args, store_dir, scorer):
         text = open(path, encoding="utf-8").read() if os.path.exists(path) else None
         ex, score = execute_and_score(store_dir, qid, text, scorer, scorer.gold(qid), args.timeout,
                                       os.path.join(out_folder, qid + ".result.csv"))
+        if meta.get(qid, {}).get("label") == "not expressible":
+            # the plan's rule: a question the build cannot express scores 0 and stays in the count
+            # (without this, "no answer" would equal the empty gold answer of B5 and score 1)
+            score = {"exact": 0, "precision": 0.0, "recall": 0.0, "f1": 0.0, "n_gold": len(scorer.gold(qid)),
+                     "n_returned": 0, "n_both": 0, "rule": "not expressible scores 0"}
         return qid, {**meta.get(qid, {}), "execution": ex, "score": score}
 
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
@@ -119,7 +136,7 @@ def cmd_ported(args, store_dir, scorer):
         print(f"{args.graph} {q}: {r.get('label')} {r['execution']['status']} {r['execution'].get('seconds')}s "
               f"exact={r['score']['exact']} f1={r['score']['f1']}", flush=True)
     os.makedirs(VS_HUMAN, exist_ok=True)
-    out_path = os.path.join(VS_HUMAN, args.graph + ".json")
+    out_path = os.path.join(out_folder, "vs.json") if args.tag else os.path.join(VS_HUMAN, args.graph + ".json")
     doc = json.load(open(out_path, encoding="utf-8")) if os.path.exists(out_path) else {"builder": args.graph}
     doc["B_sawgraph_only_queries" if args.sawgraph_only else "B_rewritten_gold_queries"] = {"timeout_s": args.timeout, "questions": results}
     with open(out_path, "w", encoding="utf-8") as f:
@@ -136,11 +153,12 @@ def main():
     ap.add_argument("mode", choices=["answerer", "ported"])
     ap.add_argument("--graph", required=True)
     ap.add_argument("--answerers", nargs="*")
-    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--timeout", type=int, default=TIMEOUT_S)
     ap.add_argument("--redo", action="store_true", help="answerer mode: score again runs that have a score")
     ap.add_argument("--require-exact", action="store_true",
                     help="ported mode: exit with code 3 unless every question is answered exactly (the human-to-human control)")
+    ap.add_argument("--tag", help="ported mode: a trial run; write to results/work_r2/exec_trials/<tag>/ instead of the result files")
     ap.add_argument("--sawgraph-only", action="store_true",
                     help="ported mode: run S1-S3 from results/sparql_r2/sawgraph_only/ on this graph")
     ap.add_argument("--store-root", default=os.path.join("/tmp", os.environ.get("USER", "user") + "_kg"))

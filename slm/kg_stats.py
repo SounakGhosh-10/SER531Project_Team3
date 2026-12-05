@@ -7,9 +7,11 @@ The graph is loaded the way slm/evaluate.py loads it (slm/run_queries.py): the r
 the three ContaminOSO files, the human build's extension.ttl and its tdb_data.ttl, as four named
 graphs. Every number below is a count from a SPARQL query on that store, or from extension.ttl.
 """
+import itertools
 import json
 import os
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -26,20 +28,24 @@ PRE = (f"PREFIX ext: <{EXT}> PREFIX coso: <{COSO}> PREFIX rdfs: <http://www.w3.o
 def main():
     import pyoxigraph as ox
     work = os.path.join(ROOT, "results", "work_r2", "human", "human")
-    store_dir, info = rq.prepare_store("human", work, os.path.join("/tmp", os.environ.get("USER", "user") + "_kg"))
+    store_dir, info = rq.prepare_store("human", work, os.environ.get("KG_STORE_ROOT") or os.path.join("/tmp", os.environ.get("USER", "user") + "_kg"))
     store = ox.Store.read_only(store_dir)
 
     def rows(q):
         return [[None if c is None else c.value for c in sol] for sol in store.query(PRE + q, use_default_graph_as_union=True)]
 
     def one(q):
-        return int(rows(q)[0][0])
+        t = time.time()
+        n = int(rows(q)[0][0])
+        print(f"   {n:>12,}  {time.time() - t:6.1f}s  {' '.join(q.split())[:110]}", flush=True)
+        return n
 
     out = {"store": info, "pyoxigraph": ox.__version__}
-    out["distinct"] = {
-        "triples_in_all_parts": info["quads"],
-        "distinct_triples_in_the_union": one("SELECT (COUNT(*) AS ?n) WHERE { SELECT DISTINCT ?s ?p ?o WHERE { ?s ?p ?o } }"),
-    }
+    # triples that occur in two parts (a count of distinct triples over 10.5 million rows did not finish in 20 minutes)
+    order = sorted(G, key=lambda k: info["per_graph"][k])
+    out["shared_between_parts"] = {
+        f"{a} and {b}": one(f"SELECT (COUNT(*) AS ?n) WHERE {{ GRAPH <{G[a]}> {{ ?s ?p ?o }} FILTER EXISTS {{ GRAPH <{G[b]}> {{ ?s ?p ?o }} }} }}")
+        for a, b in itertools.combinations(order, 2)}
     # the extension as declared
     decl = {}
     for name, cls in (("classes", "owl:Class"), ("object properties", "owl:ObjectProperty"),
@@ -113,7 +119,9 @@ The graph that the ground-truth queries run on: SAWGraph's Maine data (`base/mai
 
 {tab(["Part", "Triples"], [["SAWGraph Maine data (base graph, round 2)", f"{pg['base']:,}"], ["ContaminOSO ontology files", f"{pg['contaminoso']:,}"],
                             ["Human extension ontology (`extension.ttl`)", f"{pg['extension']:,}"], ["TDB rows as loaded (`tdb_data.ttl`)", f"{pg['tdb_data']:,}"],
-                            ["**Total**", f"**{info['quads']:,}**"], ["Distinct triples in the union of the four parts", f"{out['distinct']['distinct_triples_in_the_union']:,}"]])}
+                            ["**Total**", f"**{info['quads']:,}**"]])}
+
+Triples that occur in two parts: {", ".join(f"{k} {v:,}" for k, v in out["shared_between_parts"].items())}.
 
 ## The extension ontology
 

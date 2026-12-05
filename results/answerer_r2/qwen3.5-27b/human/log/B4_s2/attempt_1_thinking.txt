@@ -1,0 +1,958 @@
+The user wants a SPARQL query to answer the following question:
+"B4: For the five PFAS detected most often in Maine private drinking-water wells, what is the median percent removal reported for full-scale granular activated carbon?"
+
+I need to break this down into steps:
+
+1.  **Identify the five PFAS detected most often in Maine private drinking-water wells.**
+    *   **Maine private drinking-water well:** A sample point whose feature type is `me_egad:featureType.PWSW`.
+    *   **Detected:** The result's `coso:measurementValue` is a number (not "non-detect" or "non-quantified").
+    *   **Distinct PFAS:** Distinct substances linked from observations by `coso:ofDSSToxSubstance`.
+    *   **Count:** I need to count the number of detected results for each substance at these wells.
+    *   **Top 5:** Select the top 5 substances by count.
+
+2.  **Find the median percent removal for full-scale granular activated carbon for these five substances.**
+    *   **TDB side:** Look for `ext:RemovalResult` rows.
+    *   **Process:** `ext:usedProcess` linked to a process labeled "Granular Activated Carbon".
+    *   **Scale:** `ext:hasScale` linked to `ext:FullScale`.
+    *   **Removal Type:** `ext:removalType` is "Percent Removal".
+    *   **Removal Value:** `ext:removalValue` must exist (not empty).
+    *   **Substance:** The `ext:ofSubstance` must match one of the top 5 substances identified in step 1.
+    *   **Median:** Calculate the median of `ext:removalValue` for each substance. SPARQL 1.1 does not have a built-in `MEDIAN` aggregate function. I need to implement it. Usually, this involves sorting the values and picking the middle one(s). Since I need to do this per substance, I'll need a subquery or a specific pattern.
+    *   **Output:** `?substance` (DSSTox IRI) and `?medianPercentRemoval`.
+
+**Step 1 Details:**
+*   Find observations `?obs` where `coso:observedAtSamplePoint ?point`.
+*   Check `?point` has `me_egad:samplePointType me_egad:featureType.PWSW` (or `coso:ofFeatureType`). The example shows `me_egad:samplePointType me_egad:featureType.PWSW`. The definition says "sample point whose feature type is `me_egad:featureType.PWSW`". In the example data, `me_egad_data:d.egad.samplePoint.102942` has `me_egad:samplePointType me_egad:featureType.PWSW`. It also has `coso:ofFeatureType me_egad:featureType.PWSW`. I should probably check both or rely on the definition. The definition says "sample point whose feature type is...". In the example, `coso:ofFeatureType` is present. Let's use `coso:ofFeatureType` or `me_egad:samplePointType`. The definition text says "feature type is `me_egad:featureType.PWSW`". I will look for `?point coso:ofFeatureType me_egad:featureType.PWSW`. Wait, looking at the example: `me_egad_data:d.egad.samplePoint.102942 ... coso:ofFeatureType me_egad:featureType.PWSW`. Okay.
+*   Find results `?res` linked by `coso:hasResult` from `?obs`.
+*   Check `?res coso:measurementValue ?val`. If `?val` is a number (e.g., `xsd:decimal`, `xsd:double`, `xsd:integer`), it's detected. The definition says "the result's `coso:measurementValue` is a number. The other values are the strings 'non-detect' and 'non-quantified'". So I can filter `BOUND(?val)` and check type or just ensure it's not a string literal that matches those. Usually, numeric literals are typed. I will filter `isNumeric(?val)` or check `datatype(?val)`. Actually, simpler: `?res coso:measurementValue ?val . FILTER(isNumeric(?val))`. Or since the definition explicitly mentions strings "non-detect", I can check `?val != "non-detect" && ?val != "non-quantified"`. But the example shows `11.4` which is a decimal. I'll assume numeric literals.
+*   Link `?obs` to substance `?substance` via `coso:ofDSSToxSubstance`.
+*   Group by `?substance`, count `?obs` (or `?res`).
+*   Order by count DESC, LIMIT 5.
+
+**Step 2 Details:**
+*   For each of the top 5 substances, find `ext:RemovalResult`.
+*   Filter `ext:hasScale ext:FullScale`.
+*   Filter `ext:usedProcess ?proc` where `?proc rdfs:label "Granular Activated Carbon"`.
+*   Filter `ext:removalType "Percent Removal"`.
+*   Filter `BOUND(?removalValue)`.
+*   Calculate median.
+    *   SPARQL median calculation is tricky. A common pattern is to assign a rank to the values sorted by value, then select the middle rank(s).
+    *   Since I need to do this for 5 specific substances, I can join the top 5 list with the TDB results, then calculate median per substance.
+    *   To calculate median in SPARQL 1.1 without extensions:
+        1.  Get all values for a substance.
+        2.  Count them (N).
+        3.  For each value, count how many values are less than or equal to it (Rank).
+        4.  Select values where Rank is around N/2.
+        5.  Average them if N is even, take one if N is odd.
+    *   However, doing this inside a subquery for each substance might be complex.
+    *   Alternative: Use `SAMPLE` or `AVG` if the dataset is small, but that's not median.
+    *   Given the constraints, I need to write the median logic.
+    *   Let's create a subquery that gets the top 5 substances.
+    *   Then join with TDB results.
+    *   Then calculate median.
+
+**Prefixes:**
+I need to include all prefixes provided in the prompt plus the extension ontology prefixes (`ext:`).
+The prompt provides a list of prefixes in the "Prefixes" section. I should use those.
+`ext:` is defined in `extension.ttl` as `http://w3id.org/sawgraph-tdb/human#`.
+`data:` is used in the TDB example (`http://w3id.org/sawgraph-tdb/human/data#`).
+
+**Query Structure:**
+
+```sparql
+PREFIX ...
+...
+
+SELECT ?substance ?medianPercentRemoval
+WHERE {
+  # Subquery 1: Get top 5 substances
+  {
+    SELECT ?substance (COUNT(?obs) AS ?count)
+    WHERE {
+      ?obs coso:observedAtSamplePoint ?point .
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val)) # Or check datatype
+      ?obs coso:ofDSSToxSubstance ?substance .
+    }
+    GROUP BY ?substance
+    ORDER BY DESC(?count)
+    LIMIT 5
+  }
+
+  # Subquery 2: Get removal values for these substances
+  {
+    SELECT ?substance (AVG(?medianVal) AS ?medianPercentRemoval)
+    WHERE {
+      ?substance ?ofSubstanceLink ?substance2 . # Wait, need to match the substance IRI
+      # Actually, the top 5 list gives ?substance IRI.
+      # I need to find RemovalResult where ext:ofSubstance is that IRI.
+      
+      # Let's structure it differently.
+      # Join top 5 with TDB results.
+    }
+    # Median logic here
+  }
+}
+```
+
+**Refining Median Logic:**
+Calculating median in standard SPARQL is verbose.
+For a given substance `?s`:
+1.  Get all `?v` (removalValue) for `?s` matching criteria.
+2.  Count total `N`.
+3.  For each `?v`, count how many `?v2` <= `?v`. Let this be `Rank`.
+4.  If `N` is odd, median is `?v` where `Rank` = `(N+1)/2`.
+5.  If `N` is even, median is average of `?v` where `Rank` = `N/2` and `Rank` = `N/2 + 1`.
+
+Since I need to output one row per substance, I can wrap the median calculation in a subquery for each substance.
+However, nesting subqueries deeply might be inefficient or complex.
+Let's try to do it in one go.
+1.  Get Top 5 substances (`?substance`).
+2.  Get all TDB values (`?val`) for these substances matching process/scale/type.
+3.  Calculate median per substance.
+
+To calculate median per substance in SPARQL:
+```sparql
+{
+  SELECT ?substance (AVG(?medianCandidate) AS ?medianPercentRemoval)
+  WHERE {
+    ?substance ?link ?result .
+    # ... filters for process, scale, type ...
+    ?result ext:removalValue ?val .
+    
+    # Count total values for this substance
+    {
+      SELECT ?substance (COUNT(?v) AS ?totalCount)
+      WHERE {
+        ?result2 ext:ofSubstance ?substance .
+        ?result2 ext:hasScale ext:FullScale .
+        ?result2 ext:usedProcess ?proc .
+        ?proc rdfs:label "Granular Activated Carbon" .
+        ?result2 ext:removalType "Percent Removal" .
+        ?result2 ext:removalValue ?v .
+      }
+      GROUP BY ?substance
+    }
+    
+    # Count rank for this value
+    {
+      SELECT ?val (COUNT(?v2) AS ?rank)
+      WHERE {
+        ?result3 ext:ofSubstance ?substance .
+        ?result3 ext:hasScale ext:FullScale .
+        ?result3 ext:usedProcess ?proc .
+        ?proc rdfs:label "Granular Activated Carbon" .
+        ?result3 ext:removalType "Percent Removal" .
+        ?result3 ext:removalValue ?v2 .
+        FILTER(?v2 <= ?val)
+      }
+      GROUP BY ?val
+    }
+    
+    FILTER(?rank = ((?totalCount + 1) DIV 2) || ?rank = ((?totalCount + 2) DIV 2))
+  }
+  GROUP BY ?substance
+}
+```
+This is getting complicated because `?substance` needs to be scoped correctly in the inner subqueries.
+Also, I need to filter the TDB results to only include the top 5 substances first.
+
+Let's simplify.
+1.  Subquery `Top5`: Get `?substance` (DSSTox IRI).
+2.  Main query joins `Top5` with TDB results.
+3.  Calculate median.
+
+Wait, SPARQL 1.1 doesn't support `MEDIAN`. I must implement it.
+Given the complexity, I will use the standard "rank and select" approach.
+
+**TDB Filtering:**
+*   `ext:RemovalResult`
+*   `ext:ofSubstance ?substance`
+*   `ext:hasScale ext:FullScale`
+*   `ext:usedProcess ?proc`
+*   `?proc rdfs:label "Granular Activated Carbon"`
+*   `ext:removalType "Percent Removal"`
+*   `ext:removalValue ?val`
+
+**SAWGraph Filtering:**
+*   `?obs coso:observedAtSamplePoint ?point`
+*   `?point coso:ofFeatureType me_egad:featureType.PWSW`
+*   `?obs coso:hasResult ?res`
+*   `?res coso:measurementValue ?val`
+*   `FILTER(isNumeric(?val))` (Checking if it's a number).
+*   `?obs coso:ofDSSToxSubstance ?substance`
+
+**One detail on SAWGraph:**
+The definition says "Private drinking-water well: a sample point whose feature type is `me_egad:featureType.PWSW`".
+In the example: `me_egad_data:d.egad.samplePoint.102942 ... coso:ofFeatureType me_egad:featureType.PWSW`.
+Also `me_egad:samplePointType me_egad:featureType.PWSW`.
+I will use `coso:ofFeatureType` as it is more standard in the example's `coso` namespace, but the definition mentions `feature type`. I'll use `coso:ofFeatureType` as it links to the feature type directly on the point.
+
+**One detail on TDB Process:**
+The example shows `data:process.Granular_Activated_Carbon` with `rdfs:label "Granular Activated Carbon"`.
+I should match on `rdfs:label`.
+
+**One detail on Median:**
+If there are no TDB rows for a substance, the median should be unbound (or null). The query should still return the substance.
+If there are rows, calculate median.
+If I use a subquery for median, substances with no rows won't appear in the median subquery. I need a `LEFT JOIN` approach or ensure the outer query handles it.
+Actually, the requirement says: "`?medianPercentRemoval`: the median percent removal for that substance; unbound if there is no qualifying row".
+So I need to list the 5 substances regardless of TDB data.
+So the main structure should be:
+1.  Get Top 5 substances.
+2.  For each, calculate median from TDB.
+3.  If no TDB rows, median is unbound.
+
+To achieve this in SPARQL:
+Outer query selects `?substance`.
+Inside, I can use a subquery to calculate the median for that specific substance.
+If the subquery returns no rows, the variable `?medianPercentRemoval` will be unbound.
+However, SPARQL `OPTIONAL` or subqueries in `WHERE` clause work differently.
+A subquery in the `WHERE` clause acts like a join. If I put the median calculation in a subquery and join it, it becomes an inner join.
+To keep the substance even if no median exists, I should use `OPTIONAL { ... median calculation ... }`.
+But the median calculation involves aggregation (`AVG`, `COUNT`). Aggregations inside `OPTIONAL` are tricky.
+Better approach:
+1.  Subquery `Top5` produces `?substance`.
+2.  Main query iterates `?substance`.
+3.  `OPTIONAL { ... TDB logic to find values ... }`
+4.  Wait, I can't aggregate inside `OPTIONAL` easily to produce a single median value per substance without a subquery structure that groups by substance.
+
+Let's try this structure:
+```sparql
+SELECT ?substance ?medianPercentRemoval
+WHERE {
+  {
+    # Top 5
+    SELECT ?substance
+    WHERE {
+       ... SAWGraph logic ...
+    }
+    GROUP BY ?substance
+    ORDER BY DESC(?count)
+    LIMIT 5
+  }
+  
+  OPTIONAL {
+    # Median calculation for this substance
+    {
+      SELECT ?substance (AVG(?m) AS ?medianPercentRemoval)
+      WHERE {
+        ?substance ... # Link to TDB
+        ...
+        # Rank logic
+      }
+      GROUP BY ?substance
+    }
+  }
+}
+```
+Wait, `OPTIONAL` with a subquery that groups by `?substance` might duplicate rows if not careful, but since `?substance` is the grouping key, it should return one row per substance.
+However, the outer query already has `?substance` from the Top 5 subquery.
+If I use `OPTIONAL { Subquery }`, and the subquery returns a row for `?substance`, it joins. If not, `?medianPercentRemoval` is unbound.
+This works.
+
+**Median Logic Implementation:**
+For a specific `?substance`:
+1.  Find all `?val` for that substance in TDB (Full, GAC, Percent).
+2.  Count total `?N`.
+3.  For each `?val`, count how many `?v2 <= ?val`. This is `?rank`.
+4.  Select `?val` where `?rank` is the median index.
+    *   Median index for N items:
+        *   If N is odd: `(N+1)/2`.
+        *   If N is even: `N/2` and `N/2 + 1`.
+    *   So we want `?rank` in `(N+1)/2` or `(N+2)/2`. (Integer division).
+    *   Example N=3: (4/2)=2, (5/2)=2. Rank 2.
+    *   Example N=4: (5/2)=2, (6/2)=3. Rank 2 and 3.
+    *   Formula: `?rank >= (N+1)/2 && ?rank <= (N+2)/2`.
+5.  Average the selected `?val`s to get the median.
+
+Wait, `?N` needs to be available in the rank calculation subquery.
+I can compute `?N` in a sub-subquery, or just compute rank and count in the same scope.
+Actually, the standard pattern is:
+```sparql
+SELECT ?substance (AVG(?val) AS ?medianPercentRemoval)
+WHERE {
+  ?substance ...
+  # Get all values
+  ?result ext:ofSubstance ?substance .
+  ?result ext:hasScale ext:FullScale .
+  ?result ext:usedProcess ?proc .
+  ?proc rdfs:label "Granular Activated Carbon" .
+  ?result ext:removalType "Percent Removal" .
+  ?result ext:removalValue ?val .
+  
+  # Count total for this substance
+  {
+    SELECT ?substance (COUNT(?v) AS ?totalCount)
+    WHERE {
+      ?result2 ext:ofSubstance ?substance .
+      ?result2 ext:hasScale ext:FullScale .
+      ?result2 ext:usedProcess ?proc .
+      ?proc rdfs:label "Granular Activated Carbon" .
+      ?result2 ext:removalType "Percent Removal" .
+      ?result2 ext:removalValue ?v .
+    }
+    GROUP BY ?substance
+  }
+  
+  # Count rank for this val
+  {
+    SELECT ?val (COUNT(?v2) AS ?rank)
+    WHERE {
+      ?result3 ext:ofSubstance ?substance .
+      ?result3 ext:hasScale ext:FullScale .
+      ?result3 ext:usedProcess ?proc .
+      ?proc rdfs:label "Granular Activated Carbon" .
+      ?result3 ext:removalType "Percent Removal" .
+      ?result3 ext:removalValue ?v2 .
+      FILTER(?v2 <= ?val)
+    }
+    GROUP BY ?val
+  }
+  
+  FILTER(?rank >= ((?totalCount + 1) DIV 2) && ?rank <= ((?totalCount + 2) DIV 2))
+}
+GROUP BY ?substance
+```
+This logic is inside the `OPTIONAL`.
+One issue: `?proc` variable needs to be bound consistently.
+Also, `?substance` in the inner subqueries must match the outer `?substance`.
+In SPARQL, variables in subqueries are local unless projected.
+So inside the `OPTIONAL`, I need to make sure `?substance` is bound from the outer scope (Top 5).
+If I put the median query inside `OPTIONAL`, the `?substance` in the median query is a variable. It needs to be bound to the `?substance` from the Top 5 list.
+Since the Top 5 list is a subquery in the main `WHERE`, `?substance` is bound in the main scope.
+Inside `OPTIONAL { ... }`, I can refer to `?substance` from the main scope?
+Yes, if I don't rebind it in a subquery without binding it.
+However, the median query itself has `SELECT ?substance`. This rebinds it.
+If I use `OPTIONAL { SELECT ?substance ... }`, the `?substance` inside the subquery must match the outer one.
+Actually, `OPTIONAL` blocks don't support nested subqueries that project variables easily without joining.
+Better to use `OPTIONAL { ?substance ... }` where the logic is flattened or uses `MIN`/`MAX` etc.
+But for median, I need the aggregation logic.
+The standard way to do "Median per group" in SPARQL is often a subquery that calculates the median, then joined.
+If I use `LEFT JOIN` (via `OPTIONAL`), I need to ensure the join key is `?substance`.
+
+Let's try to put the Top 5 in a subquery, then `OPTIONAL` the Median Subquery.
+```sparql
+SELECT ?substance ?medianPercentRemoval
+WHERE {
+  {
+    SELECT ?substance
+    WHERE {
+      ?obs coso:observedAtSamplePoint ?point .
+      ?point coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?obs coso:ofDSSToxSubstance ?substance .
+    }
+    GROUP BY ?substance
+    ORDER BY DESC(COUNT(?obs))
+    LIMIT 5
+  }
+  
+  OPTIONAL {
+    SELECT ?substance (AVG(?val) AS ?medianPercentRemoval)
+    WHERE {
+      ?substance ?ofSubstanceLink ?result . # Wait, ext:ofSubstance links Result -> Substance
+      # ext:ofSubstance is Result -> Substance.
+      # So ?result ext:ofSubstance ?substance .
+      
+      ?result a ext:RemovalResult .
+      ?result ext:hasScale ext:FullScale .
+      ?result ext:usedProcess ?proc .
+      ?proc rdfs:label "Granular Activated Carbon" .
+      ?result ext:removalType "Percent Removal" .
+      ?result ext:removalValue ?val .
+      
+      # Count total
+      {
+        SELECT ?substance (COUNT(?v) AS ?totalCount)
+        WHERE {
+          ?r2 a ext:RemovalResult .
+          ?r2 ext:ofSubstance ?substance .
+          ?r2 ext:hasScale ext:FullScale .
+          ?r2 ext:usedProcess ?p2 .
+          ?p2 rdfs:label "Granular Activated Carbon" .
+          ?r2 ext:removalType "Percent Removal" .
+          ?r2 ext:removalValue ?v .
+        }
+        GROUP BY ?substance
+      }
+      
+      # Rank
+      {
+        SELECT ?val (COUNT(?v2) AS ?rank)
+        WHERE {
+          ?r3 a ext:RemovalResult .
+          ?r3 ext:ofSubstance ?substance .
+          ?r3 ext:hasScale ext:FullScale .
+          ?r3 ext:usedProcess ?p3 .
+          ?p3 rdfs:label "Granular Activated Carbon" .
+          ?r3 ext:removalType "Percent Removal" .
+          ?r3 ext:removalValue ?v2 .
+          FILTER(?v2 <= ?val)
+        }
+        GROUP BY ?val
+      }
+      
+      FILTER(?rank >= ((?totalCount + 1) DIV 2) && ?rank <= ((?totalCount + 2) DIV 2))
+    }
+    GROUP BY ?substance
+  }
+}
+```
+There is a problem with `OPTIONAL { SELECT ... }`. The variables in the `SELECT` of the optional subquery become local to that subquery unless they are joined.
+The `?substance` in the inner `SELECT` must match the `?substance` from the outer scope (Top 5).
+If I write `SELECT ?substance`, it creates a new binding.
+However, since `?substance` is already bound from the Top 5 subquery in the main `WHERE` clause, and I'm using `OPTIONAL`, the engine will try to match the pattern inside `OPTIONAL` using the existing `?substance` value.
+But the `SELECT` inside `OPTIONAL` creates a projection.
+Actually, the standard way is to not use `SELECT` inside `OPTIONAL` for aggregation if you want to join on the key.
+Instead, I can use a `VALUES` approach or just ensure the subquery joins correctly.
+If I use `OPTIONAL { Subquery }`, the subquery results are joined to the main query.
+The `?substance` in the subquery result must be the same as the `?substance` in the main query.
+So `SELECT ?substance ...` in the subquery is fine, as long as it returns the same IRI.
+The issue is if the subquery returns multiple rows for a substance (it shouldn't, due to `GROUP BY ?substance`).
+So `OPTIONAL { ... }` should work.
+
+Wait, one more thing: `isNumeric`.
+In the SAWGraph example, `coso:measurementValue 11.4`. This is `xsd:decimal` or `xsd:double`.
+Strings "non-detect" would be `xsd:string`.
+`isNumeric(?val)` checks if the value is a numeric type.
+I should also check that `?val` is not a string. `FILTER(isNumeric(?val))` should suffice.
+However, some SPARQL engines might treat "11.4" (string) as numeric in `isNumeric`? No, `isNumeric` checks datatype.
+The definition says: "the result's `coso:measurementValue` is a number. The other values are the strings 'non-detect' and 'non-quantified'".
+So `FILTER(isNumeric(?val))` is correct.
+
+One detail: `?point coso:ofFeatureType me_egad:featureType.PWSW`.
+In the example: `me_egad_data:d.egad.samplePoint.102942 ... coso:ofFeatureType me_egad:featureType.PWSW`.
+Also `me_egad:samplePointType me_egad:featureType.PWSW`.
+I'll use `coso:ofFeatureType`.
+
+One detail: `ext:ofSubstance`.
+In the TDB example: `data:result.r0742 ... ext:ofSubstance <http://w3id.org/DSSTox/v1/DTXSID3031860>`.
+The SAWGraph substance is `dsstox:DTXSID3031864`.
+The query needs to match the IRI.
+The Top 5 query returns `?substance` (DSSTox IRI).
+The TDB query uses `?result ext:ofSubstance ?substance`.
+This should match directly.
+
+One detail: `?proc rdfs:label "Granular Activated Carbon"`.
+In the example: `data:process.Granular_Activated_Carbon ... rdfs:label "Granular Activated Carbon"`.
+This matches.
+
+One detail: `ext:FullScale`.
+In the example: `ext:hasScale ext:FullScale`.
+This matches.
+
+One detail: `ext:removalType "Percent Removal"`.
+In the example: `ext:removalType "Percent Removal"^^xsd:string`.
+This matches.
+
+One detail: `ext:removalValue`.
+In the example: `ext:removalValue 90.0`.
+This matches.
+
+One detail: `?rank` calculation.
+`?v2 <= ?val`.
+If there are duplicate values, `COUNT` counts all of them.
+So if values are 10, 20, 20, 30.
+For 20: `v2 <= 20` are 10, 20, 20. Count = 3.
+Total N=4.
+Median indices: (4+1)/2 = 2, (4+2)/2 = 3.
+Ranks 2 and 3.
+Value 10: Rank 1.
+Value 20: Rank 3.
+Value 30: Rank 4.
+Wait, if there are duplicates, the rank logic `COUNT(?v2 <= ?val)` gives the *last* rank of that value.
+For 20, rank is 3.
+Indices 2 and 3.
+So 20 is selected (Rank 3).
+Is 20 the median?
+Sorted: 10, 20, 20, 30.
+Median is (20+20)/2 = 20.
+So Rank 3 works.
+What if values are 10, 20, 30, 40.
+N=4. Indices 2, 3.
+10: Rank 1.
+20: Rank 2. (Selected)
+30: Rank 3. (Selected)
+40: Rank 4.
+Avg(20, 30) = 25. Correct.
+What if values are 10, 20, 30.
+N=3. Indices 2, 2.
+10: Rank 1.
+20: Rank 2. (Selected)
+30: Rank 3.
+Avg(20) = 20. Correct.
+So the logic `?rank >= (N+1)/2 && ?rank <= (N+2)/2` works with `COUNT(<=)`.
+
+One detail: `LIMIT 5` in Top 5.
+If there are ties for 5th place, `LIMIT 5` picks arbitrarily. The question asks for "the five PFAS detected most often". Usually implies top 5 by count. Ties might be an issue, but SPARQL `ORDER BY` with `LIMIT` is standard.
+The question says "For the five PFAS detected most often". I will assume strict top 5.
+
+Prefixes:
+I need to make sure I declare `ext:` and `data:` if I use them.
+The prompt gives a list of prefixes. I should add `ext:` and `data:` to the prefix list in the query.
+`ext:` is `http://w3id.org/sawgraph-tdb/human#`.
+`data:` is `http://w3id.org/sawgraph-tdb/human/data#`.
+The prompt's "Prefixes" section lists many, but not `ext:` or `data:`.
+However, the "Extension ontology" section defines `ext:` as `http://w3id.org/sawgraph-tdb/human#`.
+The "Three TDB rows" section uses `data:`.
+I must declare them in my query.
+
+Wait, I should check if `dsstox:` is defined in the provided prefix list.
+Yes: `PREFIX dsstox: <http://w3id.org/DSSTox/v1/>`.
+`me_egad:` is defined.
+`coso:` is defined.
+`kwg-ont:` is defined.
+`unit:` is defined.
+`xsd:` is defined.
+`rdfs:` is defined.
+`rdf:` is defined.
+`ext:` is NOT in the provided "Prefixes" list. I must add it.
+`data:` is NOT in the provided "Prefixes" list. I must add it.
+
+Wait, I should check the "Prefixes" section in the prompt again.
+It lists `kwgr:`, `frs:`, `fio:`, `hyf:` in the text, but the code block "Prefixes" lists:
+`coso`, `dcterms`, `dsstox`, `edam`, `geo`, `kwg-ont`, `me_egad`, `me_egad_data`, `owl`, `prov`, `qudt`, `rdfs`, `skos`, `sosa`, `spatial`, `stad`, `unit`, `xsd`, `rdf`, `kwgr`, `frs`, `fio`, `naics`, `hyf`.
+It does NOT list `ext:` or `data:`.
+I will add them.
+
+One more check on `isNumeric`.
+In SPARQL 1.1, `isNumeric` is a built-in function.
+It returns true if the value is of a numeric datatype.
+"non-detect" is a string, so `isNumeric` returns false.
+11.4 is a decimal, so `isNumeric` returns true.
+This matches the definition "measurementValue is a number".
+
+One more check on SAWGraph "Detected".
+Definition: "the result's `coso:measurementValue` is a number. The other values are the strings 'non-detect' and 'non-quantified'".
+So `FILTER(isNumeric(?val))` is the correct way to filter for detected.
+
+One more check on TDB "Reported removal result".
+Definition: "a TDB row for that compound and process with a non-empty `removal_raw`".
+My query filters on `ext:removalValue`.
+Definition of "Median percent removal": "the median of `removal_value` over the rows... Rows with no `removal_value` are left out."
+So filtering on `BOUND(?removalValue)` or `ext:removalValue ?val` is correct.
+The definition of "Reported removal result" mentions `removal_raw`, but for the median calculation, we specifically look at `removal_value`.
+The definition says: "Median percent removal (B4): the median of `removal_value` over the rows for that compound with process "Granular Activated Carbon", `scale` "Full" and `removal_type` "Percent Removal". Rows with no `removal_value` are left out."
+So I don't need to check `removal_raw` explicitly, just `removalValue`.
+
+Wait, one detail: "Rows with no `removal_value` are left out."
+My query does `?result ext:removalValue ?val`. This ensures it exists.
+
+One detail: "Full scale: `scale` is 'Full'".
+My query uses `ext:hasScale ext:FullScale`.
+`ext:FullScale` is the individual for "Full".
+This matches.
+
+One detail: "Granular Activated Carbon".
+My query uses `?proc rdfs:label "Granular Activated Carbon"`.
+This matches.
+
+One detail: "Percent Removal".
+My query uses `ext:removalType "Percent Removal"`.
+This matches.
+
+One detail: "Maine private drinking-water wells".
+My query uses `?point coso:ofFeatureType me_egad:featureType.PWSW`.
+This matches.
+
+One detail: "Distinct PFAS".
+My query groups by `?substance`.
+This matches.
+
+One detail: "Detected most often".
+My query counts observations.
+This matches.
+
+One detail: "Five PFAS".
+My query uses `LIMIT 5`.
+This matches.
+
+One detail: "Median".
+My query implements median logic.
+This matches.
+
+One detail: "Answer columns".
+`?substance`, `?medianPercentRemoval`.
+This matches.
+
+One detail: "Prefixes".
+I need to make sure I include all necessary prefixes.
+I will copy the provided list and add `ext:` and `data:`.
+
+One detail: "One SPARQL 1.1 SELECT query".
+I will write it as such.
+
+One detail: "The query is run as it is".
+I need to ensure no markdown formatting inside the query block other than the code fence.
+
+One detail: "Give the query in one fenced block that starts with ```sparql".
+Okay.
+
+One detail: "The graph is one default graph with two parts".
+So I don't need `FROM` clauses.
+
+One detail: "Extension ontology declares its own prefixes".
+I am using `ext:` and `data:`.
+
+Let's double check the SAWGraph `featureType`.
+Definition: "a sample point whose feature type is `me_egad:featureType.PWSW`".
+Example: `me_egad_data:d.egad.samplePoint.102942 ... coso:ofFeatureType me_egad:featureType.PWSW`.
+Also `me_egad:samplePointType me_egad:featureType.PWSW`.
+I'll use `coso:ofFeatureType`.
+
+One detail: "Private drinking-water well".
+Definition: "a sample point whose feature type is `me_egad:featureType.PWSW`".
+The example shows `me_egad_data:d.egad.samplePoint.102942` has `coso:ofFeatureType me_egad:featureType.PWSW`.
+So `?point coso:ofFeatureType me_egad:featureType.PWSW` is correct.
+
+One detail: "Detected".
+Definition: "the result's `coso:measurementValue` is a number".
+So `FILTER(isNumeric(?val))` is correct.
+
+One detail: "Distinct PFAS".
+Definition: "distinct substances linked from observations by `coso:ofDSSToxSubstance`".
+So `?obs coso:ofDSSToxSubstance ?substance`.
+This is correct.
+
+One detail: "Detected most often".
+Definition: "the five substances with the most detected results at private drinking-water wells in Maine".
+So I count `?obs` (or `?res`) per `?substance`.
+`GROUP BY ?substance`, `ORDER BY DESC(COUNT(?obs))`.
+
+One detail: "Median percent removal".
+Definition: "the median of `removal_value` over the rows for that compound with process "Granular Activated Carbon", `scale` "Full" and `removal_type` "Percent Removal". Rows with no `removal_value` are left out."
+So I filter TDB rows by:
+1. `ext:ofSubstance ?substance`
+2. `ext:hasScale ext:FullScale`
+3. `ext:usedProcess ?proc` where `?proc rdfs:label "Granular Activated Carbon"`
+4. `ext:removalType "Percent Removal"`
+5. `ext:removalValue ?val` (exists)
+Then calculate median.
+
+One detail: "unbound if there is no qualifying row".
+My `OPTIONAL` block handles this.
+
+One detail: "Answer columns".
+`?substance`, `?medianPercentRemoval`.
+
+One detail: "Prefixes".
+I will include the provided list + `ext` and `data`.
+
+One detail: "SPARQL 1.1".
+My median logic uses subqueries and aggregates, which is SPARQL 1.1.
+
+One detail: "Extension ontology".
+I am using `ext:RemovalResult`, `ext:FullScale`, `ext:ofSubstance`, `ext:hasScale`, `ext:usedProcess`, `ext:removalType`, `ext:removalValue`.
+These are defined in `extension.ttl`.
+
+One detail: "Three TDB rows".
+I am using the structure shown there.
+
+One detail: "SAWGraph example".
+I am using the structure shown there.
+
+One detail: "Prefixes that `sawgraph_example.ttl` does not declare".
+The prompt lists `kwgr:`, `frs:`, `fio:`, `hyf:`.
+I should include these in my prefix list.
+The "Prefixes" section in the prompt already includes `kwgr:`, `frs:`, `fio:`, `hyf:`.
+So I will use the "Prefixes" section provided in the prompt and add `ext:` and `data:`.
+
+Wait, I need to check if `me_egad_data:` is in the prefix list.
+Yes: `PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>`.
+
+Okay, I'm ready to write the query.
+
+One small optimization:
+In the median subquery, I repeat the filter conditions for `?r2` and `?r3`.
+I can define a pattern or just repeat it. Repeating is safer for SPARQL 1.1.
+I'll repeat it.
+
+One small thing: `?proc` variable.
+In the median subquery, `?proc` is used in `?result ext:usedProcess ?proc`.
+Then `?proc rdfs:label "Granular Activated Carbon"`.
+This is fine.
+
+One small thing: `?substance` in the median subquery.
+It must match the `?substance` from the Top 5 subquery.
+Since the Top 5 subquery is in the main `WHERE`, `?substance` is bound.
+In the `OPTIONAL`, I use `?substance` in the inner subqueries.
+In SPARQL, variables from outer scope are visible in inner scopes.
+So `?substance` in `?r2 ext:ofSubstance ?substance` refers to the outer `?substance`.
+However, the inner `SELECT ?substance` in the `OPTIONAL` subquery projects it.
+This is valid.
+
+Wait, one potential issue:
+`OPTIONAL { SELECT ?substance ... }`
+If the `SELECT` inside `OPTIONAL` returns a row, it binds `?medianPercentRemoval`.
+If it doesn't, `?medianPercentRemoval` is unbound.
+This is exactly what I want.
+
+One detail: `LIMIT 5`.
+If there are fewer than 5 substances, it returns fewer.
+The question asks for "the five PFAS". If fewer exist, it returns fewer.
+This is acceptable.
+
+One detail: `isNumeric`.
+If `?val` is a decimal, `isNumeric` is true.
+If `?val` is "non-detect", `isNumeric` is false.
+This is correct.
+
+One detail: `xsd:decimal`.
+The example shows `11.4`.
+The TDB example shows `90.0`.
+Both are numeric.
+
+One detail: `ext:FullScale`.
+The example shows `ext:FullScale`.
+This is an individual.
+So `ext:hasScale ext:FullScale` is correct.
+
+One detail: `ext:removalType "Percent Removal"`.
+The example shows `"Percent Removal"^^xsd:string`.
+So `ext:removalType "Percent Removal"` is correct (literal comparison).
+
+One detail: `?proc rdfs:label "Granular Activated Carbon"`.
+The example shows `rdfs:label "Granular Activated Carbon"`.
+This is correct.
+
+Final check on prefixes.
+I will copy the prefix block from the prompt and add `ext:` and `data:`.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/human#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/human/data#>
+```
+
+I will use this prefix list.
+
+One thing: `me_egad:featureType.PWSW`.
+In the prefix list, `me_egad:` is `http://w3id.org/sawgraph/v1/me-egad#`.
+So `me_egad:featureType.PWSW` is correct.
+
+One thing: `ext:FullScale`.
+`ext:` is `http://w3id.org/sawgraph-tdb/human#`.
+So `ext:FullScale` is correct.
+
+One thing: `ext:RemovalResult`.
+Correct.
+
+One thing: `data:process.Granular_Activated_Carbon`.
+I am using `rdfs:label` instead of the IRI, so `data:` prefix is not strictly needed for the process, but I'll keep it.
+Actually, I don't use `data:` in the query logic, just `ext:` and `rdfs:`.
+But I'll keep the prefix declaration for completeness.
+
+Wait, I need to check if `ext:FullScale` is the IRI.
+In `extension.ttl`: `###  http://w3id.org/sawgraph-tdb/human#FullScale :FullScale rdf:type owl:NamedIndividual , :Scale ;`.
+Yes.
+
+Okay, writing the query.
+
+One detail: `FILTER(isNumeric(?val))`.
+In SPARQL 1.1, `isNumeric` is available.
+One detail: `COUNT(?obs)`.
+I'll use `COUNT(?obs)`.
+
+One detail: `LIMIT 5`.
+I'll use `LIMIT 5`.
+
+One detail: `ORDER BY DESC(?count)`.
+I'll use `ORDER BY DESC(?count)`.
+
+One detail: `GROUP BY ?substance`.
+I'll use `GROUP BY ?substance`.
+
+One detail: `?medianPercentRemoval`.
+I'll use `?medianPercentRemoval`.
+
+One detail: `?substance`.
+I'll use `?substance`.
+
+One detail: `OPTIONAL`.
+I'll use `OPTIONAL`.
+
+One detail: Subquery inside `OPTIONAL`.
+I'll use `{ SELECT ... }`.
+
+One detail: `FILTER(?rank >= ... && ?rank <= ...)`.
+I'll use this.
+
+One detail: `AVG(?val)`.
+I'll use `AVG(?val)`.
+
+One detail: `?totalCount`.
+I'll use `?totalCount`.
+
+One detail: `?rank`.
+I'll use `?rank`.
+
+One detail: `?v`, `?v2`.
+I'll use `?v`, `?v2`.
+
+One detail: `?result`, `?r2`, `?r3`.
+I'll use `?result`, `?r2`, `?r3`.
+
+One detail: `?proc`, `?p2`, `?p3`.
+I'll use `?proc`, `?p2`, `?p3`.
+
+One detail: `?val` in median subquery vs `?val` in SAWGraph subquery.
+They are in different scopes (Top 5 vs Median), so it's fine.
+
+One detail: `?substance` in Top 5 vs Median.
+They are in different scopes (Top 5 vs Median).
+The Top 5 subquery binds `?substance` in the main scope.
+The Median subquery (inside `OPTIONAL`) binds `?substance` in its scope.
+However, the `OPTIONAL` joins on `?substance`.
+So the `?substance` in the Median subquery must match the `?substance` from the Top 5.
+Since the Median subquery `SELECT ?substance`, it projects the `?substance` from its inner logic (which matches the outer `?substance` via `?r2 ext:ofSubstance ?substance`).
+So this should work.
+
+Wait, if the Median subquery doesn't find any rows for a `?substance`, it returns nothing for that `?substance`.
+Then `OPTIONAL` leaves `?medianPercentRemoval` unbound.
+This is correct.
+
+Wait, I should check if `?substance` in the Median subquery is bound from the outer scope.
+In SPARQL, variables in a subquery are local.
+So `?substance` in `?r2 ext:ofSubstance ?substance` is a local variable.
+It must be bound to something.
+If I don't bind it, it will be unbound, and the join won't happen.
+But I want it to match the outer `?substance`.
+In SPARQL, if a variable is used in a subquery and is not projected in the subquery's `SELECT`, it is not visible outside.
+But if it IS projected, it is visible.
+However, the value must come from the pattern.
+If I write `?r2 ext:ofSubstance ?substance`, `?substance` is a variable in the subquery.
+It will match any substance linked from `?r2`.
+But I want it to match the `?substance` from the Top 5 list.
+To do this, I need to ensure the `?substance` in the Median subquery is constrained to the `?substance` from the Top 5.
+Since `?substance` is in the main scope (from Top 5), and I am inside `OPTIONAL`, the `?substance` in the Median subquery pattern `?r2 ext:ofSubstance ?substance` will be bound to the main scope's `?substance` IF I don't rebind it in a `SELECT` that shadows it.
+But I DO have `SELECT ?substance` in the Median subquery.
+This creates a projection.
+If the Median subquery returns a row with `?substance` = "X", and the main scope has `?substance` = "X", they join.
+If the Median subquery returns a row with `?substance` = "Y", and main scope has "X", they don't join.
+So the Median subquery must filter to only return rows where `?substance` matches the main scope's `?substance`.
+But how does the Median subquery know the main scope's `?substance`?
+It doesn't, unless I use a variable that is not redefined.
+But I am grouping by `?substance` in the Median subquery.
+This means the Median subquery calculates the median for ALL substances in the TDB.
+Then the `OPTIONAL` joins them.
+If the Top 5 list has "A", and the Median subquery has "A", they join.
+If Top 5 has "B", and Median subquery has "B", they join.
+If Median subquery has "C" (not in Top 5), it won't join.
+If Median subquery doesn't have "A", "A" is still in the result with unbound median.
+This is the correct behavior!
+So I don't need to explicitly filter the Median subquery by the Top 5 substances.
+The `OPTIONAL` join will do it.
+The only risk is if the Median subquery produces too many rows (all substances).
+But since I `GROUP BY ?substance`, it produces one row per substance found in TDB.
+This is fine.
+The Top 5 subquery produces 5 rows.
+The `OPTIONAL` joins them.
+Result: 5 rows, with median if available.
+This is correct.
+
+Wait, one thing: `?substance` in the Median subquery `SELECT`.
+It must be the same variable name as in the main query.
+Yes, I will use `?substance`.
+
+Okay, I'm confident.
+
+One last check: `FILTER(isNumeric(?val))`.
+In the SAWGraph part.
+Yes.
+
+One last check: `ext:removalValue ?val`.
+In the TDB part.
+Yes.
+
+One last check: `?proc rdfs:label "Granular Activated Carbon"`.
+Yes.
+
+One last check: `ext:hasScale ext:FullScale`.
+Yes.
+
+One last check: `ext:removalType "Percent Removal"`.
+Yes.
+
+One last check: `?substance` in SAWGraph part is `coso:ofDSSToxSubstance`.
+Yes.
+
+One last check: `?point coso:ofFeatureType me_egad:featureType.PWSW`.
+Yes.
+
+One last check: `?obs coso:observedAtSamplePoint ?point`.
+Yes.
+
+One last check: `?obs coso:hasResult ?res`.
+Yes.
+
+One last check: `?res coso:measurementValue ?val`.
+Yes.
+
+One last check: `LIMIT 5`.
+Yes.
+
+One last check: `ORDER BY DESC(?count)`.
+Yes.
+
+One last check: `GROUP BY ?substance`.
+Yes.
+
+One last check: `COUNT(?obs)`.
+Yes.
+
+One last check: `?medianPercentRemoval`.
+Yes.
+
+One last check: `AVG(?val)`.
+Yes.
+
+One last check: `?totalCount`.
+Yes.
+
+One last check: `?rank`.
+Yes.
+
+One last check: `?v`, `?v2`.
+Yes.
+
+One last check: `?result`, `?r2`, `?r3`.
+Yes.
+
+One last check: `?proc`, `?p2`, `?p3`.
+Yes.
+
+One last check: `FILTER(?rank >= ((?totalCount + 1) DIV 2) && ?rank <= ((?totalCount + 2) DIV 2))`.
+Yes.
+
+One last check: `PREFIX ext:` and `PREFIX data:`.
+Yes.
+
+I will write the query now.
