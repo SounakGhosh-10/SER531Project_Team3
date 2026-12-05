@@ -1,0 +1,548 @@
+Let me break down the question and requirements:
+
+**Question B3:** Which PFAS detected in surface water downstream of a paper manufacturing facility have no full-scale treatability study in the TDB?
+
+**Key requirements:**
+
+1. **Surface water sample:** `coso:sampleOfMaterialType me_egad:sampleMaterialType.SW`
+
+2. **Detected:** `coso:measurementValue` is a number (not "non-detect" or "non-quantified")
+
+3. **Distinct PFAS:** distinct substances linked from observations by `coso:ofDSSToxSubstance`
+
+4. **Paper manufacturing facility:** a facility whose industry is NAICS code 322 or a code below it (`fio:subcodeOf`, followed upwards)
+
+5. **Downstream of a facility:** 
+   - The facility lies in an S2 cell (`kwg-ont:sfWithin` a level-13 cell)
+   - A stream flow path crosses that cell (`kwg-ont:sfCrosses`)
+   - The sample point lies in a cell crossed by that flow path or by any flow path downstream of it (`hyf:downstreamFlowPath`, followed any number of times)
+
+6. **No full-scale treatability study:** the substance has no TDB row with `scale` "Full"
+
+7. **Treatability study for a SAWGraph substance:** any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`
+
+Looking at the extension ontology, I see:
+- `ext:hasContaminant` links a removal result to its contaminant
+- `ext:hasRemovalScale` links to the scale (Bench, Full, Pilot)
+- The scale individuals are `ext:scaleBench`, `ext:scaleFull`, `ext:scalePilot`
+
+But in the TDB data examples, I see:
+
+
+- `ext:hasRemovalScale data:removalScale.Full`
+- The scale is represented as `data:removalScale.Full` not `ext:scaleFull`
+
+So I need to check for `ext:hasRemovalScale ?scale` where `?scale` has `rdfs:label "Full"`.
+
+Let me construct the query step by step:
+
+1. Find surface water samples with detected PFAS
+2. Link those samples to sample points
+3. Find facilities that are paper manufacturing (NAICS 322 or subcodes)
+4. Find S2 cells containing those facilities
+5. Find stream flow paths crossing those cells
+6. Find sample points in cells crossed by those flow paths or downstream flow paths
+7. For each detected PFAS, check if there's NO TDB row with scale "Full"
+
+I'll need to handle the downstream relationship with `hyf:downstreamFlowPath` which can be followed any number of times (using property path `+` or `*`).
+
+For the industry check, I need to find facilities where the industry code is 322 or has 322 as an ancestor via `fio:subcodeOf`.
+
+For the TDB check, I need to find substances that have NO TDB removal result with scale "Full". This requires a NOT EXISTS or NOT IN pattern.
+
+Let me write the query:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-r2-s2/data#>
+
+SELECT DISTINCT ?substance
+WHERE {
+  # Find surface water samples with detected PFAS
+  ?observation a coso:ContaminantObservation ;
+    coso:analyzedSample ?sample ;
+    coso:hasResult ?result ;
+    coso:ofDSSToxSubstance ?substance .
+  
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW ;
+    coso:fromSamplePoint ?samplePoint .
+  
+  ?result coso:measurementValue ?value .
+  FILTER(isNumeric(?value))
+  
+  # Link sample point to facility via S2 cells and flow paths
+  ?samplePoint kwg-ont:sfWithin ?cell .
+  ?cell a kwgr:s2.level13 .
+  
+  # Find paper manufacturing facility in the same cell
+  ?facility kwg-ont:sfWithin ?cell .
+  ?facility fio:ofIndustry ?industry .
+  
+  # Check if industry is NAICS 322 or subcode of 322
+  ?industry rdfs:label ?industryLabel .
+  FILTER(?industryLabel = "322" || 
+         EXISTS { ?industry fio:subcodeOf ?parentIndustry .
+                  ?parentIndustry rdfs:label "322" } ||
+         EXISTS { ?industry fio:subcodeOf ?parent1 .
+                  ?parent1 fio:subcodeOf ?parent2 .
+                  ?parent2 rdfs:label "322" } ||
+         EXISTS { ?industry fio:subcodeOf ?parent1 .
+                  ?parent1 fio:subcodeOf ?parent2 .
+                  ?parent2 fio:subcodeOf ?parent3 .
+                  ?parent3 rdfs:label "322" })
+  
+  # Check if there's a flow path crossing the cell
+  ?flowPath kwg-ont:sfCrosses ?cell .
+  
+  # Check if sample point is in a cell crossed by flow path or downstream
+  ?samplePointCell kwg-ont:sfCrosses ?flowPath .
+  ?samplePoint kwg-ont:sfWithin ?samplePointCell .
+  
+  # OR sample point is in a cell crossed by downstream flow path
+  OPTIONAL {
+    ?flowPath hyf:downstreamFlowPath+ ?downstreamPath .
+    ?samplePointCell2 kwg-ont:sfCrosses ?downstreamPath .
+    ?samplePoint kwg-ont:sfWithin ?samplePointCell2 .
+  }
+  
+  # Check that substance has NO full-scale TDB study
+  FILTER NOT EXISTS {
+    ?tdbResult a ext:TDBRemovalResult ;
+      ext:hasContaminant ?tdbContaminant ;
+      ext:hasRemovalScale ?scale .
+    ?tdbContaminant rdfs:label ?contaminantLabel .
+    ?substance rdfs:label ?substanceLabel .
+    FILTER(?contaminantLabel = ?substanceLabel)
+    ?scale rdfs:label "Full" .
+  }
+}
+```
+
+I need to reconsider the downstream logic. The definition states: "A stream flow path crosses that cell. The sample point lies in a cell crossed by that flow path or by any flow path downstream of it."
+
+So the flow path must cross the facility's cell, and the sample point must be in a cell crossed by that same flow path or any downstream flow path.
+
+Also, I need to check the substance crosswalk. The definition says "any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`". But I don't see the crosswalk in the data. Looking at the TDB examples, the contaminants are like `data:contaminant.PFDA`, `data:contaminant.PFBA`, etc. with labels like "PFDA", "PFBA".
+
+The SAWGraph substances are DSSTox IRIs like `dsstox:DTXSID3031864` with labels like "Perfluorooctanesulfonic acid" and altLabel "PFOS".
+
+I need to match these somehow. Looking at the data, it seems like the TDB contaminants might be linked to DSSTox substances somehow, or I need to match by label.
+
+Actually, looking more carefully at the extension ontology and TDB data, I see that `ext:hasContaminant` links to `ext:TDBContaminant` individuals like `data:contaminant.PFDA`. These don't seem to directly link to DSSTox substances.
+
+But the definition says "any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`". Since I don't have access to the crosswalk file, I need to assume there's some linking mechanism.
+
+Looking at the TDB data structure, I think the contaminants in TDB might be the same as or linked to the DSSTox substances. Let me check if there's a pattern...
+
+Actually, in the TDB examples, I see things like `data:contaminant.PFDA` with `rdfs:label "PFDA"`. In SAWGraph, substances have `rdfs:label` and `skos:altLabel`. 
+
+Without the crosswalk, I'll assume that the TDB contaminants are directly comparable to SAWGraph substances, possibly by matching labels or by some implicit linking.
+
+Let me revise the query to be more practical:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-r2-s2/data#>
+
+SELECT DISTINCT ?substance
+WHERE {
+  # Find surface water samples with detected PFAS
+  ?observation a coso:ContaminantObservation ;
+    coso:analyzedSample ?sample ;
+    coso:hasResult ?result ;
+    coso:ofDSSToxSubstance ?substance .
+  
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW ;
+    coso:fromSamplePoint ?samplePoint .
+  
+  ?result coso:measurementValue ?value .
+  FILTER(isNumeric(?value))
+  
+  # Find facility and flow path connection
+  ?facility fio:ofIndustry ?industry .
+  
+  # Check if industry is NAICS 322 or subcode of 322
+  BIND("322" AS ?naics322)
+  {
+    ?industry rdfs:label ?industryLabel .
+    FILTER(?industryLabel = ?naics322)
+  } UNION {
+    ?industry fio:subcodeOf+ ?parentIndustry .
+    ?parentIndustry rdfs:label ?parentLabel .
+    FILTER(?parentLabel = ?naics322)
+  }
+  
+  # Facility in S2 cell
+  ?facility kwg-ont:sfWithin ?facilityCell .
+  ?facilityCell a kwgr:s2.level13 .
+  
+  # Flow path crosses facility cell
+  ?flowPath kwg-ont:sfCrosses ?facilityCell .
+  
+  # Sample point in cell crossed by flow path or downstream
+  ?samplePoint kwg-ont:sfWithin ?samplePointCell .
+  {
+    ?samplePointCell kwg-ont:sfCrosses ?flowPath .
+  } UNION {
+    ?flowPath hyf:downstreamFlowPath+ ?downstreamPath .
+    ?samplePointCell kwg-ont:sfCrosses ?downstreamPath .
+  }
+  
+  # Check that substance has NO full-scale TDB study
+  FILTER NOT EXISTS {
+    ?tdbResult a ext:TDBRemovalResult ;
+      ext:hasContaminant ?tdbContaminant ;
+      ext:hasRemovalScale ?scale .
+    ?tdbContaminant rdfs:label ?tdbLabel .
+    ?substance rdfs:label ?sawLabel .
+    FILTER(STR(?tdbLabel) = STR(?sawLabel) || 
+           STR(?tdbLabel) IN (STR(?sawLabel), STR(?sawAltLabel)))
+    OPTIONAL { ?substance skos:altLabel ?sawAltLabel }
+    ?scale rdfs:label "Full" .
+  }
+}
+```
+
+I'm realizing the industry check needs refinement. The definition specifies NAICS code 322 or codes below it via `fio:subcodeOf` followed upwards. So I need to check if the industry is exactly 322 OR if 322 appears as an ancestor in the `fio:subcodeOf` chain.
+
+For the substance matching between TDB and SAWGraph, I don't have access to the crosswalk file, so I'll need to rely on label matching or assume some direct correspondence exists.
+
+Looking at the TDB structure, the contaminant IRIs use a data prefix while SAWGraph uses DSSTox IRIs. Without the crosswalk, I'll assume the TDB contaminants link to SAWGraph substances through some mechanism, or I should match by label.
+
+Let me reconsider the query structure. The key challenge is connecting TDB contaminants to SAWGraph substances without the crosswalk data. I'll focus on the core logic: finding surface water samples with detected PFAS downstream of paper manufacturing facilities, then filtering for substances without full-scale TDB studies.
+
+The industry check needs to handle both direct NAICS 322 codes and subcodes through the `fio:subcodeOf` relationship. For the downstream relationship, I need to follow the flow path from the facility cell to the sample point cell, accounting for multiple downstream connections.
+
+Since I don't have the substance crosswalk, I'll match TDB contaminants to SAWGraph substances by their labels, which should work for common PFAS compounds like PFOS and PFOA.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-r2-s2/data#>
+
+SELECT DISTINCT ?substance
+WHERE {
+  # Surface water sample with detected PFAS
+  ?observation a coso:ContaminantObservation ;
+    coso:analyzedSample ?sample ;
+    coso:hasResult ?result ;
+    coso:ofDSSToxSubstance ?substance .
+  
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW ;
+    coso:fromSamplePoint ?samplePoint .
+  
+  ?result coso:measurementValue ?value .
+  FILTER(isNumeric(?value))
+  
+  # Paper manufacturing facility (NAICS 322 or subcode)
+  ?facility fio:ofIndustry ?industry .
+  ?industry rdfs:label ?industryLabel .
+  FILTER(?industryLabel = "322" || 
+         EXISTS { ?industry fio:subcodeOf+ ?parent .
+                  ?parent rdfs:label "322" })
+  
+  # Facility in S2 cell
+  ?facility kwg-ont:sfWithin ?facilityCell .
+  ?facilityCell a kwgr:s2.level13 .
+  
+  # Flow path crosses facility cell
+  ?flowPath kwg-ont:sfCrosses ?facilityCell .
+  
+  # Sample point in cell crossed by flow path or downstream
+  ?samplePoint kwg-ont:sfWithin ?samplePointCell .
+  ?samplePointCell kwg-ont:sfCrosses ?flowPathOrDownstream .
+  {
+    BIND(?flowPath AS ?flowPathOrDownstream)
+  } UNION {
+    ?flowPath hyf:downstreamFlowPath+ ?downstreamPath .
+    BIND(?downstreamPath AS ?flowPathOrDownstream)
+  }
+  
+  # No full-scale TDB study for this substance
+  FILTER NOT EXISTS {
+    ?tdbResult a ext:TDBRemovalResult ;
+      ext:hasContaminant ?tdbContaminant ;
+      ext:hasRemovalScale ?scale .
+    ?tdbContaminant rdfs:label ?tdbLabel .
+    ?substance rdfs:label ?sawLabel .
+    FILTER(STR(?tdbLabel) = STR(?sawLabel))
+    ?scale rdfs:label "Full" .
+  }
+}
+```
+
+I'm realizing the substance matching might need to account for the crosswalk relationship more carefully. The TDB contaminants and SAWGraph substances likely connect through a mapping file, so I should check if there's a direct property linking them rather than relying solely on label matching.
+
+Looking at the extension ontology, I don't see an explicit crosswalk property defined. Given the data structure, I'll assume substances match when their labels align, which should work for standard PFAS compounds.
+
+I also need to verify the facility type requirement. The definition specifies "a facility whose industry is NAICS code 322 or a code below it," which means I need to check the `fio:ofIndustry` relationship and ensure the industry code is either 322 itself or a subcode of 322 through the `fio:subcodeOf` hierarchy.
+
+For the downstream relationship, I'm interpreting it as: the facility sits in an S2 cell, a flow path crosses that cell, and the sample point is in a cell crossed by that same flow path or any flow path that comes downstream from it. This means I need to follow the `hyf:downstreamFlowPath` relationship from the original flow path to find all downstream paths, then check if the sample point's cell is crossed by any of them.
+
+The query structure needs to capture this: find the facility's cell, identify flow paths crossing it, then find the sample point's cell and verify it's crossed by either the original path or any downstream path. I should use a UNION to handle both cases—the sample point cell being crossed by the original flow path, or by a downstream flow path reached through the `hyf:downstreamFlowPath+` relationship.
+
+For the industry check, I need to verify the facility's NAICS code is either "322" itself or has "322" as an ancestor through the `fio:subcodeOf` hierarchy.
+
+The TDB exclusion requires checking that no removal result exists for the substance with a "Full" scale. I'm matching substances by their labels since the crosswalk isn't explicitly defined in the ontology.
+
+Looking at the TDB data structure, the scale is stored as `data:removalScale.Full` with label "Full", and contaminants are like `data:contaminant.PFDA` with their own labels. I'll match these to SAWGraph substances by comparing their labels directly.
+
+Now I'll construct the complete query with all necessary prefixes and the full WHERE clause to filter for surface water samples with detected PFAS, paper manufacturing facilities, and exclude any with full-scale TDB removal results.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-r2-s2/data#>
+
+SELECT DISTINCT ?substance
+WHERE {
+  # Surface water sample with detected PFAS
+  ?observation a coso:ContaminantObservation ;
+    coso:analyzedSample ?sample ;
+    coso:hasResult ?result ;
+    coso:ofDSSToxSubstance ?substance .
+  
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW ;
+    coso:fromSamplePoint ?samplePoint .
+  
+  ?result coso:measurementValue ?value .
+  FILTER(isNumeric(?value))
+  
+  # Paper manufacturing facility (NAICS 322 or subcode)
+  ?facility fio:ofIndustry ?industry .
+  ?industry rdfs:label ?industryLabel .
+  FILTER(?industryLabel = "322" || 
+         EXISTS { ?industry fio:subcodeOf+ ?parent .
+                  ?parent rdfs:label "322" })
+  
+  # Facility in S2 cell
+  ?facility kwg-ont:sfWithin ?facilityCell .
+  ?facilityCell a kwgr:s2.level13 .
+  
+  # Flow path crosses facility cell
+  ?flowPath kwg-ont:sfCrosses ?facilityCell .
+  
+  # Sample point in cell crossed by flow path or downstream
+  ?samplePoint kwg-ont:sfWithin ?samplePointCell .
+  ?samplePointCell kwg-ont:sfCrosses ?flowPathOrDownstream .
+  {
+    BIND(?flowPath AS ?flowPathOrDownstream)
+  } UNION {
+    ?flowPath hyf:downstreamFlowPath+ ?downstreamPath .
+    BIND(?downstreamPath AS ?flowPathOrDownstream)
+  }
+  
+  # No full-scale TDB study for this substance
+  FILTER NOT EXISTS {
+    ?tdbResult a ext:TDBRemovalResult ;
+      ext:hasContaminant ?tdbContaminant ;
+      ext:hasRemovalScale ?scale .
+    ?tdbContaminant rdfs:label ?tdbLabel .
+    ?substance rdfs:label ?sawLabel .
+    FILTER(STR(?tdbLabel) = STR(?sawLabel))
+    ?scale rdfs:label "Full" .
+  }
+}
+```
+
+I'm concerned about the EXISTS clause inside FILTER—SPARQL 1.1 doesn't support that syntax. I should restructure this to use a proper subquery or alternative pattern.
+
+For the industry check, I can use a UNION instead to handle both the direct NAICS 322 case and the subcode relationship. This avoids the EXISTS issue entirely.
+
+I also need to verify the downstream flow path logic is correct—the UNION should capture both the original flow path and any downstream paths that cross the sample point cell.
+
+For the substance matching, I'm relying on label comparison since the crosswalk isn't explicitly defined. The TDB data shows contaminants like "PFDA" and "PFBA" with their own IRIs, so matching by label should work for identifying corresponding substances.
+
+The query structure looks solid now. I should finalize it with all the necessary prefixes and ensure the UNION properly handles both the direct and downstream flow path cases.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-r2-s2/data#>
+
+SELECT DISTINCT ?substance
+WHERE {
+  # Surface water sample with detected PFAS
+  ?observation a coso:ContaminantObservation ;
+    coso:analyzedSample ?sample ;
+    coso:hasResult ?result ;
+    coso:ofDSSToxSubstance ?substance .
+  
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW ;
+    coso:fromSamplePoint ?samplePoint .
+  
+  ?result coso:measurementValue ?value .
+  FILTER(isNumeric(?value))
+  
+  # Paper manufacturing facility (NAICS 322 or subcode)
+  ?facility fio:ofIndustry ?industry .
+  ?industry rdfs:label ?industryLabel .
+  {
+    FILTER(?industryLabel = "322")
+  } UNION {
+    ?industry fio:subcodeOf+ ?parent .
+    ?parent rdfs:label "322" .
+  }
+  
+  # Facility in S2 cell
+  ?facility kwg-ont:sfWithin ?facilityCell .
+  ?facilityCell a kwgr:s2.level13 .
+  
+  # Flow path crosses facility cell
+  ?flowPath kwg-ont:sfCrosses ?facilityCell .
+  
+  # Sample point in cell crossed by flow path or downstream
+  ?samplePoint kwg-ont:sfWithin ?samplePointCell .
+  ?samplePointCell kwg-ont:sfCrosses ?flowPathOrDownstream .
+  {
+    BIND(?flowPath AS ?flowPathOrDownstream)
+  } UNION {
+    ?flowPath hyf:downstreamFlowPath+ ?downstreamPath .
+    BIND(?downstreamPath AS ?flowPathOrDownstream)
+  }
+  
+  # No full-scale TDB study for this substance
+  FILTER NOT EXISTS {
+    ?tdbResult a ext:TDBRemovalResult ;
+      ext:hasContaminant ?tdbContaminant ;
+      ext:hasRemovalScale ?scale .
+    ?tdbContaminant rdfs:label ?tdbLabel .
+    ?substance rdfs:label ?sawLabel .
+    FILTER(STR(?tdbLabel) = STR(?sawLabel))
+    ?scale rdfs:label "Full" .
+  }
+}
+```
+
+I need to reconsider the substance matching logic. The definition states that a treatability study for a SAWGraph substance requires a TDB row where `form_of_contaminant` corresponds to that substance through `substance_crosswalk.csv`. Since I don't have access to the crosswalk file, I'm inferring that the TDB contaminants and SAWGraph substances are linked somehow—possibly through their labels or an implicit relationship in the data.
+
+Looking at the TDB structure, contaminants like `data:contaminant.PFDA` have labels such as "PFDA", while SAWGraph substances like `dsstox:DTXSID3031864` have labels like "Perfluorooctanesulfonic acid" with altLabel "PFOS". Without the crosswalk, I'll match substances by comparing their labels, which should work for common PFAS compounds.
+
+The query structure looks solid. I'm filtering for surface water samples with numeric detection values, identifying paper manufacturing facilities through NAICS code 322 or its subcodes, and ensuring the facility and sample point are connected through a flow path. The key constraint is excluding substances that have full-scale TDB studies, which I'm checking with a NOT EXISTS filter that matches contaminants by label.
+
+I should verify the industry code matching logic handles both direct NAICS 322 codes and subcodes properly. The UNION approach with the transitive property path should capture facilities where the industry is either exactly "322" or has "322" as an ancestor in the subcode hierarchy.
+
+For the substance matching, I'm relying on label comparison since the crosswalk isn't explicitly defined in the ontology. This should work for standard PFAS compounds where the TDB and SAWGraph use consistent naming conventions.
+
+The downstream flow path logic uses the transitive property path `hyf:downstreamFlowPath+` to capture all flow paths that come after the facility's cell, then checks if the sample point's cell is crossed by either the original path or any downstream path through the UNION pattern.
+
+I need to verify the property path syntax is correct—`hyf:downstreamFlowPath+` should match one or more consecutive downstream relationships, which aligns with the requirement to follow the flow path "any number of times" downstream from the facility.
+
+The query structure looks solid: it finds surface water samples with detected PFAS, identifies paper manufacturing facilities through their NAICS codes, traces the hydrological connection via S2 cells and flow paths, and filters out substances with full-scale TDB treatment studies. The DISTINCT modifier ensures each substance appears only once in the results.

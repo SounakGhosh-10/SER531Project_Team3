@@ -71,7 +71,7 @@ Label and join columns are as in round 1:
 | TDB nodes with label | Share of the nodes in `row_nodes.json` that have an `rdfs:label` or `skos:prefLabel` anywhere in the combined graph |
 | Join | Share of TDB rows whose compound has crosswalk IRIs and whose row nodes include one of those IRIs, linked by a triple to another node of the row |
 
-_Generated 2026-12-05 08:56 MST by `slm/make_results_r2.py`. Round 2 builds evaluated: 12 of 12. Round 1 builds evaluated on twelve questions: 12 of 12. Human build (`human-build-v2`) evaluated: yes._
+_Generated 2026-12-05 09:06 MST by `slm/make_results_r2.py`. Round 2 builds evaluated: 12 of 12. Round 1 builds evaluated on twelve questions: 12 of 12. Human build (`human-build-v2`) evaluated: yes._
 
 ## Reference build (ground truth)
 
