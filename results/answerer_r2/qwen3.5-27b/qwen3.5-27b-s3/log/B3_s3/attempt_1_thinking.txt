@@ -1,0 +1,439 @@
+The user wants a SPARQL query to answer the question:
+"Which PFAS detected in surface water downstream of a paper manufacturing facility have no full-scale treatability study in the TDB?"
+
+I need to break this down into steps:
+1.  **Identify PFAS detected in surface water downstream of a paper manufacturing facility.**
+    *   **PFAS detected:** Find observations where `coso:ofDSSToxSubstance` points to a substance, and the result `coso:measurementValue` is a number (detected).
+    *   **Surface water:** The sample associated with the observation must have `coso:sampleOfMaterialType me_egad:sampleMaterialType.SW`.
+    *   **Downstream of a paper manufacturing facility:**
+        *   **Paper manufacturing facility:** A facility (`fio:Facility` presumably, or similar) whose industry is NAICS 322 or a subcode.
+        *   **Facility location:** The facility is `kwg-ont:sfWithin` an S2 cell (level 13).
+        *   **Flow path:** A stream flow path (`hyf:FlowPath`?) crosses that cell (`kwg-ont:sfCrosses`).
+        *   **Sample point location:** The sample point is `kwg-ont:sfWithin` a cell that is crossed by that flow path or any flow path downstream of it (`hyf:downstreamFlowPath` followed any number of times).
+    *   **Substance:** The substance linked via `coso:ofDSSToxSubstance`.
+
+2.  **Filter for substances with no full-scale treatability study in the TDB.**
+    *   **TDB side:** Look at the TDB data loaded in the graph.
+    *   **Treatability study:** A resource of type `ext:TreatabilityStudy`.
+    *   **Full scale:** The study has `ext:atStudyScale ext:FullScale`.
+    *   **Substance link:** The study has a removal result (`ext:hasRemovalResult`) which is `ext:forSubstance` the substance in question.
+    *   **No full-scale study:** The substance does NOT have any such study row.
+
+3.  **Construct the Query:**
+    *   I need to find distinct substances (`?substance`) that satisfy the SAWGraph condition AND do not satisfy the TDB condition.
+    *   This suggests a `MINUS` or `NOT EXISTS` pattern.
+
+**Step 1: SAWGraph Pattern**
+
+*   **Facility:**
+    *   Need to find facilities. The definition says "Facility that EPA flags as PFAS-related (S3): a facility of type `frs:EPA-PFAS-Facility`".
+    *   "Industry of a facility (S3, B3): the industry linked by `fio:ofIndustry` ... an industry code under `http://w3id.org/fio/v1/naics#`. Its label is its `rdfs:label`."
+    *   "Paper manufacturing facility (B3): a facility whose industry is NAICS code 322 or a code below it (`fio:subcodeOf`, followed upwards)."
+    *   So, find a facility `?facility` where `?facility` is `frs:EPA-PFAS-Facility` (or just a facility? The definition says "Facility that EPA flags...". The question asks for "a paper manufacturing facility". Usually, in this context, we assume the facilities in the graph are the ones flagged or available. Let's look for `fio:ofIndustry` leading to NAICS 322).
+    *   Wait, the definition says "Facility that EPA flags as PFAS-related (S3): a facility of type `frs:EPA-PFAS-Facility`". The question asks for "a paper manufacturing facility". It implies we should look for facilities that are paper manufacturing. Do we restrict to EPA flagged ones? The definition for "Paper manufacturing facility (B3)" doesn't explicitly restrict to EPA flagged ones, but the context of SAWGraph usually implies the facilities available in the graph. However, looking at the SAWGraph example, there are no facilities shown. I must rely on the definitions provided.
+    *   Definition: "Paper manufacturing facility (B3): a facility whose industry is NAICS code 322 or a code below it (`fio:subcodeOf`, followed upwards)."
+    *   I will look for `?facility` that has `fio:ofIndustry ?industry`. Then traverse `fio:subcodeOf`* to reach a NAICS code starting with "322".
+    *   Wait, NAICS codes are often strings or IRIs. `naics:322`? The definition says "an industry code under `http://w3id.org/fio/v1/naics#`".
+    *   So `?industry` `rdfs:subClassOf`* `naics:322`? Or `fio:subcodeOf`? The definition says "`fio:subcodeOf`, followed upwards".
+    *   So: `?industry` `fio:subcodeOf*` `naics:322` (where `naics:322` is the IRI for NAICS code 322).
+    *   Actually, usually NAICS 322 is "Paper Manufacturing".
+    *   Let's check the prefix `naics:`.
+    *   Query part:
+        ```sparql
+        ?facility fio:ofIndustry ?industry .
+        ?industry fio:subcodeOf* naics:322 .
+        ```
+        (Note: `naics:322` might be `naics:322` or `naics:3221` etc. The definition says "NAICS code 322". I will assume the IRI is `naics:322`.)
+
+*   **Facility Location & Flow Path:**
+    *   `?facility kwg-ont:sfWithin ?cell1 .` (Level 13 S2 cell).
+    *   `?flowPath kwg-ont:sfCrosses ?cell1 .`
+    *   `?samplePoint kwg-ont:sfWithin ?cell2 .`
+    *   `?flowPath hyf:downstreamFlowPath* ?flowPath2 .` (Followed any number of times).
+    *   `?flowPath2 kwg-ont:sfCrosses ?cell2 .`
+    *   Wait, definition: "A stream flow path crosses that cell (`kwg-ont:sfCrosses`). The sample point lies in a cell crossed by that flow path or by any flow path downstream of it (`hyf:downstreamFlowPath`, followed any number of times)."
+    *   So:
+        1.  `?facility kwg-ont:sfWithin ?cellFacility .`
+        2.  `?flowPath kwg-ont:sfCrosses ?cellFacility .`
+        3.  `?flowPath hyf:downstreamFlowPath* ?flowPathSample .` (0 or more steps).
+        4.  `?flowPathSample kwg-ont:sfCrosses ?cellSample .`
+        5.  `?samplePoint kwg-ont:sfWithin ?cellSample .`
+
+*   **Sample & Observation:**
+    *   `?sample coso:fromSamplePoint ?samplePoint .`
+    *   `?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW .`
+    *   `?observation coso:analyzedSample ?sample .`
+    *   `?observation coso:hasResult ?result .`
+    *   `?result coso:measurementValue ?value .` (Must be a number, not string "non-detect").
+    *   `?observation coso:ofDSSToxSubstance ?substance .`
+
+*   **Filter on Value:**
+    *   `BOUND(?value)` is not enough, need to ensure it's a number. In SAWGraph, "non-detect" are strings. Numbers are typed `xsd:decimal` or `xsd:double`.
+    *   `isNumeric(?value)` or check type. The example shows `11.4` without explicit type in the snippet, but `coso:measurementValue 11.4`. Usually literals in RDF without type are strings, but SPARQL `xsd:decimal` is common. In the example: `coso:measurementValue 11.4 ;`. This is a plain literal in the example snippet provided in the prompt? Wait. `coso:measurementValue 11.4 ;`. In Turtle, `11.4` is a `xsd:double`.
+    *   "Detected: the result's `coso:measurementValue` is a number. The other values are the strings "non-detect" and "non-quantified"."
+    *   So `isNumeric(?value)` should work, or simply `?value` exists and is not a string. `datatype(?value)` != xsd:string.
+    *   Actually, simpler: `?value` is a number. `isNumeric(?value)` is standard SPARQL 1.1.
+
+**Step 2: TDB Pattern (Negative Constraint)**
+
+*   **TDB Study:** `?study a ext:TreatabilityStudy .`
+*   **Full Scale:** `?study ext:atStudyScale ext:FullScale .`
+*   **Removal Result:** `?study ext:hasRemovalResult ?result .`
+*   **Substance:** `?result ext:forSubstance ?substance .`
+*   **Constraint:** We want substances that do *not* have such a study.
+*   So, `MINUS { ?substance ... }` or `FILTER NOT EXISTS { ... }`.
+*   Since `?substance` is bound from the SAWGraph part, `FILTER NOT EXISTS` is appropriate.
+
+**Step 3: Combine**
+
+*   SELECT DISTINCT `?substance`
+*   WHERE {
+    *   SAWGraph Pattern (binds `?substance`)
+    *   FILTER NOT EXISTS {
+        *   TDB Pattern (binds `?substance` and checks for Full Scale)
+    }
+*   }
+
+**Refining the SAWGraph Pattern:**
+
+*   **Facility Industry:**
+    *   `?facility fio:ofIndustry ?industry .`
+    *   `?industry fio:subcodeOf* naics:322 .`
+    *   Wait, `naics:322` IRI. `naics:` is `http://w3id.org/fio/v1/naics#`. So `naics:322`.
+    *   Is `fio:subcodeOf` transitive? The definition says "`fio:subcodeOf`, followed upwards". This implies transitive closure. `fio:subcodeOf*` in SPARQL property paths.
+    *   Wait, `subcodeOf` usually goes from specific to general (e.g. 32211 subcodeOf 3221). So `?industry fio:subcodeOf* naics:322` means `?industry` is 322 or a subcode of 322. This matches "NAICS code 322 or a code below it".
+
+*   **Flow Path Logic:**
+    *   `?facility kwg-ont:sfWithin ?cellFacility .`
+    *   `?flowPath kwg-ont:sfCrosses ?cellFacility .`
+    *   `?flowPath hyf:downstreamFlowPath* ?flowPathDown .`
+    *   `?flowPathDown kwg-ont:sfCrosses ?cellSample .`
+    *   `?samplePoint kwg-ont:sfWithin ?cellSample .`
+    *   Wait, `hyf:downstreamFlowPath` direction. "The sample point lies in a cell crossed by that flow path or by any flow path downstream of it".
+    *   If `?flowPath` crosses the facility cell.
+    *   If `?flowPathDown` is downstream of `?flowPath`.
+    *   `?flowPath hyf:downstreamFlowPath ?flowPathDown`. Does `downstreamFlowPath` mean "X is downstream of Y" or "X flows to Y"?
+    *   Definition: "`hyf:downstreamFlowPath`, followed any number of times".
+    *   Usually, if A is upstream of B, then B is downstream of A.
+    *   If the definition says "flow path downstream of it", and we follow `hyf:downstreamFlowPath`, then `?flowPath hyf:downstreamFlowPath ?flowPathDown` means `?flowPathDown` is downstream of `?flowPath`.
+    *   Let's check the property name: `downstreamFlowPath`. If `A downstreamFlowPath B`, does it mean B is downstream of A?
+    *   Context: "The sample point lies in a cell crossed by that flow path or by any flow path downstream of it".
+    *   So if Facility is at Cell F, FlowPath P crosses F. Sample is at Cell S.
+    *   We need a path from P to P' such that P' crosses S.
+    *   If `P hyf:downstreamFlowPath P'`, then P' is downstream of P.
+    *   So `?flowPath hyf:downstreamFlowPath* ?flowPathSample`.
+    *   This seems correct based on the text "flow path downstream of it".
+
+*   **Sample Material Type:**
+    *   `?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW .`
+
+*   **Detected:**
+    *   `?result coso:measurementValue ?val .`
+    *   `isNumeric(?val)`
+
+*   **Substance:**
+    *   `?observation coso:ofDSSToxSubstance ?substance .`
+
+**Refining the TDB Pattern:**
+
+*   Prefix `ext:` is `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s3#`.
+*   `?study a ext:TreatabilityStudy .`
+*   `?study ext:atStudyScale ext:FullScale .`
+*   `?study ext:hasRemovalResult ?removal .`
+*   `?removal ext:forSubstance ?substance .`
+*   This pattern binds `?substance` if a full scale study exists.
+*   We use `FILTER NOT EXISTS`.
+
+**Prefixes:**
+*   Need to declare all prefixes used.
+*   `coso`, `dsstox`, `me_egad`, `me_egad_data`, `kwg-ont`, `kwgr`, `frs`, `fio`, `naics`, `hyf`, `geo`, `rdfs`, `xsd`, `ext` (from extension.ttl).
+*   The prompt provides a list of prefixes in the "Prefixes" section. I should use those.
+*   `ext` is not in the provided prefix list in the "Prefixes" section, but it is in the "Extension ontology" and "Three TDB rows". The prompt says "The extension ontology declares its own prefixes." and "Prefixes that `sawgraph_example.ttl` does not declare: ...".
+*   I need to add `PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s3#>`.
+*   Also `data:` is used in TDB rows but `ext:` is the ontology. The data uses `data:` for individuals.
+*   Wait, in the TDB rows example: `data:treatability_study.r0742 a ext:TreatabilityStudy`.
+*   I don't necessarily need `data:` prefix in the query if I don't reference specific URIs, but I might need it if I query specific resources. I am querying by type and properties.
+*   However, `ext:` is crucial for properties like `ext:atStudyScale`.
+*   I will add `PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s3#>`.
+
+**Variables:**
+*   `?substance` (DSSTox IRI).
+*   Intermediate variables for the graph traversal.
+
+**Optimization/Constraints:**
+*   The SAWGraph query part might be heavy.
+*   `fio:subcodeOf*` is a property path.
+*   `hyf:downstreamFlowPath*` is a property path.
+*   `FILTER NOT EXISTS` will run for each candidate substance.
+
+**Specific Check on "Paper Manufacturing Facility":**
+*   Definition: "a facility whose industry is NAICS code 322 or a code below it (`fio:subcodeOf`, followed upwards)."
+*   I need to ensure I find the facility correctly.
+*   `?facility fio:ofIndustry ?industry .`
+*   `?industry fio:subcodeOf* naics:322 .`
+*   Is `naics:322` the correct IRI? `naics:` is `http://w3id.org/fio/v1/naics#`. So `naics:322` -> `http://w3id.org/fio/v1/naics#322`.
+*   In the SAWGraph example, there are no facilities. I must assume the data exists as per the definition.
+
+**Specific Check on "Detected":**
+*   "Detected: the result's `coso:measurementValue` is a number."
+*   In the example: `coso:measurementValue 11.4 ;`.
+*   In SPARQL, `isNumeric(?val)` works for `xsd:decimal`, `xsd:double`, `xsd:integer`.
+*   "non-detect" are strings. `isNumeric("non-detect")` is false.
+*   So `isNumeric(?val)` is sufficient.
+
+**Specific Check on "Surface Water":**
+*   `?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW .`
+*   This is explicit in the definition.
+
+**Specific Check on "Downstream":**
+*   "The facility lies in an S2 cell (`kwg-ont:sfWithin` a level-13 cell)."
+    *   `?facility kwg-ont:sfWithin ?cellFacility .`
+    *   I don't need to check the level explicitly if the data only stores level-13 cells in that property, but the definition says "a level-13 cell". I can't easily check the level in SPARQL without knowing the IRI structure or a property. The definition says "lies in an S2 cell (`kwg-ont:sfWithin` a level-13 cell)". This might imply I should check the IRI or just assume the property links to level-13 cells. Given the example `kwg-ont:sfWithin <http://stko-kwg.geog.ucsb.edu/lod/resource/s2.level13.5526640376053497856>`, the IRI contains "level13". I can use a regex filter if needed, but usually, in these tasks, the property usage implies the constraint unless I need to distinguish between levels. The definition says "lies in an S2 cell ... A stream flow path crosses that cell". It implies the cell linking the facility is the one crossed by the flow path.
+    *   I will assume `kwg-ont:sfWithin` links to the relevant cells.
+*   "A stream flow path crosses that cell (`kwg-ont:sfCrosses`)."
+    *   `?flowPath kwg-ont:sfCrosses ?cellFacility .`
+*   "The sample point lies in a cell crossed by that flow path or by any flow path downstream of it (`hyf:downstreamFlowPath`, followed any number of times)."
+    *   `?flowPath hyf:downstreamFlowPath* ?flowPathSample .`
+    *   `?flowPathSample kwg-ont:sfCrosses ?cellSample .`
+    *   `?samplePoint kwg-ont:sfWithin ?cellSample .`
+
+**Putting it together:**
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s3#>
+
+SELECT DISTINCT ?substance
+WHERE {
+  # 1. Find PFAS detected in surface water downstream of a paper manufacturing facility
+  
+  # Facility and Industry
+  ?facility fio:ofIndustry ?industry .
+  ?industry fio:subcodeOf* naics:322 .
+  
+  # Facility Cell
+  ?facility kwg-ont:sfWithin ?cellFacility .
+  
+  # Flow Path at Facility
+  ?flowPath kwg-ont:sfCrosses ?cellFacility .
+  
+  # Flow Path downstream to Sample Cell
+  ?flowPath hyf:downstreamFlowPath* ?flowPathSample .
+  ?flowPathSample kwg-ont:sfCrosses ?cellSample .
+  
+  # Sample Point
+  ?samplePoint kwg-ont:sfWithin ?cellSample .
+  
+  # Sample
+  ?sample coso:fromSamplePoint ?samplePoint .
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW .
+  
+  # Observation and Result
+  ?observation coso:analyzedSample ?sample .
+  ?observation coso:hasResult ?result .
+  ?result coso:measurementValue ?val .
+  FILTER isNumeric(?val)
+  
+  # Substance
+  ?observation coso:ofDSSToxSubstance ?substance .
+  
+  # 2. Exclude substances with full-scale treatability study in TDB
+  FILTER NOT EXISTS {
+    ?study a ext:TreatabilityStudy .
+    ?study ext:atStudyScale ext:FullScale .
+    ?study ext:hasRemovalResult ?removal .
+    ?removal ext:forSubstance ?substance .
+  }
+}
+```
+
+**Double Check:**
+1.  **Paper Manufacturing:** `?industry fio:subcodeOf* naics:322`. This covers 322 and subcodes. Correct.
+2.  **Downstream:** `?flowPath hyf:downstreamFlowPath* ?flowPathSample`. This includes 0 steps (same flow path) and downstream paths. Correct.
+3.  **Surface Water:** `?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW`. Correct.
+4.  **Detected:** `FILTER isNumeric(?val)`. Correct.
+5.  **No Full Scale:** `FILTER NOT EXISTS` with `ext:FullScale`. Correct.
+6.  **Columns:** `SELECT DISTINCT ?substance`. Correct.
+7.  **Prefixes:** All necessary prefixes declared.
+8.  **TDB Namespace:** `ext:` is used for `TreatabilityStudy`, `atStudyScale`, `FullScale`, `hasRemovalResult`, `forSubstance`.
+    *   In the example data: `data:treatability_study.r0742 a ext:TreatabilityStudy`.
+    *   `ext:atStudyScale ext:FullScale`.
+    *   `ext:hasRemovalResult data:removal_result.r0742`.
+    *   `data:removal_result.r0742 ... ext:forSubstance <http://w3id.org/DSSTox/v1/DTXSID3031860>`.
+    *   The query uses `?substance` which comes from SAWGraph (DSSTox IRI). The TDB data links to DSSTox IRIs (e.g., `dsstox:DTXSID3031860`).
+    *   So `?removal ext:forSubstance ?substance` will match if the IRIs are the same.
+    *   SAWGraph substances are `dsstox:DTXSID...`.
+    *   TDB substances in the example are `dsstox:DTXSID...`.
+    *   This matches.
+
+One detail: `naics:322`.
+Is `naics:322` the correct IRI?
+Prefix `naics:` is `http://w3id.org/fio/v1/naics#`.
+So `naics:322` resolves to `http://w3id.org/fio/v1/naics#322`.
+In the definition: "an industry code under `http://w3id.org/fio/v1/naics#`".
+So `naics:322` is the correct local name.
+
+One detail: `kwg-ont:sfWithin`.
+In the example: `kwg-ont:sfWithin <http://stko-kwg.geog.ucsb.edu/lod/resource/s2.level13.5526640376053497856>`.
+The definition says "lies in an S2 cell (`kwg-ont:sfWithin` a level-13 cell)".
+I am using `?facility kwg-ont:sfWithin ?cellFacility`.
+I am not explicitly filtering for "level-13". However, the definition implies the relationship `kwg-ont:sfWithin` connects to level-13 cells in the context of this problem (or I should assume the data is consistent). Given the instruction "The example below shows how this part looks", and the example shows a level-13 cell, I will assume `kwg-ont:sfWithin` is sufficient.
+
+One detail: `hyf:downstreamFlowPath`.
+The definition says "`hyf:downstreamFlowPath`, followed any number of times".
+This maps to `hyf:downstreamFlowPath*`.
+
+One detail: `ext:FullScale`.
+In the extension ontology: `:FullScale rdf:type owl:NamedIndividual, :StudyScale`.
+In the data: `ext:atStudyScale ext:FullScale`.
+My query uses `ext:FullScale`. This matches.
+
+One detail: `me_egad:sampleMaterialType.SW`.
+In the example: `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`.
+So `SW` should be `me_egad:sampleMaterialType.SW`.
+The definition says: "**Surface water sample:** a sample with `coso:sampleOfMaterialType me_egad:sampleMaterialType.SW`."
+So `me_egad:sampleMaterialType.SW` is correct.
+
+One detail: `coso:measurementValue`.
+In the example: `coso:measurementValue 11.4 ;`.
+This is a numeric literal.
+The definition says: "**Detected:** the result's `coso:measurementValue` is a number."
+So `isNumeric(?val)` is correct.
+
+One detail: `coso:ofDSSToxSubstance`.
+In the example: `coso:ofDSSToxSubstance dsstox:DTXSID3031864`.
+This links to the DSSTox IRI.
+My query binds `?substance` to this.
+The TDB query checks `?removal ext:forSubstance ?substance`.
+In the TDB example: `ext:forSubstance <http://w3id.org/DSSTox/v1/DTXSID3031860>`.
+This is the same namespace `dsstox:`.
+So the IRIs should match.
+
+Final check on `FILTER NOT EXISTS`.
+It ensures that for the `?substance` found in the SAWGraph part, there is no row in TDB matching the Full Scale criteria.
+This answers "have no full-scale treatability study".
+
+One small thing: "Distinct PFAS".
+The question asks "Which PFAS...".
+I use `SELECT DISTINCT ?substance`.
+This ensures unique substances are returned.
+
+One thing about the `fio:subcodeOf*`.
+If `?industry` is `naics:322`, `subcodeOf*` matches (0 steps).
+If `?industry` is `naics:3221`, `subcodeOf` -> `naics:322`, matches (1 step).
+This correctly implements "NAICS code 322 or a code below it".
+
+One thing about `hyf:downstreamFlowPath*`.
+If `?flowPath` crosses `?cellSample` directly (0 steps), it matches.
+This implements "that flow path or by any flow path downstream of it".
+
+The query looks solid.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s3#>
+
+SELECT DISTINCT ?substance
+WHERE {
+  # Identify paper manufacturing facilities
+  ?facility fio:ofIndustry ?industry .
+  ?industry fio:subcodeOf* naics:322 .
+  
+  # Facility is in a cell
+  ?facility kwg-ont:sfWithin ?cellFacility .
+  
+  # Flow path crosses facility cell
+  ?flowPath kwg-ont:sfCrosses ?cellFacility .
+  
+  # Flow path (or downstream path) crosses sample cell
+  ?flowPath hyf:downstreamFlowPath* ?flowPathSample .
+  ?flowPathSample kwg-ont:sfCrosses ?cellSample .
+  
+  # Sample point is in sample cell
+  ?samplePoint kwg-ont:sfWithin ?cellSample .
+  
+  # Sample is surface water
+  ?sample coso:fromSamplePoint ?samplePoint .
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW .
+  
+  # Observation and Result
+  ?observation coso:analyzedSample ?sample .
+  ?observation coso:hasResult ?result .
+  ?result coso:measurementValue ?val .
+  FILTER isNumeric(?val)
+  
+  # Substance
+  ?observation coso:ofDSSToxSubstance ?substance .
+  
+  # Filter out substances with full-scale treatability study in TDB
+  FILTER NOT EXISTS {
+    ?study a ext:TreatabilityStudy .
+    ?study ext:atStudyScale ext:FullScale .
+    ?study ext:hasRemovalResult ?removal .
+    ?removal ext:forSubstance ?substance .
+  }
+}
+```
+I will verify the prefix `ext` is available. The prompt says "The extension ontology declares its own prefixes." and "Three loaded rows are shown after it."
+In the TDB rows example: `@prefix ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s3#> .`
+So `ext:` is the correct prefix.
+I included it in my query.
+
+One minor point: `kwg-ont:sfWithin` for facilities.
+The definition says: "A stream flow path crosses that cell (`kwg-ont:sfCrosses`)."
+It implies the cell `?cellFacility` is the one crossed.
+My query: `?facility kwg-ont:sfWithin ?cellFacility . ?flowPath kwg-ont:sfCrosses ?cellFacility .`
+This matches.
+
+One minor point: `kwg-ont:sfWithin` for sample points.
+The definition says: "The sample point lies in a cell crossed by that flow path...".
+My query: `?flowPathSample kwg-ont:sfCrosses ?cellSample . ?samplePoint kwg-ont:sfWithin ?cellSample .`
+This matches.
+
+I'm confident in this query.

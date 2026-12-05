@@ -1,0 +1,740 @@
+You write SPARQL queries over an RDF knowledge graph.
+
+The graph is one default graph with two parts:
+
+1. SAWGraph data for the state of Maine: PFAS sampling results, samples, sample points, towns, counties, facilities, industries, S2 cells and stream flow paths. The example below shows how this part looks.
+2. The PFAS rows of EPA's Drinking Water Treatability Database (TDB), loaded with the extension ontology given below. Three loaded rows are shown after it.
+
+## Question
+
+B1: For private drinking-water wells in Cumberland County with a PFOS result above the federal limit, which treatment processes have a full-scale study reporting at least 90% PFOS removal?
+
+## Definitions
+
+Prefixes that `sawgraph_example.ttl` does not declare: `kwgr:` is `http://stko-kwg.geog.ucsb.edu/lod/resource/`, `frs:` is `http://w3id.org/fio/v1/epa-frs#`, `fio:` is `http://w3id.org/fio/v1/fio#` and `hyf:` is `https://www.opengis.net/def/schema/hy_features/hyf/`.
+
+**SAWGraph side** (see `sawgraph_example.ttl` for how these look in the data):
+
+- **Federal limit:** EPA's maximum contaminant level for PFOS, 4.0 ng/L. Results carry their unit in `coso:measurementUnit`. Most are `unit:NanoGM-PER-L`.
+- **Private drinking-water well:** a sample point whose feature type is `me_egad:featureType.PWSW` ("PRIVATE WATER SUPPLY WELL").
+- **In Cumberland County / in Kennebec County:** the sample point is `kwg-ont:sfWithin` a town whose Data Commons geoId starts with `23005` (Cumberland) or `23011` (Kennebec). 23 is Maine's FIPS code, and 005 and 011 are the county codes.
+- **Maine groundwater sample:** a sample with `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`.
+- **Surface water sample:** a sample with `coso:sampleOfMaterialType me_egad:sampleMaterialType.SW`.
+- **Detected:** the result's `coso:measurementValue` is a number. The other values are the strings "non-detect" and "non-quantified".
+- **Distinct PFAS:** distinct substances linked from observations by `coso:ofDSSToxSubstance`. Observations with no such link are not counted.
+- **PFOS / PFOA in SAWGraph:** the substances `dsstox:DTXSID3031864` and `dsstox:DTXSID8031865`, linked from observations by `coso:ofDSSToxSubstance`.
+- **Detected most often (B4):** the five substances with the most detected results at private drinking-water wells in Maine.
+- **Well with the most distinct PFAS (B5):** the private drinking-water well with the largest number of distinct detected substances. If several wells tie, the answer covers each of them.
+- **Facility that EPA flags as PFAS-related (S3):** a facility of type `frs:EPA-PFAS-Facility` (namespace `http://w3id.org/fio/v1/epa-frs#`). It is in Kennebec County when it is `kwg-ont:sfWithin` the county `kwgr:administrativeRegion.USA.23011`.
+- **Industry of a facility (S3, B3):** the industry linked by `fio:ofIndustry` (namespace `http://w3id.org/fio/v1/fio#`), an industry code under `http://w3id.org/fio/v1/naics#`. Its label is its `rdfs:label`.
+- **Paper manufacturing facility (B3):** a facility whose industry is NAICS code 322 or a code below it (`fio:subcodeOf`, followed upwards).
+- **Downstream of a facility (B3):** the facility lies in an S2 cell (`kwg-ont:sfWithin` a level-13 cell). A stream flow path crosses that cell (`kwg-ont:sfCrosses`). The sample point lies in a cell crossed by that flow path or by any flow path downstream of it (`hyf:downstreamFlowPath`, followed any number of times).
+
+**TDB side** (see `tdb_schema.md`):
+
+- **Reported removal result:** a TDB row for that compound and process with a non-empty `removal_raw`.
+- **Full scale:** `scale` is "Full".
+- **Only bench-scale evidence (T4):** the process has at least one reported removal result for the compound, and every such row has `scale` "Bench".
+- **GenX (T4):** `form_of_contaminant` is "GenX".
+- **Groundwater (TDB):** `water` is "Ground Water".
+- **At least 90% removal:** `removal_value` is 90 or more and `removal_type` is "Percent Removal". A `>` in `removal_qualifier` means the true value is higher than `removal_value`.
+- **Median percent removal (B4):** the median of `removal_value` over the rows for that compound with process "Granular Activated Carbon", `scale` "Full" and `removal_type` "Percent Removal". Rows with no `removal_value` are left out.
+- **Study:** a TDB reference, identified by `reference_number`, with `author` and `year`.
+- **Treatability study for a SAWGraph substance:** any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`.
+- **No full-scale treatability study (B3):** the substance has no such row with `scale` "Full". A substance with no TDB rows at all also counts.
+
+## SAWGraph example (sawgraph_example.ttl)
+
+```turtle
+# Real SAWGraph triples (https://apps.okn.us/sawgraph/sparql) for one PFOS observation
+# at a private well in Maine, plus its result, sample, sample point and substance.
+# The endpoint also stores inferred super-property triples; they are kept here as served,
+# except owl:sameAs self-links, owl:Thing types, rdfs:isDefinedBy and rdfs:seeAlso.
+
+@prefix coso: <http://w3id.org/coso/v1/contaminoso#> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix dsstox: <http://w3id.org/DSSTox/v1/> .
+@prefix edam: <http://edamontology.org/> .
+@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+@prefix kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/> .
+@prefix me_egad: <http://w3id.org/sawgraph/v1/me-egad#> .
+@prefix me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix prov: <http://www.w3.org/ns/prov#> .
+@prefix qudt: <http://qudt.org/schema/qudt/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix sosa: <http://www.w3.org/ns/sosa/> .
+@prefix spatial: <http://purl.org/spatialai/spatial/spatial-full#> .
+@prefix stad: <http://purl.org/spatialai/stad/v2/core/> .
+@prefix unit: <http://qudt.org/vocab/unit/> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+me_egad_data:d.egad.observation.102942.L205648502.AAWHAAWH-WG1450158.20201216.1763231 a coso:ContaminantObservation,
+        coso:ContaminantSampleObservation,
+        me_egad:EGAD-PFAS-Observation,
+        sosa:Observation ;
+    rdfs:label "EGAD PFAS observation for sample CURTIS" ;
+    coso:analyzedSample me_egad_data:d.egad.sample.102942.L205648502.AAWH.20201216 ;
+    coso:hasAnyFeatureOfInterest me_egad_data:d.egad.sample.102942.L205648502.AAWH.20201216,
+        me_egad_data:d.egad.samplePoint.102942,
+        me_egad_data:d.egad.sampledFeature.102942 ;
+    coso:hasFeatureOfInterest me_egad_data:d.egad.sampledFeature.102942 ;
+    coso:hasResult me_egad_data:d.egad.result.102942.L205648502.AAWHAAWH-WG1450158.20201216.1763231 ;
+    coso:observationAnnotation me_egad:resultType.TRG ;
+    coso:observedAtPoint me_egad_data:d.egad.samplePoint.102942 ;
+    coso:observedAtSamplePoint me_egad_data:d.egad.samplePoint.102942 ;
+    coso:observedProperty coso:SingleContaminantConcentrationQuantityKind ;
+    coso:observedTime "2020-12-16T10:55:00"^^xsd:dateTime ;
+    coso:ofDSSToxSubstance dsstox:DTXSID3031864 ;
+    coso:ofDatasetSubstance me_egad:parameter.PFOS_A ;
+    coso:ofSubstance dsstox:DTXSID3031864,
+        me_egad:parameter.PFOS_A ;
+    coso:usedAnalysisMethod me_egad:testMethod.E537M ;
+    me_egad:resultType me_egad:resultType.TRG ;
+    prov:wasAttributedTo me_egad:organization.lab.AAWH ;
+    sosa:hasResult me_egad_data:d.egad.result.102942.L205648502.AAWHAAWH-WG1450158.20201216.1763231 ;
+    sosa:observedProperty coso:SingleContaminantConcentrationQuantityKind ;
+    sosa:resultTime "2021-01-03T13:24:00"^^xsd:dateTime ;
+    sosa:usedProcedure me_egad:testMethod.E537M .
+
+dsstox:DTXSID3031864 a dsstox:ChemicalEntity,
+        dsstox:PFAS,
+        coso:Substance,
+        <http://w3id.org/pfas/v1/PFAAs>,
+        <http://w3id.org/pfas/v1/PFSA>,
+        <http://w3id.org/pfas/v1/PerFAs>,
+        owl:NamedIndividual ;
+    rdfs:label "Perfluorooctanesulfonic acid" ;
+    edam:data_1172 "74483" ;
+    edam:data_2639 "74483" ;
+    dcterms:identifier "3031864",
+        "74483" ;
+    dsstox:PhyschemProperty -3.43,
+        -3.272,
+        -1.64,
+        -1.53,
+        1.8e-11,
+        2.48e-06,
+        0.000817049,
+        4.74771,
+        5.60926,
+        185.167,
+        218.522 ;
+    dsstox:ToxicologicalProperty -3.43,
+        -3.272,
+        -1.64,
+        -1.53,
+        1.8e-11,
+        2.48e-06,
+        0.000817049,
+        4.74771,
+        5.60926,
+        185.167,
+        218.522 ;
+    dsstox:atmosphericHydroxylationRate 2.01e-15 ;
+    dsstox:bioconcentrationFactor 5.90952 ;
+    dsstox:biodegradationHalfLife 4.92469 ;
+    dsstox:boilingPoint 218.522 ;
+    dsstox:environmentalFateAndTransportData 0,
+        2.01e-15,
+        2.66175,
+        4.92469,
+        5.90952,
+        354.431 ;
+    dsstox:environmentalFateData 2.01e-15,
+        4.92469,
+        5.90952 ;
+    dsstox:fishBiotransformationHalfLifeKm 2.66175 ;
+    dsstox:hasAverageMass 500.13 ;
+    dsstox:hasCASRN "1763-23-1" ;
+    dsstox:hasCarbonChainLength 8 ;
+    dsstox:hasDTXSID "3031864" ;
+    dsstox:hasFunctionalGroup "Sulfonic acid (-SO_H)" ;
+    dsstox:hasInChIKey "YFSUTJLHUFNCNZ-UHFFFAOYSA-N" ;
+    dsstox:hasNumberOfC-Cbonds 7 ;
+    dsstox:hasNumberOfC-Fbonds 17 ;
+    dsstox:hasNumberOfCarbonAtoms 8 ;
+    dsstox:hasSMILES "OS(=O)(=O)C(F)(F)C(F)(F)C(F)(F)C(F)(F)C(F)(F)C(F)(F)C(F)(F)C(F)(F)F" ;
+    dsstox:henrysLawConstant 1.8e-11 ;
+    dsstox:logD5_5 -1.53 ;
+    dsstox:logD7_4 -3.43 ;
+    dsstox:logKoa 4.74771 ;
+    dsstox:logP 5.60926 ;
+    dsstox:meltingPoint 185.167 ;
+    dsstox:pKaAcidic -1.64 ;
+    dsstox:pKaBasic -3.272 ;
+    dsstox:readyBiodegradability 0 ;
+    dsstox:soilAdsorptionCoefficientKoc 354.431 ;
+    dsstox:vaporPressure 2.48e-06 ;
+    dsstox:waterSolubility 0.000817049 ;
+    skos:altLabel "PFOS" .
+
+me_egad_data:d.egad.result.102942.L205648502.AAWHAAWH-WG1450158.20201216.1763231 a stad:Datapoint,
+        stad:Quantity,
+        stad:SingleData,
+        qudt:Concept,
+        qudt:Quantifiable,
+        qudt:Quantity,
+        coso:ContaminantMeasurement,
+        coso:ContaminantRelativeMeasurement,
+        coso:SingleContaminantMeasurement,
+        me_egad:EGAD-SinglePFAS-Concentration,
+        sosa:Result ;
+    rdfs:label "EGAD PFAS PFOS_A measurements for sample CURTIS" ;
+    stad:hasQualityKind coso:SingleContaminantConcentrationQuantityKind ;
+    qudt:hasQuantityKind coso:SingleContaminantConcentrationQuantityKind ;
+    qudt:quantityValue me_egad_data:d.egad.quantityValue.102942.L205648502.AAWHAAWH-WG1450158.20201216.1763231 ;
+    coso:hasResultQualifier me_egad:concentrationQualifier.J,
+        me_egad_data:mdl.0.458.NanoGM-PER-L,
+        me_egad_data:rl.1.82.NanoGM-PER-L ;
+    coso:measurementUnit unit:NanoGM-PER-L ;
+    coso:measurementValue 11.4 ;
+    coso:resultAnnotation me_egad:concentrationQualifier.J,
+        me_egad_data:mdl.0.458.NanoGM-PER-L,
+        me_egad_data:rl.1.82.NanoGM-PER-L,
+        me_egad_data:validationLevel.DEP ;
+    me_egad:methodDetectionLimit me_egad_data:mdl.0.458.NanoGM-PER-L ;
+    me_egad:reportingLimit me_egad_data:rl.1.82.NanoGM-PER-L ;
+    me_egad:validationLevel me_egad_data:validationLevel.DEP ;
+    me_egad:validationQualifier me_egad:concentrationQualifier.J .
+
+me_egad_data:d.egad.sample.102942.L205648502.AAWH.20201216 a coso:GroundWaterSample,
+        coso:MaterialSample,
+        coso:RawWaterSample,
+        coso:WaterSample,
+        coso:WaterSampleBySource,
+        coso:WaterSampleByTreatment,
+        me_egad:DefEGADGroundWaterSample,
+        me_egad:DefEGADRawWaterSample,
+        me_egad:EGAD-Sample,
+        sosa:FeatureOfInterest,
+        sosa:Sample ;
+    rdfs:label "EGAD sample CURTIS" ;
+    dcterms:identifier "CURTIS" ;
+    coso:fromSamplePoint me_egad_data:d.egad.samplePoint.102942 ;
+    coso:isSampleOf me_egad_data:d.egad.sampledFeature.102942 ;
+    coso:sampleAnnotation me_egad:sampleLocation.BE,
+        me_egad:samplingMethod.PST,
+        me_egad:treatmentStatus.N ;
+    coso:sampleFeatureType me_egad:featureType.PWSW ;
+    coso:sampleOfMaterialType me_egad:sampleMaterialType.GW ;
+    me_egad:sampleCollectionLocation me_egad:sampleLocation.BE ;
+    me_egad:sampleCollectionMethod me_egad:samplingMethod.PST ;
+    me_egad:sampleTreatmentStatus me_egad:treatmentStatus.N ;
+    prov:wasAttributedTo me_egad_data:RANSOMCONSULTING ;
+    sosa:isSampleOf me_egad_data:d.egad.sampledFeature.102942 .
+
+me_egad_data:d.egad.samplePoint.102942 a coso:Point,
+        coso:SamplePoint,
+        me_egad:EGAD-SamplePoint,
+        geo:Feature,
+        geo:SpatialObject,
+        sosa:FeatureOfInterest ;
+    rdfs:label "EGAD sample point 102942" ;
+    dcterms:identifier "102942" ;
+    spatial:connectedTo <http://stko-kwg.geog.ucsb.edu/lod/resource/s2.level13.5526640376053497856>,
+        <https://datacommons.org/browser/geoId/2300528240> ;
+    kwg-ont:sfWithin <http://stko-kwg.geog.ucsb.edu/lod/resource/s2.level13.5526640376053497856>,
+        <https://datacommons.org/browser/geoId/2300528240> ;
+    coso:ofFeatureType me_egad:featureType.PWSW ;
+    coso:pointFromFeature me_egad_data:d.egad.sampledFeature.102942 ;
+    me_egad:associatedSite me_egad_data:d.egad.site.28743 ;
+    me_egad:samplePointNumber "102942" ;
+    me_egad:samplePointType me_egad:featureType.PWSW ;
+    me_egad:samplePointWebName "DW-4" ;
+    geo:hasDefaultGeometry me_egad_data:d.egad.samplePoint.geometry.102942 ;
+    geo:hasGeometry me_egad_data:d.egad.samplePoint.geometry.102942 ;
+    skos:altLabel "DW-4" .
+```
+
+## Prefixes
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+```
+
+The extension ontology declares its own prefixes.
+
+## Answer columns
+
+Your query must return exactly these columns, with these variable names:
+
+- `?processName`: the name of the treatment process
+
+## Your task
+
+Write one SPARQL 1.1 SELECT query that answers the question over this graph and returns exactly the answer columns. Declare every prefix the query uses. Give the query in one fenced block that starts with ```sparql. The query is run as it is, and only the last ```sparql block of your answer is used.
+
+## Extension ontology (extension.ttl)
+
+```turtle
+@prefix ext: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+@prefix coso: <http://w3id.org/coso/v1/contaminoso#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+
+#################################################################
+#    Ontology declaration
+#################################################################
+
+<http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1> rdf:type owl:Ontology ;
+                                              dcterms:title "SAWGraph TDB Extension" ;
+                                              dcterms:description "Extension of ContaminOSO to model EPA TDB PFAS rows" ;
+                                              dcterms:created "2026-04-20"^^xsd:date ;
+                                              rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+#################################################################
+#    Classes
+#################################################################
+
+ext:TreatmentProcess rdf:type owl:Class ;
+    rdfs:label "Treatment Process" ;
+    rdfs:comment "A treatment process studied in the EPA TDB" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:RemovalResult rdf:type owl:Class ;
+    rdfs:label "Removal Result" ;
+    rdfs:comment "A removal result from a TDB study" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:Study rdf:type owl:Class ;
+    rdfs:label "Study" ;
+    rdfs:comment "A TDB study reference" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:Scale rdf:type owl:Class ;
+    rdfs:label "Scale" ;
+    rdfs:comment "The scale of a TDB study" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:WaterType rdf:type owl:Class ;
+    rdfs:label "Water Type" ;
+    rdfs:comment "The type of water treated in a TDB study" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:Substance rdf:type owl:Class ;
+    rdfs:label "Substance" ;
+    rdfs:comment "A PFAS substance as identified in the TDB" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+#################################################################
+#    Datatype Properties
+#################################################################
+
+ext:removalRaw rdf:type owl:DatatypeProperty ;
+    rdfs:label "Removal Raw" ;
+    rdfs:comment "Removal exactly as the TDB shows it" ;
+    rdfs:range xsd:string ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:removalQualifier rdf:type owl:DatatypeProperty ;
+    rdfs:label "Removal Qualifier" ;
+    rdfs:comment "Greater than or less than qualifier" ;
+    rdfs:range xsd:string ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:removalValue rdf:type owl:DatatypeProperty ;
+    rdfs:label "Removal Value" ;
+    rdfs:comment "The numeric value in removal_raw" ;
+    rdfs:range xsd:decimal ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:removalType rdf:type owl:DatatypeProperty ;
+    rdfs:label "Removal Type" ;
+    rdfs:comment "What removal_value measures" ;
+    rdfs:range xsd:string ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:scale rdf:type owl:DatatypeProperty ;
+    rdfs:label "Scale" ;
+    rdfs:comment "Scale of the study" ;
+    rdfs:range xsd:string ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:water rdf:type owl:DatatypeProperty ;
+    rdfs:label "Water Type" ;
+    rdfs:comment "Type of water treated" ;
+    rdfs:range xsd:string ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:referenceNumber rdf:type owl:DatatypeProperty ;
+    rdfs:label "Reference Number" ;
+    rdfs:comment "TDB identifier of the study" ;
+    rdfs:range xsd:string ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:author rdf:type owl:DatatypeProperty ;
+    rdfs:label "Author" ;
+    rdfs:comment "Authors of the study" ;
+    rdfs:range xsd:string ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:year rdf:type owl:DatatypeProperty ;
+    rdfs:label "Year" ;
+    rdfs:comment "Publication year" ;
+    rdfs:range xsd:gYear ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:formOfContaminant rdf:type owl:DatatypeProperty ;
+    rdfs:label "Form of Contaminant" ;
+    rdfs:comment "The PFAS compound as written in the TDB" ;
+    rdfs:range xsd:string ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+#################################################################
+#    Object Properties
+#################################################################
+
+ext:treatmentProcess rdf:type owl:ObjectProperty ;
+    rdfs:label "Treatment Process" ;
+    rdfs:comment "Links to the treatment process" ;
+    rdfs:range ext:TreatmentProcess ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:removalResult rdf:type owl:ObjectProperty ;
+    rdfs:label "Removal Result" ;
+    rdfs:comment "Links to the removal result" ;
+    rdfs:range ext:RemovalResult ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:study rdf:type owl:ObjectProperty ;
+    rdfs:label "Study" ;
+    rdfs:comment "Links to the study" ;
+    rdfs:range ext:Study ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:scale rdf:type owl:ObjectProperty ;
+    rdfs:label "Scale" ;
+    rdfs:comment "Links to the scale" ;
+    rdfs:range ext:Scale ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:water rdf:type owl:ObjectProperty ;
+    rdfs:label "Water Type" ;
+    rdfs:comment "Links to the water type" ;
+    rdfs:range ext:WaterType ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:formOfContaminant rdf:type owl:ObjectProperty ;
+    rdfs:label "Form of Contaminant" ;
+    rdfs:comment "Links to the substance" ;
+    rdfs:range ext:Substance ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+#################################################################
+#    Individuals - Scale
+#################################################################
+
+ext:Bench rdf:type ext:Scale ;
+    skos:prefLabel "Bench" ;
+    skos:definition "Bench scale study" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:Full rdf:type ext:Scale ;
+    skos:prefLabel "Full" ;
+    skos:definition "Full scale study" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:Pilot rdf:type ext:Scale ;
+    skos:prefLabel "Pilot" ;
+    skos:definition "Pilot scale study" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:Other rdf:type ext:Scale ;
+    skos:prefLabel "Other: Described in the Comments Field" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+#################################################################
+#    Individuals - Water Type
+#################################################################
+
+ext:GroundWater rdf:type ext:WaterType ;
+    skos:prefLabel "Ground Water" ;
+    skos:definition "Ground water" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:LabWater rdf:type ext:WaterType ;
+    skos:prefLabel "Lab Water" ;
+    skos:definition "Lab water" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:SurfaceWater rdf:type ext:WaterType ;
+    skos:prefLabel "Surface Water" ;
+    skos:definition "Surface water" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:GroundWaterUnderInfluence rdf:type ext:WaterType ;
+    skos:prefLabel "Ground Water under the influence of a Surface Water" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:ModifiedWater rdf:type ext:WaterType ;
+    skos:prefLabel "Modified Water: Described in the Comments Field" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:OtherWater rdf:type ext:WaterType ;
+    skos:prefLabel "Other: Described in the Comments Field" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+#################################################################
+#    Individuals - Substance (from crosswalk)
+#################################################################
+
+ext:PFOS rdf:type ext:Substance ;
+    skos:prefLabel "PFOS" ;
+    skos:note "Perfluorooctanesulfonic acid" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:PFOA rdf:type ext:Substance ;
+    skos:prefLabel "PFOA" ;
+    skos:note "Perfluorooctanoic acid" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:GenX rdf:type ext:Substance ;
+    skos:prefLabel "GenX" ;
+    skos:note "Perfluoro-2-methyl-3-oxahexanoic acid" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:FtS_6_2 rdf:type ext:Substance ;
+    skos:prefLabel "FtS 6:2" ;
+    skos:note "6:2 Fluorotelomer sulfonic acid" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:PFBA rdf:type ext:Substance ;
+    skos:prefLabel "PFBA" ;
+    skos:note "Perfluorobutanoic acid" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:PFHxA rdf:type ext:Substance ;
+    skos:prefLabel "PFHxA" ;
+    skos:note "Perfluorohexanoic acid" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:PFBS rdf:type ext:Substance ;
+    skos:prefLabel "PFBS" ;
+    skos:note "Perfluorobutyl sulfonate" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:PFDA rdf:type ext:Substance ;
+    skos:prefLabel "PFDA" ;
+    skos:note "Perfluorodecanoic acid" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:PFDoA rdf:type ext:Substance ;
+    skos:prefLabel "PFDoA" ;
+    skos:note "Perfluorododecanoic acid" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:PFHpA rdf:type ext:Substance ;
+    skos:prefLabel "PFHpA" ;
+    skos:note "Perfluoroheptanoic acid" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:PFHxS rdf:type ext:Substance ;
+    skos:prefLabel "PFHxS" ;
+    skos:note "Perfluorohexyl sulfonate" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:PFHxSA rdf:type ext:Substance ;
+    skos:prefLabel "PFHxSA" ;
+    skos:note "Perfluorohexanesulfonamide" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:PFPeA rdf:type ext:Substance ;
+    skos:prefLabel "PFPeA" ;
+    skos:note "Perfluoropentanoic acid" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:PFPeS rdf:type ext:Substance ;
+    skos:prefLabel "PFPeS" ;
+    skos:note "Perfluoroethane sulfonate" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:PFPrA rdf:type ext:Substance ;
+    skos:prefLabel "PFPrA" ;
+    skos:note "Perfluoropropanoic acid" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:PFPrS rdf:type ext:Substance ;
+    skos:prefLabel "PFPrS" ;
+    skos:note "Perfluoropropane sulfonate" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:PFUnA rdf:type ext:Substance ;
+    skos:prefLabel "PFUnA" ;
+    skos:note "Perfluoroundecanoic acid" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+
+ext:PFBSA rdf:type ext:Substance ;
+    skos:prefLabel "PFBSA" ;
+    skos:note "Perfluorobutylsulfonamide" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+```
+
+## Three TDB rows as loaded (from tdb_data.ttl)
+
+These are all the triples the graph holds for three of the TDB rows. Every other row is loaded the same way.
+
+```turtle
+# --- TDB row 1 of 3 ---
+# 120 more triples of <http://w3id.org/DSSTox/v1/DTXSID3031860> are left out here: they link it to other rows.
+# 120 more triples of <http://w3id.org/DSSTox/v1/DTXSID40892481> are left out here: they link it to other rows.
+@prefix data: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1/data#> .
+@prefix ext: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+<http://w3id.org/DSSTox/v1/DTXSID3031860> a ext:Substance ;
+    rdfs:label "PFDA" ;
+    ext:formOfContaminant "PFDA"^^xsd:string ;
+    ext:removalResult data:removalResult.r0742 .
+
+<http://w3id.org/DSSTox/v1/DTXSID40892481> a ext:Substance ;
+    rdfs:label "PFDA" ;
+    ext:formOfContaminant "PFDA"^^xsd:string ;
+    ext:removalResult data:removalResult.r0742 .
+
+data:scale.Full a ext:Scale ;
+    rdfs:label "Full" .
+
+data:study.r0742 a ext:Study ;
+    rdfs:label "2441" ;
+    ext:author "Dickenson, Eric R.V. and Christopher Higgins"^^xsd:string ;
+    ext:removalResult data:removalResult.r0742 ;
+    ext:year "2016"^^xsd:gYear .
+
+data:treatmentProcess.Aeration_and_Air_Stripping a ext:TreatmentProcess ;
+    rdfs:label "Aeration and Air Stripping" .
+
+data:water.Surface_Water a ext:WaterType ;
+    rdfs:label "Surface Water" .
+
+data:removalResult.r0742 a ext:RemovalResult ;
+    rdfs:label "r0742" ;
+    ext:formOfContaminant <http://w3id.org/DSSTox/v1/DTXSID3031860>,
+        <http://w3id.org/DSSTox/v1/DTXSID40892481> ;
+    ext:removalQualifier "<"^^xsd:string ;
+    ext:removalRaw "<-33#"^^xsd:string ;
+    ext:removalType "Percent Removal"^^xsd:string ;
+    ext:removalValue -33.0 ;
+    ext:scale data:scale.Full ;
+    ext:study data:study.r0742 ;
+    ext:treatmentProcess data:treatmentProcess.Aeration_and_Air_Stripping ;
+    ext:water data:water.Surface_Water .
+
+# --- TDB row 2 of 3 ---
+# 231 more triples of <http://w3id.org/DSSTox/v1/DTXSID4059916> are left out here: they link it to other rows.
+# 231 more triples of <http://w3id.org/DSSTox/v1/DTXSID80892480> are left out here: they link it to other rows.
+@prefix data: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1/data#> .
+@prefix ext: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+<http://w3id.org/DSSTox/v1/DTXSID4059916> a ext:Substance ;
+    rdfs:label "PFBA" ;
+    ext:formOfContaminant "PFBA"^^xsd:string ;
+    ext:removalResult data:removalResult.r0001 .
+
+<http://w3id.org/DSSTox/v1/DTXSID80892480> a ext:Substance ;
+    rdfs:label "PFBA" ;
+    ext:formOfContaminant "PFBA"^^xsd:string ;
+    ext:removalResult data:removalResult.r0001 .
+
+data:scale.Bench a ext:Scale ;
+    rdfs:label "Bench" .
+
+data:study.r0001 a ext:Study ;
+    rdfs:label "2535" ;
+    ext:author "Liu, C."^^xsd:string ;
+    ext:removalResult data:removalResult.r0001 ;
+    ext:year "2017"^^xsd:gYear .
+
+data:treatmentProcess.Adsorptive_Media a ext:TreatmentProcess ;
+    rdfs:label "Adsorptive Media" .
+
+data:water.Modified_Water_Described_in_the_Comments_Field a ext:WaterType ;
+    rdfs:label "Modified Water: Described in the Comments Field" .
+
+data:removalResult.r0001 a ext:RemovalResult ;
+    rdfs:label "r0001" ;
+    ext:formOfContaminant <http://w3id.org/DSSTox/v1/DTXSID4059916>,
+        <http://w3id.org/DSSTox/v1/DTXSID80892480> ;
+    ext:removalRaw "1.71"^^xsd:string ;
+    ext:removalType "Percent Removal"^^xsd:string ;
+    ext:removalValue 1.71 ;
+    ext:scale data:scale.Bench ;
+    ext:study data:study.r0001 ;
+    ext:treatmentProcess data:treatmentProcess.Adsorptive_Media ;
+    ext:water data:water.Modified_Water_Described_in_the_Comments_Field .
+
+# --- TDB row 3 of 3 ---
+@prefix data: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1/data#> .
+@prefix ext: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s1#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+data:scale.Pilot a ext:Scale ;
+    rdfs:label "Pilot" .
+
+data:study.r1647 a ext:Study ;
+    rdfs:label "2574" ;
+    ext:author "Liu, C., Werner, D., Bellona, C."^^xsd:string ;
+    ext:removalResult data:removalResult.r1647 ;
+    ext:year "2019"^^xsd:gYear .
+
+data:substance.PFPrS a ext:Substance ;
+    rdfs:label "PFPrS" ;
+    ext:formOfContaminant "PFPrS"^^xsd:string ;
+    ext:removalResult data:removalResult.r1647,
+        data:removalResult.r1648,
+        data:removalResult.r1649,
+        data:removalResult.r1650,
+        data:removalResult.r2242,
+        data:removalResult.r3166,
+        data:removalResult.r3184,
+        data:removalResult.r3194 .
+
+data:treatmentProcess.Granular_Activated_Carbon a ext:TreatmentProcess ;
+    rdfs:label "Granular Activated Carbon" .
+
+data:water.Ground_Water a ext:WaterType ;
+    rdfs:label "Ground Water" .
+
+data:removalResult.r1647 a ext:RemovalResult ;
+    rdfs:label "r1647" ;
+    ext:formOfContaminant data:substance.PFPrS ;
+    ext:removalRaw "90#"^^xsd:string ;
+    ext:removalType "Percent Removal"^^xsd:string ;
+    ext:removalValue 90.0 ;
+    ext:scale data:scale.Pilot ;
+    ext:study data:study.r1647 ;
+    ext:treatmentProcess data:treatmentProcess.Granular_Activated_Carbon ;
+    ext:water data:water.Ground_Water .
+```

@@ -22,7 +22,7 @@ This file reports numbers only and draws no conclusions about the research quest
 - **B5 has an empty answer.** Any run without a usable answer therefore matches it. B5 is kept out of every total and shown with its execution status.
 - **A never-loaded build has no graph**, so none of the three methods can be applied to it.
 
-_Generated 2026-12-05 09:38 MST by `slm/make_comparison.py`. Method A: 15 of 15 builds. Method B: 15 of 15 builds run. Method C: Gemma 4 31B 576 of 576 runs scored (576 made); Qwen3.5-27B 270 of 576 runs scored (374 made). Second runs of queries that hit the time limit still to be made: 8 in B, 24 in C._
+_Generated 2026-12-05 10:57 MST by `slm/make_comparison.py`. Method A: 15 of 15 builds. Method B: 15 of 15 builds run. Method C: Gemma 4 31B 576 of 576 runs scored (576 made); Qwen3.5-27B 270 of 576 runs scored (538 made). Second runs of queries that hit the time limit still to be made: 0 in B, 24 in C._
 
 > **Not complete yet.** Some runs were still being made or scored when this file was generated; the line above says how many. Cells show what is there: `pending` and `–` mean not run yet, and a count like 1/2 has two seeds scored so far. Regenerate with `python slm/make_comparison.py` once the jobs listed in `PROGRESS.md` have finished.
 
@@ -140,14 +140,14 @@ S1, S2 and S3 ask about SAWGraph only. Their gold queries use no TDB term, so th
 | Builder | Question | Node: first run → second run | Second run | Seconds | Rows returned | Exact match in the second run | F1 in the second run | Counts (within 900 s) |
 |---|---|---|---|---:|---:|---:|---:|---:|
 | 27b-r2-s1 | B3 | sc100 → scc003 | ok | 222.64 | 11 | 1 | 1 | yes § |
-| 27b-s1 | T4 | – | not finished yet | – | – | – | – | – |
-| 27b-s1 | B2 | – | not finished yet | – | – | – | – | – |
-| 27b-s2 | T4 | – | not finished yet | – | – | – | – | – |
-| 27b-s2 | B2 | – | not finished yet | – | – | – | – | – |
-| 27b-s3 | B2 | – | not finished yet | – | – | – | – | – |
-| 27b-s3 | B5 | – | not finished yet | – | – | – | – | – |
-| 9b-s3 | B2 | – | not finished yet | – | – | – | – | – |
-| 9b-s3 | B5 | – | not finished yet | – | – | – | – | – |
+| 27b-s1 | T4 | sc015 → scg028 | timeout | 7200 | – | 0 | 0 | no, stays `t/o` |
+| 27b-s1 | B2 | sc015 → scg028 | timeout | 7200 | – | 0 | 0 | no, stays `t/o` |
+| 27b-s2 | T4 | scg028 → scc057 | timeout | 7200 | – | 0 | 0 | no, stays `t/o` |
+| 27b-s2 | B2 | scg028 → scc057 | timeout | 7200 | – | 0 | 0 | no, stays `t/o` |
+| 27b-s3 | B2 | scc050 → sc004 | timeout | 7200 | – | 0 | 0 | no, stays `t/o` |
+| 27b-s3 | B5 | scc050 → sc004 | ok | 3422.11 | 0 | 1 | 1 | no, stays `t/o` |
+| 9b-s3 | B2 | scc058 → sc004 | timeout | 7200 | – | 0 | 0 | no, stays `t/o` |
+| 9b-s3 | B5 | scc058 → sc004 | ok | 3447.1 | 0 | 1 | 1 | no, stays `t/o` |
 
 What each build is missing, as reported by the rewriting script:
 
@@ -340,7 +340,7 @@ The human build's answer to B5 is empty, so a run scores 1 when its query return
 | Answerer | Runs made (of expected) | Final query parses | Used 1 attempt | 2 attempts | 3 attempts | Runs executed and scored | Executed ok | Hit the 900 s limit in the first run | of these: finished in the second run § | of these: hit the limit again | of these: second run not made yet | Error | No query | Columns not usable | Median output tokens per run |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Gemma 4 31B | 576/576 | 490 | 462 | 23 | 91 | 576 | 461 | 30 | 1 | 6 | 23 | 0 | 86 | 0 | 3574 |
-| Qwen3.5-27B | 374/576 | 323 | 268 | 38 | 68 | 270 | 226 | 12 | 0 | 11 | 1 | 0 | 32 | 0 | 8838 |
+| Qwen3.5-27B | 538/576 | 470 | 381 | 66 | 91 | 270 | 226 | 12 | 0 | 11 | 1 | 0 | 32 | 0 | 9023 |
 
 "Executed ok" includes the runs that finished in their second run. A run that hit the limit twice counts as no answer.
 

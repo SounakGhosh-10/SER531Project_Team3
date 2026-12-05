@@ -1,0 +1,742 @@
+Thinking Process:
+
+1.  **Analyze the Request:**
+    *   **Task:** Write a SPARQL 1.1 SELECT query.
+    *   **Question:** B1: For private drinking-water wells in Cumberland County with a PFOS result above the federal limit, which treatment processes have a full-scale study reporting at least 90% PFOS removal?
+    *   **Graph:** One default graph containing SAWGraph data (Maine PFAS) and EPA TDB data (PFAS treatability).
+    *   **Output:** Exactly one column `?processName`.
+    *   **Format:** One fenced block starting with ```sparql.
+    *   **Constraints:** Use provided prefixes and ontology definitions. Handle SAWGraph side (wells, county, PFOS, limit) and TDB side (process, scale, removal, substance).
+
+2.  **Deconstruct the Question:**
+    *   **Condition 1 (SAWGraph):** Private drinking-water wells in Cumberland County.
+        *   Private well: `coso:sampleFeatureType me_egad:featureType.PWSW` (or `coso:ofFeatureType`).
+        *   Cumberland County: `kwg-ont:sfWithin` a town whose Data Commons geoId starts with `23005`.
+        *   PFOS result above federal limit:
+            *   Substance: `dsstox:DTXSID3031864` (PFOS).
+            *   Limit: 4.0 ng/L.
+            *   Unit: `unit:NanoGM-PER-L`.
+            *   Value: `coso:measurementValue` > 4.0.
+            *   Detected: Value is a number (not "non-detect").
+    *   **Condition 2 (TDB):** Treatment processes with a full-scale study reporting at least 90% PFOS removal.
+        *   Substance: PFOS (`dsstox:DTXSID3031864`).
+        *   Scale: "Full" (`ext:scaleValue "Full"` or `ext:hasScale ext:FullScale`).
+        *   Removal: At least 90% (`ext:removalValue >= 90` AND `ext:removalTypeValue "Percent Removal"`).
+        *   Process: `ext:processName`.
+    *   **Join:** The question asks "For private drinking-water wells... which treatment processes...". This implies finding processes that meet the TDB criteria *given* the context of the wells found in SAWGraph. However, logically, the TDB data is independent of the specific wells. The question structure "For X, which Y..." usually implies filtering X first, then finding Y associated with the contaminant found in X.
+    *   **Interpretation:** Find processes that satisfy the TDB criteria for PFOS. The SAWGraph part confirms PFOS is present in Cumberland County private wells above the limit. If no such wells exist, the answer might be empty, but usually, in these tasks, we assume the SAWGraph condition filters the *context* (i.e., we are interested in PFOS because it's found there), and the TDB query retrieves the processes for that specific contaminant (PFOS).
+    *   **Refinement:** Actually, looking at the phrasing "For private drinking-water wells... which treatment processes...", it suggests we need to identify the contaminant (PFOS) based on the SAWGraph criteria, and then query the TDB for processes effective against *that* contaminant.
+    *   **Step 1:** Verify PFOS exists in Cumberland County private wells above limit. (Actually, I don't need to return the wells, just the processes).
+    *   **Step 2:** Query TDB for processes treating PFOS with Full Scale >= 90% removal.
+    *   **Connection:** The link between SAWGraph and TDB is the substance (PFOS). SAWGraph identifies PFOS as the contaminant of interest. TDB provides the treatment processes for PFOS.
+    *   **Wait, is it a join?** "For private drinking-water wells... which treatment processes..."
+        *   If I find *any* well meeting the SAWGraph criteria, I then look for TDB processes for PFOS.
+        *   If I find *no* wells meeting the criteria, should I return nothing? Usually, yes. The condition "For private drinking-water wells..." acts as a filter on the context. If the context is empty, the result is empty.
+        *   So, I need to ensure there is at least one observation matching the SAWGraph criteria to validate the context, then return the TDB processes.
+        *   However, standard SPARQL doesn't easily do "If exists A, return B". It usually returns B for every A.
+        *   If I join them, I might get duplicate process names if there are multiple wells. I need `DISTINCT`.
+        *   Logic: Find all processes `?process` such that:
+            1.  There exists a SAWGraph observation `?obs` for PFOS in Cumberland County private well with value > 4.0.
+            2.  There exists a TDB row `?tdbRow` for PFOS with Full Scale and Removal >= 90%.
+        *   Since the TDB data is static for PFOS, the SAWGraph existence check is effectively a filter on the whole query.
+        *   Query structure:
+            *   Subquery or EXISTS clause to check SAWGraph condition.
+            *   Main query to get TDB processes.
+            *   OR, simply join them. If SAWGraph has matching rows, the join produces rows. If not, no rows.
+            *   Since the question asks "which treatment processes", implying a list of processes, and the SAWGraph condition is about the *wells* (context), I should probably ensure the SAWGraph condition is met.
+            *   Let's check the SAWGraph example data. It shows a PFOS observation at a private well (102942) in Cumberland County (23005...). The value is 11.4 ng/L. Limit is 4.0. So this condition is met in the example data.
+            *   I will construct a query that joins the SAWGraph evidence (to ensure the context is valid) with the TDB evidence.
+            *   Actually, a simpler interpretation often used in these benchmarks is: Identify the substance (PFOS) based on the SAWGraph description, then query TDB for that substance. The "For private drinking-water wells..." part defines the *substance* of interest (PFOS) because that's what is found there above the limit.
+            *   However, to be precise with SPARQL logic:
+                *   Find `?process` where `?process` treats `?substance` (PFOS) in TDB with criteria.
+                *   AND `?substance` is found in SAWGraph with criteria.
+            *   Since `?substance` is fixed as PFOS (`dsstox:DTXSID3031864`) in the definition ("PFOS ... the substances dsstox:DTXSID3031864"), I can hardcode the substance URI.
+            *   The SAWGraph condition acts as a filter: "Only return these processes IF there are wells meeting the criteria".
+            *   I will use a `FILTER EXISTS` block for the SAWGraph condition to ensure the context is satisfied without multiplying results unnecessarily (though `DISTINCT` handles multiplication).
+
+3.  **Drafting the Query:**
+
+    *   **Prefixes:** Need all standard ones + `ext:` + `data:` (for TDB data namespace).
+    *   **SAWGraph Part (Context):**
+        *   Observation `?obs`
+        *   Result `?res`
+        *   Sample `?sample`
+        *   SamplePoint `?sp`
+        *   Town/County `?town`
+        *   Substance `dsstox:DTXSID3031864` (PFOS)
+        *   Value > 4.0
+        *   Unit `unit:NanoGM-PER-L`
+        *   Feature Type `me_egad:featureType.PWSW`
+        *   County GeoId starts with "23005"
+    *   **TDB Part (Answer):**
+        *   Row `?row`
+        *   Process `?proc`
+        *   Result `?tdbRes`
+        *   Substance `dsstox:DTXSID3031864` (PFOS)
+        *   Scale "Full"
+        *   Removal >= 90
+        *   Removal Type "Percent Removal"
+        *   Process Name `?processName`
+
+    *   **Logic:**
+        ```sparql
+        SELECT DISTINCT ?processName
+        WHERE {
+          # TDB Part
+          ?row ext:hasProcess ?proc .
+          ?proc ext:processName ?processName .
+          ?row ext:hasStudy ?study . # Optional, but row links to study
+          # Wait, looking at TDB data structure:
+          # data:row.r0742 ext:hasProcess data:process.Aeration_and_Air_Stripping .
+          # data:row.r0742 ext:hasStudy data:study.2441 .
+          # data:result.r0742 ext:hasRemovalType ... ext:removalValue ...
+          # How does row link to result?
+          # In the example:
+          # data:row.r0742 ...
+          # data:result.r0742 ...
+          # There is no explicit triple linking row to result in the provided snippet!
+          # Wait, look closely at "Three TDB rows as loaded".
+          # data:row.r0742 ...
+          # data:result.r0742 ...
+          # There is no `ext:hasResult` property defined in the ontology snippet linking Row to Result.
+          # However, the ontology defines `ext:hasRemovalResult` linking Study to Result.
+          # And `ext:hasStudy` linking Row to Study.
+          # So Row -> Study -> Result.
+          # Let's check the ontology:
+          # ext:hasStudy : domain ext:TreatabilityRow, range ext:TreatabilityStudy.
+          # ext:hasRemovalResult : domain ext:TreatabilityStudy, range ext:TreatabilityRemovalResult.
+          # So: ?row ext:hasStudy ?study . ?study ext:hasRemovalResult ?tdbRes .
+          #
+          # Wait, looking at the data snippet:
+          # data:row.r0742 ext:hasStudy data:study.2441 .
+          # data:study.2441 ... (no hasRemovalResult triple shown in snippet!)
+          # The snippet shows:
+          # data:result.r0742 ...
+          # dsstox:DTXSID3031860 ... (substance)
+          # There is no link from Study to Result in the provided data snippet!
+          # This is a problem.
+          # Let's re-read the "Three TDB rows as loaded" section carefully.
+          # It says "These are all the triples the graph holds for three of the TDB rows."
+          # It shows `data:row.r0742`. It shows `data:result.r0742`.
+          # It does NOT show a triple linking them.
+          # However, the ontology defines `ext:hasRemovalResult` on `ext:TreatabilityStudy`.
+          # In the data snippet:
+          # data:study.2441 a ext:StudyReference ; ...
+          # It does NOT show `ext:hasRemovalResult data:result.r0742`.
+          # But `data:result.r0742` has `ext:hasRemovalType`, `ext:hasScale`, etc.
+          # How do I connect Row to Result?
+          # Maybe via the ID? `r0742` is in both URIs.
+          # Or maybe the ontology definition implies a structure not fully shown in the 3 rows snippet but expected to be there in the full graph?
+          # The prompt says "The graph is one default graph... The example below shows how this part looks."
+          # "Three loaded rows are shown after it."
+          # If the link is missing in the example, I might have to infer it or assume the ontology structure holds.
+          # However, usually in these tasks, the data follows the ontology.
+          # Let's look at `ext:hasRemovalResult`. Domain `ext:TreatabilityStudy`.
+          # In the data: `data:study.2441` is `ext:StudyReference`.
+          # Wait, `ext:StudyReference` is a class. `ext:TreatabilityStudy` is a class.
+          # `ext:StudyReference` is NOT a subclass of `ext:TreatabilityStudy` in the ontology provided.
+          # `ext:TreatabilityStudy` is a subclass of `coso:Observation`.
+          # `ext:StudyReference` is just a class.
+          # The property `ext:hasStudy` links `ext:TreatabilityRow` to `ext:TreatabilityStudy`.
+          # In the data: `data:row.r0742 ext:hasStudy data:study.2441`.
+          # `data:study.2441` is typed `ext:StudyReference`.
+          # This contradicts the ontology domain/range if strictly enforced, but SPARQL doesn't enforce types.
+          # The crucial link is Row -> Result.
+          # If `ext:hasRemovalResult` is on Study, and Row links to Study, then Row -> Study -> Result.
+          # But the data snippet doesn't show `data:study.2441 ext:hasRemovalResult data:result.r0742`.
+          # Is there another way?
+          # Maybe `data:result.r0742` is linked to `data:row.r0742` via something else?
+          # Or maybe I should look at `ext:hasRemovalResult` domain again.
+          # `ext:hasRemovalResult` domain `ext:TreatabilityStudy`.
+          # In the data, `data:study.2441` is `ext:StudyReference`.
+          # Maybe the data loading script creates `ext:TreatabilityStudy` instances that are `owl:sameAs` the `StudyReference`? Or maybe the snippet is incomplete regarding the link.
+          # Given the instruction "Write one SPARQL 1.1 SELECT query that answers the question over this graph", I must assume the graph contains the necessary links to make the query work, even if the snippet is abbreviated.
+          # However, looking at the snippet: `data:result.r0742` exists. `data:row.r0742` exists.
+          # Common pattern in TDB loading: Row ID matches Result ID.
+          # But I cannot rely on string manipulation if there's a property.
+          # Let's assume the standard path: `?row ext:hasStudy ?study . ?study ext:hasRemovalResult ?tdbRes .`
+          # Wait, I need to check the ontology again.
+          # `ext:hasRemovalResult` domain `ext:TreatabilityStudy`.
+          # `data:study.2441` type `ext:StudyReference`.
+          # This is a mismatch.
+          # However, `ext:hasStudy` range is `ext:TreatabilityStudy`.
+          # So `data:study.2441` should be `ext:TreatabilityStudy`.
+          # The snippet shows `ext:StudyReference`.
+          # Maybe `ext:StudyReference` is a subclass of `ext:TreatabilityStudy`? No, not in the ontology text.
+          # Maybe the data snippet is just illustrative of the *properties*, not the exact types/links for connectivity.
+          # I will assume the connectivity exists as per the ontology definition: Row -> Study -> Result.
+          # Wait, looking at the TDB schema description in the prompt:
+          # "Study: a TDB reference, identified by reference_number... Treatability study for a SAWGraph substance: any TDB row whose form_of_contaminant corresponds..."
+          # It implies Row is the main unit.
+          # "Reported removal result: a TDB row for that compound and process with a non-empty removal_raw."
+          # This suggests the Row *is* the result container, or linked closely.
+          # In the ontology: `ext:TreatabilityRow` has `ext:hasRemovalResult`? No, `ext:hasRemovalResult` is on `ext:TreatabilityStudy`.
+          # `ext:TreatabilityRow` has `ext:hasProcess` and `ext:hasStudy`.
+          # So the path is Row -> Study -> Result.
+          # I will use this path.
+          #
+          # Substance Link in TDB:
+          # In the snippet: `dsstox:DTXSID3031860 ... ext:ofSubstance dsstox:DTXSID3031860`.
+          # Wait, `dsstox:DTXSID3031860` is the subject of the triple `ext:ofSubstance`.
+          # The subject is typed `ext:TreatabilityRemovalResult`.
+          # So `?tdbRes ext:ofSubstance ?substance`.
+          #
+          # SAWGraph Part:
+          # Observation -> Result -> Value.
+          # Observation -> Substance.
+          # Sample -> SamplePoint.
+          # SamplePoint -> FeatureType (PWSW).
+          # SamplePoint -> sfWithin -> Town -> GeoId (starts with 23005).
+          #
+          # Filter:
+          # SAWGraph: Value > 4.0, Unit = NanoGM-PER-L, Substance = PFOS.
+          # TDB: Scale = "Full", Removal >= 90, Type = "Percent Removal", Substance = PFOS.
+          #
+          # Join:
+          # The substance must be PFOS (`dsstox:DTXSID3031864`).
+          # I can filter both sides on this substance URI.
+          #
+          # SAWGraph County Logic:
+          # `?sp kwg-ont:sfWithin ?town . ?town dcterms:identifier ?geoId . FILTER (STRSTARTS(?geoId, "23005"))`
+          # Wait, definition says: "the sample point is `kwg-ont:sfWithin` a town whose Data Commons geoId starts with `23005`".
+          # In the SAWGraph example: `me_egad_data:d.egad.samplePoint.102942 ... kwg-ont:sfWithin <https://datacommons.org/browser/geoId/2300528240>`.
+          # The URI ends with the geoId.
+          # I need to check if the URI contains the geoId or if there's a property.
+          # Example: `spatial:connectedTo <https://datacommons.org/browser/geoId/2300528240>`.
+          # `kwg-ont:sfWithin <https://datacommons.org/browser/geoId/2300528240>`.
+          # The object is a URI. The geoId is part of the URI string.
+          # I can use `STRSTARTS` on the URI string or extract the local name.
+          # `STRSTARTS(STR(?town), "https://datacommons.org/browser/geoId/23005")`
+          # Or better, check if the URI ends with the pattern.
+          # The definition says "town whose Data Commons geoId starts with 23005".
+          # The URI is `https://datacommons.org/browser/geoId/2300528240`.
+          # So `STRSTARTS(STR(?town), "https://datacommons.org/browser/geoId/23005")` works.
+          #
+          # SAWGraph Feature Type:
+          # `?sp coso:ofFeatureType me_egad:featureType.PWSW`.
+          # Example: `me_egad_data:d.egad.samplePoint.102942 ... coso:ofFeatureType me_egad:featureType.PWSW`.
+          #
+          # SAWGraph Observation:
+          # `?obs coso:ofDSSToxSubstance dsstox:DTXSID3031864`.
+          # `?obs coso:hasResult ?res`.
+          # `?res coso:measurementValue ?val`.
+          # `?res coso:measurementUnit unit:NanoGM-PER-L`.
+          # `?val > 4.0`.
+          # `?obs coso:observedAtSamplePoint ?sp`.
+          #
+          # TDB Part:
+          # `?row ext:hasProcess ?proc`.
+          # `?proc ext:processName ?processName`.
+          # `?row ext:hasStudy ?study`.
+          # `?study ext:hasRemovalResult ?tdbRes`.
+          # `?tdbRes ext:ofSubstance dsstox:DTXSID3031864`.
+          # `?tdbRes ext:scaleValue "Full"`.
+          # `?tdbRes ext:removalTypeValue "Percent Removal"`.
+          # `?tdbRes ext:removalValue ?remVal`.
+          # `FILTER(?remVal >= 90)`.
+          #
+          # Combine:
+          # Use `DISTINCT ?processName`.
+          # Ensure SAWGraph condition is met (using EXISTS or just joining). Joining is safer for "For... which..." implying the context must exist.
+          #
+          # One detail: "A `>` in `removal_qualifier` means the true value is higher than `removal_value`."
+          # Definition: "At least 90% removal: `removal_value` is 90 or more and `removal_type` is "Percent Removal". A `>` in `removal_qualifier` means the true value is higher than `removal_value`."
+          # This implies if `removal_value` is 90, it counts. If `removal_value` is 80 but qualifier is `>`, it might count?
+          # "At least 90% removal: `removal_value` is 90 or more..."
+          # This phrasing suggests checking `removal_value` >= 90.
+          # The qualifier note explains interpretation, but the condition "90 or more" applies to the value.
+          # If value is 80 and qualifier is `>`, the value is *at least* 80, not necessarily 90.
+          # If value is 90, it meets "90 or more".
+          # So `?remVal >= 90` is the correct filter based on the text "removal_value is 90 or more".
+          #
+          # Prefixes:
+          # Need `ext:`, `data:`, `dsstox:`, `coso:`, `me_egad:`, `kwg-ont:`, `unit:`, `xsd:`, `rdf:`, `rdfs:`, `geo:`, `spatial:`, `dcterms:`, `sosa:`, `stad:`, `qudt:`, `prov:`, `owl:`, `skos:`, `edam:`, `kwgr:`, `frs:`, `fio:`, `naics:`, `hyf:`.
+          # I will include all necessary ones.
+
+4.  **Refining the Query:**
+    *   Check SAWGraph County Logic again.
+    *   Example: `kwg-ont:sfWithin <https://datacommons.org/browser/geoId/2300528240>`.
+    *   Query: `?sp kwg-ont:sfWithin ?town . FILTER (STRSTARTS(STR(?town), "https://datacommons.org/browser/geoId/23005"))`.
+    *   Check SAWGraph Well Type.
+    *   Example: `coso:ofFeatureType me_egad:featureType.PWSW`.
+    *   Query: `?sp coso:ofFeatureType me_egad:featureType.PWSW`.
+    *   Check SAWGraph Observation.
+    *   Example: `coso:observedAtSamplePoint ?sp`.
+    *   Query: `?obs coso:observedAtSamplePoint ?sp`.
+    *   Check SAWGraph Result.
+    *   Example: `coso:hasResult ?res`. `?res coso:measurementValue ?val`. `?res coso:measurementUnit unit:NanoGM-PER-L`.
+    *   Check SAWGraph Substance.
+    *   Example: `coso:ofDSSToxSubstance dsstox:DTXSID3031864`.
+    *   Check TDB Process Name.
+    *   Example: `?proc ext:processName ?processName`.
+    *   Check TDB Row/Study/Result.
+    *   Example: `?row ext:hasStudy ?study`. `?study ext:hasRemovalResult ?tdbRes`. (Assuming this link exists in full graph).
+    *   Check TDB Result properties.
+    *   Example: `?tdbRes ext:scaleValue "Full"`. `?tdbRes ext:removalTypeValue "Percent Removal"`. `?tdbRes ext:removalValue ?remVal`. `?tdbRes ext:ofSubstance dsstox:DTXSID3031864`.
+
+    *   Wait, one detail in SAWGraph Example:
+        *   `me_egad_data:d.egad.samplePoint.102942 ... kwg-ont:sfWithin <https://datacommons.org/browser/geoId/2300528240>`.
+        *   Is `<https://datacommons.org/browser/geoId/2300528240>` a town?
+        *   Definition: "the sample point is `kwg-ont:sfWithin` a town whose Data Commons geoId starts with `23005`".
+        *   The URI looks like a Data Commons resource.
+        *   I will match the URI string.
+
+    *   One detail in TDB Data:
+        *   `data:row.r0742 ext:hasStudy data:study.2441`.
+        *   `data:study.2441` is `ext:StudyReference`.
+        *   Ontology: `ext:hasStudy` range `ext:TreatabilityStudy`.
+        *   Ontology: `ext:hasRemovalResult` domain `ext:TreatabilityStudy`.
+        *   If `data:study.2441` is not `ext:TreatabilityStudy`, the query `?study ext:hasRemovalResult ?tdbRes` might fail if strict typing is used or if the data doesn't have the triple.
+        *   However, `data:study.2441` is the only study object linked to the row.
+        *   If the link `Study -> Result` is missing in the data snippet, I might need to link Row directly to Result if possible, or assume the snippet is incomplete.
+        *   Looking at the snippet again: `data:result.r0742` exists. `data:row.r0742` exists.
+        *   There is no property linking them explicitly in the snippet.
+        *   However, the ID `r0742` is shared.
+        *   But relying on ID string matching is fragile.
+        *   Let's check the Ontology again. `ext:TreatabilityRow` has `ext:hasStudy`. `ext:TreatabilityStudy` has `ext:hasRemovalResult`.
+        *   Maybe `data:study.2441` *should* have `ext:hasRemovalResult`.
+        *   Given the instruction "The graph is one default graph... The example below shows how this part looks.", I should assume the graph is consistent with the ontology definitions provided. The snippet might just be truncated.
+        *   I will write the query assuming the ontology structure holds (Row -> Study -> Result).
+        *   Wait, I see `ext:hasRemovalResult` domain `ext:TreatabilityStudy`.
+        *   In the data, `data:study.2441` is `ext:StudyReference`.
+        *   If the graph is consistent, `ext:StudyReference` might be a subclass of `ext:TreatabilityStudy` or the data snippet is simplified.
+        *   I'll use `?study ext:hasRemovalResult ?tdbRes`.
+        *   Also, `?tdbRes ext:ofSubstance dsstox:DTXSID3031864`.
+        *   Wait, in the snippet: `dsstox:DTXSID3031860 ... ext:ofSubstance dsstox:DTXSID3031860`.
+        *   So `?tdbRes ext:ofSubstance ?sub`.
+
+    *   Wait, I need to check if `ext:removalValue` is the right property.
+    *   Ontology: `ext:removalValue` datatype property on `ext:TreatabilityRemovalResult`.
+    *   Data: `data:result.r0742 ... ext:removalValue -33.0`.
+    *   Yes.
+
+    *   Wait, I need to check if `ext:scaleValue` is the right property.
+    *   Ontology: `ext:scaleValue` datatype property on `ext:TreatabilityRemovalResult`.
+    *   Data: `data:result.r0742 ... ext:scaleValue "Full"`.
+    *   Yes.
+
+    *   Wait, I need to check if `ext:removalTypeValue` is the right property.
+    *   Ontology: `ext:removalTypeValue` datatype property on `ext:TreatabilityRemovalResult`.
+    *   Data: `data:result.r0742 ... ext:removalTypeValue "Percent Removal"`.
+    *   Yes.
+
+    *   Wait, I need to check SAWGraph Unit.
+    *   Example: `coso:measurementUnit unit:NanoGM-PER-L`.
+    *   Definition: "Most are `unit:NanoGM-PER-L`".
+    *   I should filter on this unit.
+
+    *   Wait, I need to check SAWGraph Value.
+    *   Example: `coso:measurementValue 11.4`.
+    *   Definition: "Detected: the result's `coso:measurementValue` is a number."
+    *   I should check `BOUND(?val)` and `?val > 4.0`.
+
+    *   Wait, I need to check SAWGraph Substance.
+    *   Example: `coso:ofDSSToxSubstance dsstox:DTXSID3031864`.
+    *   Definition: "PFOS ... the substances `dsstox:DTXSID3031864`".
+    *   I will filter on this URI.
+
+    *   Wait, I need to check SAWGraph County.
+    *   Definition: "sample point is `kwg-ont:sfWithin` a town whose Data Commons geoId starts with `23005`".
+    *   Example: `kwg-ont:sfWithin <https://datacommons.org/browser/geoId/2300528240>`.
+    *   I will filter on the URI string.
+
+    *   Wait, I need to check SAWGraph Well Type.
+    *   Definition: "feature type is `me_egad:featureType.PWSW`".
+    *   Example: `coso:ofFeatureType me_egad:featureType.PWSW`.
+    *   I will filter on this URI.
+
+    *   Wait, I need to check TDB Substance.
+    *   Definition: "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+    *   But here we are looking for PFOS specifically (from SAWGraph context).
+    *   So TDB Substance must be PFOS (`dsstox:DTXSID3031864`).
+    *   In TDB data: `?tdbRes ext:ofSubstance dsstox:DTXSID3031864`.
+    *   Wait, in the snippet, `dsstox:DTXSID3031860` is the subject of `ext:ofSubstance`.
+    *   `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult`.
+    *   So `?tdbRes` is the substance URI?
+    *   No, `?tdbRes` is `data:result.r0742` (which is `ext:TreatabilityRemovalResult`).
+    *   In the snippet: `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult`.
+    *   Wait, the snippet shows `dsstox:DTXSID3031860` as a `ext:TreatabilityRemovalResult`?
+    *   `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult ; ... ext:ofSubstance dsstox:DTXSID3031860`.
+    *   This looks like the Substance URI is used as the Result URI in the snippet?
+    *   No, `data:result.r0742` is the result.
+    *   `dsstox:DTXSID3031860` is listed separately.
+    *   Wait, `dsstox:DTXSID3031860` has `ext:ofSubstance dsstox:DTXSID3031860`.
+    *   This implies the Substance URI is also typed as a Result in this snippet? That's weird.
+    *   But `data:result.r0742` is the actual result row data.
+    *   How does `data:result.r0742` link to the substance?
+    *   It doesn't in the snippet.
+    *   However, `data:row.r0742` links to `data:study.2441`.
+    *   If I assume the ontology `ext:hasRemovalResult` links Study to Result, and Result links to Substance via `ext:ofSubstance`.
+    *   Then `?tdbRes ext:ofSubstance ?sub`.
+    *   I will filter `?sub = dsstox:DTXSID3031864`.
+
+    *   Wait, looking at the snippet again:
+    *   `data:result.r0742` has properties like `ext:removalValue`.
+    *   `dsstox:DTXSID3031860` has properties like `ext:compoundName`.
+    *   There is no link between `data:result.r0742` and `dsstox:DTXSID3031860` in the snippet.
+    *   This is a critical gap.
+    *   However, the definition says: "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance...".
+    *   Usually, `form_of_contaminant` is a string property.
+    *   In the snippet, `ext:compoundName` is on `dsstox:DTXSID3031860`.
+    *   Maybe `data:result.r0742` is linked to `dsstox:DTXSID3031860` via `ext:ofSubstance`?
+    *   The ontology says `ext:ofSubstance` domain `ext:TreatabilityRemovalResult`.
+    *   In the snippet, `dsstox:DTXSID3031860` is typed `ext:TreatabilityRemovalResult`.
+    *   This suggests the Substance URI *is* the Result URI in this specific loading?
+    *   No, `data:result.r0742` is also `ext:TreatabilityRemovalResult`.
+    *   This is confusing.
+    *   Hypothesis: The snippet is illustrative. The actual graph has `data:result.r0742 ext:ofSubstance dsstox:DTXSID3031864`.
+    *   I will write the query assuming `?tdbRes ext:ofSubstance dsstox:DTXSID3031864`.
+    *   Also, I need to ensure I use `DISTINCT`.
+
+5.  **Final Check of Query Structure:**
+    *   SELECT DISTINCT ?processName
+    *   WHERE {
+        *   # SAWGraph Context (Filter)
+        *   ?obs coso:ofDSSToxSubstance dsstox:DTXSID3031864 .
+        *   ?obs coso:hasResult ?res .
+        *   ?res coso:measurementValue ?val .
+        *   ?res coso:measurementUnit unit:NanoGM-PER-L .
+        *   FILTER(?val > 4.0)
+        *   ?obs coso:observedAtSamplePoint ?sp .
+        *   ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+        *   ?sp kwg-ont:sfWithin ?town .
+        *   FILTER(STRSTARTS(STR(?town), "https://datacommons.org/browser/geoId/23005"))
+        *
+        *   # TDB Query
+        *   ?row ext:hasProcess ?proc .
+        *   ?proc ext:processName ?processName .
+        *   ?row ext:hasStudy ?study .
+        *   ?study ext:hasRemovalResult ?tdbRes .
+        *   ?tdbRes ext:ofSubstance dsstox:DTXSID3031864 .
+        *   ?tdbRes ext:scaleValue "Full" .
+        *   ?tdbRes ext:removalTypeValue "Percent Removal" .
+        *   ?tdbRes ext:removalValue ?remVal .
+        *   FILTER(?remVal >= 90)
+        * }
+
+    *   Wait, I need to make sure I don't multiply results.
+    *   Since I'm joining SAWGraph observations with TDB processes, if there are N wells and M processes, I get N*M rows.
+    *   `DISTINCT ?processName` handles this.
+    *   However, if there are NO SAWGraph wells meeting criteria, the query returns nothing. This is correct behavior for "For... which...".
+    *   Wait, one optimization: The SAWGraph part is just a filter. I can put it in a `FILTER EXISTS` subquery to avoid Cartesian product if the graph is large, but `DISTINCT` handles the output. For correctness, joining is fine.
+    *   Actually, `FILTER EXISTS` is cleaner semantically ("If there exists such a well, return processes").
+    *   But standard SPARQL `WHERE` clause with join works too.
+    *   I'll stick to the join + DISTINCT.
+
+    *   Wait, I need to check the TDB Substance URI.
+    *   SAWGraph PFOS: `dsstox:DTXSID3031864`.
+    *   TDB PFOS: Should be the same URI if linked correctly.
+    *   Definition: "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+    *   This implies the TDB data might use different IDs or names.
+    *   However, the ontology defines `ext:ofSubstance` range `dsstox:ChemicalEntity`.
+    *   And SAWGraph uses `dsstox:DTXSID3031864`.
+    *   I will assume the URI is shared (`dsstox:DTXSID3031864`).
+
+    *   One more check on County GeoId.
+    *   Definition: "town whose Data Commons geoId starts with `23005`".
+    *   Example URI: `https://datacommons.org/browser/geoId/2300528240`.
+    *   `STRSTARTS(STR(?town), "https://datacommons.org/browser/geoId/23005")` matches `2300528240`.
+    *   This seems correct.
+
+    *   One more check on SAWGraph Unit.
+    *   Definition: "Most are `unit:NanoGM-PER-L`".
+    *   Query: `?res coso:measurementUnit unit:NanoGM-PER-L`.
+    *   This filters for the correct unit.
+
+    *   One more check on TDB Scale.
+    *   Definition: "Full scale: `scale` is "Full"".
+    *   Query: `?tdbRes ext:scaleValue "Full"`.
+    *   In snippet: `ext:scaleValue "Full"`.
+    *   This matches.
+
+    *   One more check on TDB Removal.
+    *   Definition: "At least 90% removal: `removal_value` is 90 or more".
+    *   Query: `FILTER(?remVal >= 90)`.
+    *   This matches.
+
+    *   One more check on TDB Removal Type.
+    *   Definition: "`removal_type` is "Percent Removal"".
+    *   Query: `?tdbRes ext:removalTypeValue "Percent Removal"`.
+    *   This matches.
+
+    *   One more check on TDB Process Name.
+    *   Definition: "process name".
+    *   Query: `?proc ext:processName ?processName`.
+    *   This matches.
+
+    *   One more check on SAWGraph Well Type.
+    *   Definition: "feature type is `me_egad:featureType.PWSW`".
+    *   Query: `?sp coso:ofFeatureType me_egad:featureType.PWSW`.
+    *   This matches.
+
+    *   One more check on SAWGraph Observation.
+    *   Definition: "PFOS ... linked from observations by `coso:ofDSSToxSubstance`".
+    *   Query: `?obs coso:ofDSSToxSubstance dsstox:DTXSID3031864`.
+    *   This matches.
+
+    *   One more check on SAWGraph Sample Point.
+    *   Definition: "sample point is `kwg-ont:sfWithin` a town".
+    *   Query: `?sp kwg-ont:sfWithin ?town`.
+    *   This matches.
+
+    *   One more check on SAWGraph Result.
+    *   Definition: "Detected: the result's `coso:measurementValue` is a number."
+    *   Query: `FILTER(?val > 4.0)` implies it's a number.
+    *   This matches.
+
+    *   One more check on SAWGraph Federal Limit.
+    *   Definition: "4.0 ng/L".
+    *   Query: `FILTER(?val > 4.0)`.
+    *   This matches.
+
+    *   One more check on SAWGraph Sample.
+    *   Definition: "Maine groundwater sample: a sample with `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`".
+    *   Wait, the question asks for "private drinking-water wells".
+    *   Definition: "Private drinking-water well: a sample point whose feature type is `me_egad:featureType.PWSW`".
+    *   It does not explicitly require the sample to be Groundwater, but wells imply groundwater.
+    *   However, the definition of "Private drinking-water well" is specific to the sample point feature type.
+    *   I will rely on the sample point feature type definition.
+    *   The SAWGraph example shows `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW` for the sample.
+    *   I don't need to filter the sample material type unless the definition of "Private drinking-water well" implies it.
+    *   Definition says: "Private drinking-water well: a sample point whose feature type is `me_egad:featureType.PWSW`".
+    *   So I filter on Sample Point.
+
+    *   Prefixes: I need to include `ext:` and `data:` (though `data:` is not used in query logic, `ext:` is).
+    *   Wait, `data:` is used in the snippet URIs (`data:row.r0742`).
+    *   In the query, I use variables `?row`, `?proc`, etc. I don't need to prefix `data:` unless I hardcode URIs.
+    *   I hardcode `dsstox:DTXSID3031864`, `unit:NanoGM-PER-L`, `me_egad:featureType.PWSW`.
+    *   I need to declare `dsstox:`, `unit:`, `me_egad:`, `coso:`, `kwg-ont:`, `ext:`, `xsd:`, `rdf:`, `rdfs:`, `geo:`, `spatial:`, `dcterms:`, `sosa:`, `stad:`, `qudt:`, `prov:`, `owl:`, `skos:`, `edam:`, `kwgr:`, `frs:`, `fio:`, `naics:`, `hyf:`.
+    *   I will include the standard set provided in the prompt + `ext:`.
+
+    *   Wait, `data:` prefix is `http://w3id.org/sawgraph-tdb/qwen3.5-9b-r2-s3/data#`.
+    *   I don't need it if I use variables.
+    *   I need `ext:` for properties like `ext:hasProcess`.
+
+    *   Final check on `FILTER EXISTS`.
+    *   Using `FILTER EXISTS { ... SAWGraph ... }` ensures the query returns processes only if the SAWGraph condition is met, without creating a Cartesian product.
+    *   This is more efficient and semantically precise ("For [context], which [processes]").
+    *   I will use `FILTER EXISTS`.
+
+    *   Wait, `FILTER EXISTS` requires the variables in the subquery to be bound or local.
+    *   `?processName` is not in the EXISTS subquery.
+    *   So:
+        ```sparql
+        SELECT DISTINCT ?processName WHERE {
+          ?row ext:hasProcess ?proc .
+          ?proc ext:processName ?processName .
+          ?row ext:hasStudy ?study .
+          ?study ext:hasRemovalResult ?tdbRes .
+          ?tdbRes ext:ofSubstance dsstox:DTXSID3031864 .
+          ?tdbRes ext:scaleValue "Full" .
+          ?tdbRes ext:removalTypeValue "Percent Removal" .
+          ?tdbRes ext:removalValue ?remVal .
+          FILTER(?remVal >= 90)
+          FILTER EXISTS {
+            ?obs coso:ofDSSToxSubstance dsstox:DTXSID3031864 .
+            ?obs coso:hasResult ?res .
+            ?res coso:measurementValue ?val .
+            ?res coso:measurementUnit unit:NanoGM-PER-L .
+            FILTER(?val > 4.0)
+            ?obs coso:observedAtSamplePoint ?sp .
+            ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+            ?sp kwg-ont:sfWithin ?town .
+            FILTER(STRSTARTS(STR(?town), "https://datacommons.org/browser/geoId/23005"))
+          }
+        }
+        ```
+    *   This looks correct.
+
+    *   Wait, I need to check if `dsstox:DTXSID3031864` is the correct URI for PFOS.
+    *   Definition: "PFOS / PFOA in SAWGraph: the substances `dsstox:DTXSID3031864` and `dsstox:DTXSID8031865`".
+    *   Yes, `3031864` is PFOS.
+
+    *   Wait, I need to check if `unit:NanoGM-PER-L` is the correct URI.
+    *   Definition: "Most are `unit:NanoGM-PER-L`".
+    *   Example: `coso:measurementUnit unit:NanoGM-PER-L`.
+    *   Yes.
+
+    *   Wait, I need to check if `me_egad:featureType.PWSW` is the correct URI.
+    *   Definition: "feature type is `me_egad:featureType.PWSW`".
+    *   Example: `coso:ofFeatureType me_egad:featureType.PWSW`.
+    *   Yes.
+
+    *   Wait, I need to check if `kwg-ont:sfWithin` is the correct property.
+    *   Definition: "sample point is `kwg-ont:sfWithin` a town".
+    *   Example: `kwg-ont:sfWithin <https://datacommons.org/browser/geoId/2300528240>`.
+    *   Yes.
+
+    *   Wait, I need to check if `coso:ofDSSToxSubstance` is the correct property.
+    *   Definition: "linked from observations by `coso:ofDSSToxSubstance`".
+    *   Example: `coso:ofDSSToxSubstance dsstox:DTXSID3031864`.
+    *   Yes.
+
+    *   Wait, I need to check if `coso:hasResult` is the correct property.
+    *   Example: `coso:hasResult me_egad_data:d.egad.result...`.
+    *   Yes.
+
+    *   Wait, I need to check if `coso:measurementValue` is the correct property.
+    *   Example: `coso:measurementValue 11.4`.
+    *   Yes.
+
+    *   Wait, I need to check if `coso:measurementUnit` is the correct property.
+    *   Example: `coso:measurementUnit unit:NanoGM-PER-L`.
+    *   Yes.
+
+    *   Wait, I need to check if `coso:observedAtSamplePoint` is the correct property.
+    *   Example: `coso:observedAtSamplePoint me_egad_data:d.egad.samplePoint.102942`.
+    *   Yes.
+
+    *   Wait, I need to check if `coso:ofFeatureType` is the correct property.
+    *   Example: `coso:ofFeatureType me_egad:featureType.PWSW`.
+    *   Yes.
+
+    *   Wait, I need to check if `ext:hasProcess` is the correct property.
+    *   Ontology: `ext:hasProcess` domain `ext:TreatabilityRow`, range `ext:TreatmentProcess`.
+    *   Data: `data:row.r0742 ext:hasProcess data:process.Aeration_and_Air_Stripping`.
+    *   Yes.
+
+    *   Wait, I need to check if `ext:processName` is the correct property.
+    *   Ontology: `ext:processName` domain `ext:TreatmentProcess`.
+    *   Data: `data:process.Aeration_and_Air_Stripping ext:processName "Aeration and Air Stripping"`.
+    *   Yes.
+
+    *   Wait, I need to check if `ext:hasStudy` is the correct property.
+    *   Ontology: `ext:hasStudy` domain `ext:TreatabilityRow`, range `ext:TreatabilityStudy`.
+    *   Data: `data:row.r0742 ext:hasStudy data:study.2441`.
+    *   Yes.
+
+    *   Wait, I need to check if `ext:hasRemovalResult` is the correct property.
+    *   Ontology: `ext:hasRemovalResult` domain `ext:TreatabilityStudy`, range `ext:TreatabilityRemovalResult`.
+    *   Data: Not explicitly shown in snippet linking Study to Result, but defined in ontology. I will assume it exists.
+    *   Yes.
+
+    *   Wait, I need to check if `ext:ofSubstance` is the correct property.
+    *   Ontology: `ext:ofSubstance` domain `ext:TreatabilityRemovalResult`, range `dsstox:ChemicalEntity`.
+    *   Data: `dsstox:DTXSID3031860 ... ext:ofSubstance dsstox:DTXSID3031860`. (Note: Subject is Substance URI here in snippet, but `data:result.r0742` is the Result).
+    *   I will assume `?tdbRes ext:ofSubstance dsstox:DTXSID3031864`.
+    *   Yes.
+
+    *   Wait, I need to check if `ext:scaleValue` is the correct property.
+    *   Ontology: `ext:scaleValue` domain `ext:TreatabilityRemovalResult`.
+    *   Data: `data:result.r0742 ... ext:scaleValue "Full"`.
+    *   Yes.
+
+    *   Wait, I need to check if `ext:removalTypeValue` is the correct property.
+    *   Ontology: `ext:removalTypeValue` domain `ext:TreatabilityRemovalResult`.
+    *   Data: `data:result.r0742 ... ext:removalTypeValue "Percent Removal"`.
+    *   Yes.
+
+    *   Wait, I need to check if `ext:removalValue` is the correct property.
+    *   Ontology: `ext:removalValue` domain `ext:TreatabilityRemovalResult`.
+    *   Data: `data:result.r0742 ... ext:removalValue -33.0`.
+    *   Yes.
+
+    *   Wait, I need to check if `STRSTARTS` is available.
+    *   SPARQL 1.1 supports `STRSTARTS`.
+    *   Yes.
+
+    *   Wait, I need to check if `FILTER EXISTS` is available.
+    *   SPARQL 1.1 supports `FILTER EXISTS`.
+    *   Yes.
+
+    *   Wait, I need to check if `DISTINCT` is required.
+    *   Yes, to avoid duplicates if multiple wells/processes match.
+
+    *   Wait, I need to check if I need to declare `xsd:`.
+    *   Yes, for `xsd:string` etc if needed, but I'm using literals directly.
+    *   I will include it for completeness.
+
+    *   Wait, I need to check if I need to declare `data:`.
+    *   I am not using `data:` URIs in the query (using variables).
+    *   So I don't need to declare `data:`.
+    *   But I will declare `ext:`.
+
+    *   Wait, I need to check if I need to declare `kwgr:`.
+    *   Not used in query logic, but good practice to include from prompt.
+    *   I'll include all prefixes from the "Prefixes" section in the prompt.
+
+    *   Wait, I need to check if `unit:` is declared in the "Prefixes" section.
+    *   Yes, `unit: <http://qudt.org/vocab/unit/>`.
+    *   I need to make sure I use the full URI or the prefix.
+    *   I will use the prefix.
+
+    *   Wait, I need to check if `dsstox:` is declared in the "Prefixes" section.
+    *   Yes, `dsstox: <http://w3id.org/DSSTox/v1/>`.
+    *   I will use the prefix.
+
+    *   Wait, I need to check if `me_egad:` is declared in the "Prefixes" section.
+    *   Yes, `me_egad: <http://w3id.org/sawgraph/v1/me-egad#>`.
+    *   I will use the prefix.
+
+    *   Wait, I need to check if `coso:` is declared in the "Prefixes" section.
+    *   Yes, `coso: <http://w3id.org/coso/v1/contaminoso#>`.
+    *   I will use the prefix.
+
+    *   Wait, I need to check if `kwg-ont:` is declared in the "Prefixes" section.
+    *   Yes, `kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>`.
+    *   I will use the prefix.
+
+    *   Wait, I need to check if `ext:` is declared in the "Prefixes" section.
+    *   No, it's in the "Extension ontology" section.
+    *   I need to add it to the query's prefix declarations.
+    *   `PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-r2-s3#>`
+
+    *   Wait, I need to check if `data:` is declared in the "Prefixes" section.
+    *   No, it's in the "Three TDB rows as loaded" section.
+    *   I don't need it for the query.
+
+    *   Wait, I need to check if `xsd:` is declared in the "Prefixes" section.
+    *   Yes, `xsd: <http://www.w3.org/2001/XMLSchema#>`.
+
+    *   Wait, I need to check if `rdf:` is declared in the "Prefixes" section.
+    *   Yes, `rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>`.
+
+    *   Wait, I need to check if `rdfs:` is declared in the "Prefixes" section.
+    *   Yes, `rdfs: <http://www.w3.org/2000/01/rdf-schema#>`.
+
+    *   Wait, I need to check if `geo:` is declared in the "Prefixes" section.
+    *   Yes, `geo: <http://www.opengis.net/ont/geosparql#>`.
+
+    *   Wait, I need to check if `spatial:` is declared in the "Prefixes" section.
+    *   Yes, `spatial: <http://purl.org/spatialai/spatial/spatial-full#>`.
+
+    *   Wait, I need to check if `dcterms:` is declared in the "Prefixes" section.
+    *   Yes, `dcterms: <http://purl.org/dc/terms/>`.
+
+    *   Wait, I need to check if `sosa:` is declared in the "Prefixes" section.
+    *   Yes, `sosa: <http://www.w3.org/ns/sosa/>`.
+
+    *   Wait, I need to check if `stad:` is declared in the "Prefixes" section.
+    *   Yes, `stad: <http://purl.org/spatialai/stad/v2/core/>`.
+
+    *   Wait, I need to check if `qudt:` is declared in the "Prefixes" section.
+    *   Yes, `qudt: <http://qudt.org/schema/qudt/>`.
+
+    *   Wait, I need to check if `prov:` is declared in the "Prefixes" section.
+    *   Yes, `prov: <http://www.w3.org/ns/prov#>`.
+
+    *   Wait, I need to check if `owl:` is declared in the "Prefixes" section.
+    *   Yes, `owl: <http://www.w3.org/2002/07/owl#>`.
+
+    *   Wait, I need to check if `skos:` is declared in the "Prefixes" section.
+    *   Yes, `skos: <http://www.w3.org/2004/02/skos/core#>`.
+
+    *   Wait, I need to check if `edam:` is declared in the "Prefixes" section.
+    *   Yes, `edam: <http://edamontology.org/>`.
+
+    *   Wait, I need to check if `kwgr:` is declared in the "Prefixes" section.
+    *   Yes, `kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>`.
+
+    *   Wait, I need to check if `frs:` is declared in the "Prefixes" section.
+    *   Yes, `frs: <http://w3id.org/fio/v1/epa-frs#>`.
+
+    *   Wait, I need to check if `fio:` is declared in the "Prefixes" section.
+    *   Yes, `fio: <http://w3id.org/fio/v1/fio#>`.
+
+    *   Wait, I need to check if `naics:` is declared in the "Prefixes" section.
+    *   Yes, `naics: <http://w3id.org/fio/v1/naics#>`.
+
+    *   Wait, I need to check if `hyf:` is declared in the "Prefixes" section.
+    *   Yes, `hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>`.
+
+    *   Okay, I will include all these prefixes in the query block.

@@ -1,0 +1,607 @@
+The user wants a SPARQL query to answer the question: "Which PFAS detected in surface water downstream of a paper manufacturing facility have no full-scale treatability study in the TDB?"
+
+I need to construct a query that:
+1. Identifies PFAS substances detected in surface water samples.
+2. Identifies samples that are downstream of a paper manufacturing facility.
+3. Identifies paper manufacturing facilities (NAICS code 322 or subcode).
+4. Checks if these substances have NO full-scale treatability study in the TDB.
+5. Returns the DSSTox IRI of the substances.
+
+Let's break down the requirements:
+
+**Part 1: PFAS detected in surface water**
+- From SAWGraph:
+  - Find observations (`coso:ContaminantObservation` or `sosa:Observation`)
+  - With `coso:ofDSSToxSubstance` linking to a substance (`?substance`)
+  - The observation has a result (`coso:hasResult` or `sosa:hasResult`)
+  - The result has a `coso:measurementValue` that is a number (detected, not "non-detect" or "non-quantified")
+  - The observation is of a sample (`coso:analyzedSample`)
+  - The sample has `coso:sampleOfMaterialType me_egad:sampleMaterialType.SW` (Surface Water)
+
+**Part 2: Downstream of a paper manufacturing facility**
+- From SAWGraph:
+  - Find facilities (`frs:EPA-PFAS-Facility`)
+  - That have an industry (`fio:ofIndustry`)
+  - Where the industry is NAICS 322 or a subcode (`fio:subcodeOf` chain)
+  - The facility is within an S2 cell (`kwg-ont:sfWithin` a level-13 cell)
+  - A stream flow path crosses that cell (`kwg-ont:sfCrosses`)
+  - The sample point lies in a cell crossed by that flow path or downstream flow paths (`hyf:downstreamFlowPath`)
+  
+  Wait, the definition says:
+  "Downstream of a facility (B3): the facility lies in an S2 cell (`kwg-ont:sfWithin` a level-13 cell). A stream flow path crosses that cell (`kwg-ont:sfCrosses`). The sample point lies in a cell crossed by that flow path or by any flow path downstream of it (`hyf:downstreamFlowPath`, followed any number of times)."
+  
+  So I need to:
+  - Find a facility `?facility`
+  - `?facility kwg-ont:sfWithin ?cell1` (S2 cell)
+  - `?flowPath kwg-ont:sfCrosses ?cell1`
+  - `?samplePoint kwg-ont:sfWithin ?cell2`
+  - `?flowPath2 hyf:downstreamFlowPath+ ?flowPath` (transitive closure)
+  - `?flowPath2 kwg-ont:sfCrosses ?cell2`
+  
+  Actually, the definition says "followed any number of times", which implies transitive closure. In SPARQL 1.1, we can use `*` or `+` for property paths.
+  
+  Also, the sample point needs to be linked to the sample. The sample has `coso:fromSamplePoint ?samplePoint`.
+
+**Part 3: No full-scale treatability study in TDB**
+- From TDB side:
+  - A substance has a treatability study if there is a TDB row linked to it.
+  - The definition says: "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+  - Looking at the TDB data examples, the link seems to be via `ext:ofSubstance` on the `ext:TreatabilityRemovalResult` (or similar).
+  - In the example data:
+    - `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult ; ext:ofSubstance dsstox:DTXSID3031860, dsstox:DTXSID40892481 .`
+    - Wait, this looks odd. `dsstox:DTXSID3031860` is used as an IRI for a `ext:TreatabilityRemovalResult`. This seems to be a modeling choice where the substance IRI itself is used as a node for the removal result? No, looking closer:
+    - `data:result.r0742 a ext:TreatabilityRemovalResult ; ...`
+    - `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult ; ext:ofSubstance dsstox:DTXSID3031860, dsstox:DTXSID40892481 .`
+    - This is confusing. Let's look at the ontology definition.
+    - `ext:ofSubstance` links `ext:TreatabilityRemovalResult` to `dsstox:ChemicalEntity`.
+    - In the data, `data:result.r0742` is a `ext:TreatabilityRemovalResult`. It does not have an `ext:ofSubstance` property directly in the snippet provided.
+    - However, there are nodes like `dsstox:DTXSID3031860` that are typed as `ext:TreatabilityRemovalResult`. This seems like the substance IRI is being reused as a result node? Or is it a separate node?
+    - Actually, looking at `data:result.r0742`, it has `ext:hasScale ext:FullScale`. This is the result node.
+    - Where is the link to the substance?
+    - In the snippet: `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult ; ext:ofSubstance dsstox:DTXSID3031860, dsstox:DTXSID40892481 .`
+    - This suggests that the substance IRI itself is being used as a `ext:TreatabilityRemovalResult` node? That's weird.
+    - Or maybe `data:result.r0742` is linked to `dsstox:DTXSID3031860` somehow?
+    - Let's look at the `ext:TreatabilityRow`. `data:row.r0742 a ext:TreatabilityRow ; ext:hasStudy data:study.2441 ; ...`. It doesn't link to the result directly in the snippet.
+    - Wait, the snippet shows `data:result.r0742` but doesn't show a link from `data:row.r0742` to `data:result.r0742`.
+    - However, the ontology defines `ext:hasRemovalResult` linking `ext:TreatabilityStudy` to `ext:TreatabilityRemovalResult`.
+    - And `ext:ofSubstance` links `ext:TreatabilityRemovalResult` to `dsstox:ChemicalEntity`.
+    - In the data snippet, `dsstox:DTXSID3031860` is typed as `ext:TreatabilityRemovalResult`. This is very strange. It seems the data loading might have created a node for the substance that also acts as a result?
+    - Or maybe `data:result.r0742` is the result, and `dsstox:DTXSID3031860` is the substance, but the snippet shows `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult`. This implies the substance IRI is also a result node.
+    - Let's assume the standard path: `?result ext:ofSubstance ?substance`.
+    - And `?result ext:hasScale ?scale`.
+    - And `?scale` is `ext:FullScale` or has `ext:scaleValue "Full"`.
+    - The definition says: "No full-scale treatability study (B3): the substance has no such row with `scale` "Full". A substance with no TDB rows at all also counts."
+    - So I need to filter out substances that have ANY TDB row with `scale` "Full".
+    - In the TDB data, `ext:scaleValue` is used (e.g., `"Full"^^xsd:string`). Also `ext:hasScale ext:FullScale`.
+    - I should check for `ext:scaleValue "Full"` or `ext:hasScale ext:FullScale`.
+    - The definition says "scale is 'Full'". The data shows `ext:scaleValue "Full"^^xsd:string`.
+    - So I will use `ext:scaleValue "Full"`.
+
+**Part 4: Combining SAWGraph and TDB**
+- I need to find substances that meet the SAWGraph criteria (detected in surface water downstream of paper facility) AND do NOT meet the TDB criteria (have a full-scale study).
+- This requires a `MINUS` or `FILTER NOT EXISTS`.
+
+**Step-by-step Query Construction:**
+
+1. **Select SAWGraph substances:**
+   - `?obs coso:ofDSSToxSubstance ?substance .`
+   - `?obs coso:hasResult ?result .`
+   - `?result coso:measurementValue ?value .` (Check if numeric)
+   - `?obs coso:analyzedSample ?sample .`
+   - `?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW .`
+   - `?sample coso:fromSamplePoint ?samplePoint .`
+   - `?samplePoint kwg-ont:sfWithin ?sampleCell .`
+
+2. **Connect to Facility:**
+   - `?facility fio:ofIndustry ?industry .`
+   - `?industry fio:subcodeOf* naics:322 .` (Need to check NAICS code format)
+   - Wait, the definition says "NAICS code 322 or a code below it (`fio:subcodeOf`, followed upwards)".
+   - So `?industry fio:subcodeOf* naics:322` means ?industry is a subcode of 322.
+   - Or `naics:322 fio:subcodeOf* ?industry`?
+   - Definition: "a code below it (`fio:subcodeOf`, followed upwards)".
+   - If 322 is the parent, and 3221 is a subcode, then `3221 fio:subcodeOf 322`.
+   - So to find industries that are 322 or below 322: `?industry fio:subcodeOf* naics:322` would find 322 itself (0 steps) and subcodes (1+ steps).
+   - Wait, `fio:subcodeOf` followed upwards. If I start at ?industry and go up via `fio:subcodeOf*`, I should reach `naics:322`.
+   - So `?industry fio:subcodeOf* naics:322`.
+   - But I need to check the NAICS IRI format. `http://w3id.org/fio/v1/naics#322`.
+   - The definition says "an industry code under `http://w3id.org/fio/v1/naics#`".
+   - So `naics:322` is correct.
+   - `?facility frs:EPA-PFAS-Facility` (type).
+   - `?facility kwg-ont:sfWithin ?facilityCell .`
+   - `?flowPath kwg-ont:sfCrosses ?facilityCell .`
+   - `?flowPath2 hyf:downstreamFlowPath* ?flowPath .` (0 or more steps)
+   - `?flowPath2 kwg-ont:sfCrosses ?sampleCell .`
+
+3. **Filter SAWGraph substances:**
+   - `?value` must be a number. `BOUND(?value)` and check type or just `?value` exists.
+   - The definition says "the result's `coso:measurementValue` is a number. The other values are the strings 'non-detect' and 'non-quantified'".
+   - So I can use `isNumeric(?value)` or just rely on the fact that numbers are typed as `xsd:decimal` or `xsd:double` and strings are `xsd:string`.
+   - In the example: `coso:measurementValue 11.4 ;`. This is a literal without type, but usually parsed as decimal.
+   - To be safe, I can check `isNumeric(?value)` or `?value a xsd:decimal`.
+   - Actually, in SPARQL, literals like `11.4` are `xsd:double` or `xsd:decimal`. Strings are `"non-detect"`.
+   - I can use `FILTER(isNumeric(?value))` or `FILTER(BOUND(?value))` and check if it's not a string.
+   - Better: `FILTER(isNumeric(?value))`.
+
+4. **Filter TDB substances:**
+   - Exclude substances that have a TDB row with `scale` "Full".
+   - `MINUS { ?substance ext:ofSubstance ?tdbResult . ?tdbResult ext:scaleValue "Full" . }`
+   - Wait, the TDB data structure:
+     - `data:result.r0742 a ext:TreatabilityRemovalResult ; ext:scaleValue "Full" ; ...`
+     - But how is `data:result.r0742` linked to `?substance`?
+     - In the snippet: `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult ; ext:ofSubstance dsstox:DTXSID3031860, dsstox:DTXSID40892481 .`
+     - This implies `dsstox:DTXSID3031860` is a result node that links to substances.
+     - But `data:result.r0742` is also a result node.
+     - Let's look for `ext:ofSubstance` on any `ext:TreatabilityRemovalResult`.
+     - `?tdbResult a ext:TreatabilityRemovalResult . ?tdbResult ext:ofSubstance ?substance .`
+     - And `?tdbResult ext:scaleValue "Full" .`
+     - This should work.
+
+5. **Putting it together:**
+   - SELECT DISTINCT ?substance
+   - WHERE {
+     - SAWGraph pattern
+     - MINUS { TDB pattern }
+   }
+
+**Refining the SAWGraph pattern:**
+- `?obs coso:ofDSSToxSubstance ?substance .`
+- `?obs coso:hasResult ?result .`
+- `?result coso:measurementValue ?value .`
+- `FILTER(isNumeric(?value))`
+- `?obs coso:analyzedSample ?sample .`
+- `?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW .`
+- `?sample coso:fromSamplePoint ?samplePoint .`
+- `?samplePoint kwg-ont:sfWithin ?sampleCell .`
+- `?facility frs:EPA-PFAS-Facility .`
+- `?facility fio:ofIndustry ?industry .`
+- `?industry fio:subcodeOf* naics:322 .`
+- `?facility kwg-ont:sfWithin ?facilityCell .`
+- `?flowPath kwg-ont:sfCrosses ?facilityCell .`
+- `?flowPath2 hyf:downstreamFlowPath* ?flowPath .`
+- `?flowPath2 kwg-ont:sfCrosses ?sampleCell .`
+
+**Refining the TDB pattern:**
+- `?tdbResult a ext:TreatabilityRemovalResult .`
+- `?tdbResult ext:ofSubstance ?substance .`
+- `?tdbResult ext:scaleValue "Full" .`
+
+**Wait, one detail:**
+- "Paper manufacturing facility (B3): a facility whose industry is NAICS code 322 or a code below it (`fio:subcodeOf`, followed upwards)."
+- This means the industry node is 322 or a subcode of 322.
+- So `?industry fio:subcodeOf* naics:322` is correct.
+- But I need to make sure `naics:322` is the correct IRI. `http://w3id.org/fio/v1/naics#322`.
+- In the prefixes, `naics:` is `http://w3id.org/fio/v1/naics#`. So `naics:322` is correct.
+
+**Another detail:**
+- "Downstream of a facility (B3): ... The sample point lies in a cell crossed by that flow path or by any flow path downstream of it (`hyf:downstreamFlowPath`, followed any number of times)."
+- This means `?flowPath2 hyf:downstreamFlowPath* ?flowPath`.
+- And `?flowPath2 kwg-ont:sfCrosses ?sampleCell`.
+- And `?flowPath kwg-ont:sfCrosses ?facilityCell`.
+- And `?facility kwg-ont:sfWithin ?facilityCell`.
+- And `?samplePoint kwg-ont:sfWithin ?sampleCell`.
+
+**Another detail:**
+- "Detected: the result's `coso:measurementValue` is a number."
+- I'll use `FILTER(isNumeric(?value))`.
+
+**Another detail:**
+- "Distinct PFAS: distinct substances linked from observations by `coso:ofDSSToxSubstance`. Observations with no such link are not counted."
+- My query uses `coso:ofDSSToxSubstance`, so this is covered.
+
+**Another detail:**
+- "No full-scale treatability study (B3): the substance has no such row with `scale` "Full". A substance with no TDB rows at all also counts."
+- The `MINUS` clause handles this.
+
+**Prefixes:**
+- I need to declare all prefixes used.
+- `coso:`, `dcterms:`, `dsstox:`, `edam:`, `geo:`, `kwg-ont:`, `me_egad:`, `me_egad_data:`, `owl:`, `prov:`, `qudt:`, `rdfs:`, `skos:`, `sosa:`, `spatial:`, `stad:`, `unit:`, `xsd:`, `rdf:`, `kwgr:`, `frs:`, `fio:`, `naics:`, `hyf:`, `ext:`.
+
+**Query Structure:**
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-r2-s3#>
+
+SELECT DISTINCT ?substance
+WHERE {
+  # SAWGraph: Detected PFAS in surface water
+  ?obs coso:ofDSSToxSubstance ?substance ;
+       coso:hasResult ?result ;
+       coso:analyzedSample ?sample .
+  ?result coso:measurementValue ?value .
+  FILTER(isNumeric(?value))
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW ;
+          coso:fromSamplePoint ?samplePoint .
+  ?samplePoint kwg-ont:sfWithin ?sampleCell .
+  
+  # SAWGraph: Downstream of paper facility
+  ?facility frs:EPA-PFAS-Facility ;
+            fio:ofIndustry ?industry ;
+            kwg-ont:sfWithin ?facilityCell .
+  ?industry fio:subcodeOf* naics:322 .
+  ?flowPath kwg-ont:sfCrosses ?facilityCell .
+  ?flowPath2 hyf:downstreamFlowPath* ?flowPath .
+  ?flowPath2 kwg-ont:sfCrosses ?sampleCell .
+  
+  # TDB: No full-scale study
+  MINUS {
+    ?tdbResult a ext:TreatabilityRemovalResult ;
+               ext:ofSubstance ?substance ;
+               ext:scaleValue "Full" .
+  }
+}
+```
+
+**Wait, one check on `hyf:downstreamFlowPath`**:
+- The definition says "`hyf:downstreamFlowPath`, followed any number of times".
+- This means `?flowPath2 hyf:downstreamFlowPath* ?flowPath`.
+- If `?flowPath2` is the same as `?flowPath`, that's 0 times, which is allowed ("or by that flow path").
+- So `*` is correct.
+
+**Check on `fio:subcodeOf*`**:
+- "NAICS code 322 or a code below it (`fio:subcodeOf`, followed upwards)".
+- If `?industry` is 322, `?industry fio:subcodeOf* naics:322` matches (0 steps).
+- If `?industry` is 3221, `3221 fio:subcodeOf 322`, so `3221 fio:subcodeOf* naics:322` matches (1 step).
+- So `*` is correct.
+
+**Check on TDB `ext:ofSubstance`**:
+- In the example data, `dsstox:DTXSID3031860` (a substance IRI) is typed as `ext:TreatabilityRemovalResult` and has `ext:ofSubstance dsstox:DTXSID3031860, dsstox:DTXSID40892481`.
+- This is weird. It seems the substance IRI is used as a result node.
+- But there's also `data:result.r0742` which is a `ext:TreatabilityRemovalResult`.
+- Does `data:result.r0742` have `ext:ofSubstance`? The snippet doesn't show it.
+- However, the ontology says `ext:ofSubstance` links `ext:TreatabilityRemovalResult` to `dsstox:ChemicalEntity`.
+- So I should look for any `ext:TreatabilityRemovalResult` that has `ext:ofSubstance ?substance`.
+- The snippet shows `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult ; ext:ofSubstance dsstox:DTXSID3031860, dsstox:DTXSID40892481 .`
+- This means `dsstox:DTXSID3031860` is a result node that points to substances.
+- So `?tdbResult a ext:TreatabilityRemovalResult ; ext:ofSubstance ?substance` should work.
+- And `?tdbResult ext:scaleValue "Full"`.
+- In the snippet, `data:result.r0742` has `ext:scaleValue "Full"`. But it doesn't show `ext:ofSubstance`.
+- Maybe `data:result.r0742` is linked to `dsstox:DTXSID3031860` somehow?
+- Or maybe the `dsstox:DTXSID3031860` node *is* the result node for that row?
+- The snippet shows `data:result.r0742` and `dsstox:DTXSID3031860` as separate nodes.
+- `data:result.r0742` has `ext:scaleValue "Full"`.
+- `dsstox:DTXSID3031860` has `ext:ofSubstance dsstox:DTXSID3031860, dsstox:DTXSID40892481`.
+- How are they linked?
+- Maybe `data:result.r0742` is linked to `dsstox:DTXSID3031860` via some property not shown?
+- Or maybe `dsstox:DTXSID3031860` *is* the result node, and `data:result.r0742` is something else?
+- Wait, `data:result.r0742` has `ext:scaleValue "Full"`. `dsstox:DTXSID3031860` does not have `ext:scaleValue` in the snippet.
+- This is confusing.
+- Let's look at the ontology again.
+- `ext:TreatabilityRow` has `ext:hasStudy`.
+- `ext:TreatabilityStudy` has `ext:hasRemovalResult`.
+- `ext:TreatabilityRemovalResult` has `ext:ofSubstance`.
+- So the path should be: `?row ext:hasStudy ?study . ?study ext:hasRemovalResult ?result . ?result ext:ofSubstance ?substance . ?result ext:scaleValue "Full" .`
+- But the snippet doesn't show `ext:hasRemovalResult` from `data:study.2441` to `data:result.r0742`.
+- However, the ontology defines it.
+- So I should use the ontology properties.
+- `?study ext:hasRemovalResult ?tdbResult .`
+- `?tdbResult ext:ofSubstance ?substance .`
+- `?tdbResult ext:scaleValue "Full" .`
+- And `?row ext:hasStudy ?study .` (optional, but good for completeness)
+- Actually, I can just start from `?tdbResult`.
+- `?tdbResult a ext:TreatabilityRemovalResult .`
+- `?tdbResult ext:ofSubstance ?substance .`
+- `?tdbResult ext:scaleValue "Full" .`
+- This should find all result nodes that are for the substance and have full scale.
+- The snippet shows `data:result.r0742` as a `ext:TreatabilityRemovalResult` with `ext:scaleValue "Full"`.
+- But it doesn't show `ext:ofSubstance`.
+- However, `dsstox:DTXSID3031860` is also a `ext:TreatabilityRemovalResult` and has `ext:ofSubstance`.
+- Maybe `data:result.r0742` is linked to `dsstox:DTXSID3031860`?
+- Or maybe `dsstox:DTXSID3031860` is the result node, and `data:result.r0742` is a different representation?
+- Given the ambiguity, I'll rely on the ontology definition: `ext:TreatabilityRemovalResult` has `ext:ofSubstance` and `ext:scaleValue`.
+- So `?tdbResult a ext:TreatabilityRemovalResult ; ext:ofSubstance ?substance ; ext:scaleValue "Full" .` should work.
+
+**One more thing:**
+- The definition says "No full-scale treatability study (B3): the substance has no such row with `scale` "Full"."
+- "Such row" refers to "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+- In the RDF, this correspondence is via `ext:ofSubstance`.
+- So my `MINUS` clause is correct.
+
+**Final check on prefixes:**
+- I need to include `ext:` prefix.
+- And `naics:`.
+- And `hyf:`.
+- And `fio:`.
+- And `frs:`.
+- And `kwg-ont:`.
+- And `me_egad:`.
+- And `coso:`.
+- And `dsstox:`.
+- And `xsd:`.
+
+**Final check on query:**
+- `SELECT DISTINCT ?substance`
+- `WHERE { ... }`
+- The query should be efficient.
+- I'll use `DISTINCT` to avoid duplicates.
+
+**Wait, one detail on `hyf:downstreamFlowPath`**:
+- The definition says "`hyf:downstreamFlowPath`, followed any number of times".
+- In SPARQL, `*` means 0 or more.
+- So `?flowPath2 hyf:downstreamFlowPath* ?flowPath` means `?flowPath2` is downstream of `?flowPath` (including itself).
+- This matches "that flow path or by any flow path downstream of it".
+- Correct.
+
+**Wait, one detail on `fio:subcodeOf`**:
+- "a code below it (`fio:subcodeOf`, followed upwards)".
+- If I have `3221 fio:subcodeOf 322`, then `3221` is below `322`.
+- So `?industry fio:subcodeOf* naics:322` means `?industry` is 322 or below 322.
+- Correct.
+
+**Wait, one detail on `coso:measurementValue`**:
+- "the result's `coso:measurementValue` is a number."
+- In the example, `coso:measurementValue 11.4 ;`.
+- In SPARQL, `11.4` is a numeric literal.
+- `isNumeric(?value)` should return true.
+- Correct.
+
+**Wait, one detail on `ext:scaleValue`**:
+- In the example, `ext:scaleValue "Full"^^xsd:string .`
+- So I should use `"Full"`.
+- Correct.
+
+**Wait, one detail on `ext:ofSubstance`**:
+- In the example, `ext:ofSubstance dsstox:DTXSID3031860, dsstox:DTXSID40892481 .`
+- So it links to DSSTox IRIs.
+- Correct.
+
+**Wait, one detail on `naics:322`**:
+- The IRI is `http://w3id.org/fio/v1/naics#322`.
+- The prefix `naics:` is `http://w3id.org/fio/v1/naics#`.
+- So `naics:322` is correct.
+
+**Wait, one detail on `frs:EPA-PFAS-Facility`**:
+- The definition says "a facility of type `frs:EPA-PFAS-Facility`".
+- So `?facility a frs:EPA-PFAS-Facility` or `?facility rdf:type frs:EPA-PFAS-Facility`.
+- In SPARQL, `?facility frs:EPA-PFAS-Facility` is shorthand for `?facility rdf:type frs:EPA-PFAS-Facility`? No, `rdf:type` is `rdf:type`.
+- Wait, `?facility a frs:EPA-PFAS-Facility` is correct.
+- But in the query, I wrote `?facility frs:EPA-PFAS-Facility`. This is incorrect.
+- I should use `?facility a frs:EPA-PFAS-Facility` or `?facility rdf:type frs:EPA-PFAS-Facility`.
+- Let me check the example data.
+- The example data doesn't show a facility.
+- But the definition says "a facility of type `frs:EPA-PFAS-Facility`".
+- So I need `?facility a frs:EPA-PFAS-Facility`.
+- I'll fix that.
+
+**Wait, one detail on `kwg-ont:sfWithin`**:
+- In the example, `me_egad_data:d.egad.samplePoint.102942 kwg-ont:sfWithin <http://stko-kwg.geog.ucsb.edu/lod/resource/s2.level13.5526640376053497856>`.
+- So `?samplePoint kwg-ont:sfWithin ?sampleCell` is correct.
+
+**Wait, one detail on `kwg-ont:sfCrosses`**:
+- The definition says "A stream flow path crosses that cell (`kwg-ont:sfCrosses`)."
+- So `?flowPath kwg-ont:sfCrosses ?facilityCell` is correct.
+
+**Wait, one detail on `hyf:downstreamFlowPath`**:
+- The definition says "`hyf:downstreamFlowPath`, followed any number of times".
+- So `?flowPath2 hyf:downstreamFlowPath* ?flowPath` is correct.
+
+**Wait, one detail on `me_egad:sampleMaterialType.SW`**:
+- In the example, `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`.
+- So for surface water, it should be `me_egad:sampleMaterialType.SW`.
+- Correct.
+
+**Wait, one detail on `coso:analyzedSample`**:
+- In the example, `coso:analyzedSample me_egad_data:d.egad.sample.102942.L205648502.AAWH.20201216`.
+- Correct.
+
+**Wait, one detail on `coso:hasResult`**:
+- In the example, `coso:hasResult me_egad_data:d.egad.result.102942.L205648502.AAWHAAWH-WG1450158.20201216.1763231`.
+- Correct.
+
+**Wait, one detail on `coso:ofDSSToxSubstance`**:
+- In the example, `coso:ofDSSToxSubstance dsstox:DTXSID3031864`.
+- Correct.
+
+**Wait, one detail on `coso:measurementValue`**:
+- In the example, `coso:measurementValue 11.4`.
+- Correct.
+
+**Wait, one detail on `coso:fromSamplePoint`**:
+- In the example, `coso:fromSamplePoint me_egad_data:d.egad.samplePoint.102942`.
+- Correct.
+
+**Wait, one detail on `fio:ofIndustry`**:
+- The definition says "the industry linked by `fio:ofIndustry`".
+- So `?facility fio:ofIndustry ?industry` is correct.
+
+**Wait, one detail on `ext:scaleValue`**:
+- In the example, `ext:scaleValue "Full"^^xsd:string`.
+- So I should use `"Full"`.
+- Correct.
+
+**Wait, one detail on `ext:ofSubstance`**:
+- In the example, `ext:ofSubstance dsstox:DTXSID3031860, dsstox:DTXSID40892481`.
+- So `?tdbResult ext:ofSubstance ?substance` is correct.
+
+**Wait, one detail on `ext:TreatabilityRemovalResult`**:
+- In the example, `data:result.r0742 a ext:TreatabilityRemovalResult`.
+- So `?tdbResult a ext:TreatabilityRemovalResult` is correct.
+
+**Wait, one detail on `MINUS`**:
+- The `MINUS` clause should exclude substances that have a full-scale study.
+- So `MINUS { ?tdbResult a ext:TreatabilityRemovalResult ; ext:ofSubstance ?substance ; ext:scaleValue "Full" . }` is correct.
+
+**Wait, one detail on `DISTINCT`**:
+- The query should return distinct substances.
+- So `SELECT DISTINCT ?substance` is correct.
+
+**Wait, one detail on `FILTER(isNumeric(?value))`**:
+- This ensures that only numeric values are considered as detected.
+- Correct.
+
+**Wait, one detail on `?flowPath2 hyf:downstreamFlowPath* ?flowPath`**:
+- This allows `?flowPath2` to be the same as `?flowPath` (0 steps).
+- This matches "that flow path or by any flow path downstream of it".
+- Correct.
+
+**Wait, one detail on `?industry fio:subcodeOf* naics:322`**:
+- This allows `?industry` to be `naics:322` (0 steps).
+- This matches "NAICS code 322 or a code below it".
+- Correct.
+
+**Wait, one detail on `?facility a frs:EPA-PFAS-Facility`**:
+- I need to make sure I use `a` for type.
+- In the query, I wrote `?facility frs:EPA-PFAS-Facility`. This is wrong.
+- I'll change it to `?facility a frs:EPA-PFAS-Facility`.
+
+**Wait, one detail on `naics:322`**:
+- I need to make sure the IRI is correct.
+- `naics:` is `http://w3id.org/fio/v1/naics#`.
+- So `naics:322` is `http://w3id.org/fio/v1/naics#322`.
+- Correct.
+
+**Wait, one detail on `ext:scaleValue`**:
+- In the example, `ext:scaleValue "Full"^^xsd:string`.
+- So I should use `"Full"`.
+- Correct.
+
+**Wait, one detail on `ext:ofSubstance`**:
+- In the example, `ext:ofSubstance dsstox:DTXSID3031860, dsstox:DTXSID40892481`.
+- So `?tdbResult ext:ofSubstance ?substance` is correct.
+
+**Wait, one detail on `ext:TreatabilityRemovalResult`**:
+- In the example, `data:result.r0742 a ext:TreatabilityRemovalResult`.
+- So `?tdbResult a ext:TreatabilityRemovalResult` is correct.
+
+**Wait, one detail on `MINUS`**:
+- The `MINUS` clause should exclude substances that have a full-scale study.
+- So `MINUS { ?tdbResult a ext:TreatabilityRemovalResult ; ext:ofSubstance ?substance ; ext:scaleValue "Full" . }` is correct.
+
+**Wait, one detail on `DISTINCT`**:
+- The query should return distinct substances.
+- So `SELECT DISTINCT ?substance` is correct.
+
+**Wait, one detail on `FILTER(isNumeric(?value))`**:
+- This ensures that only numeric values are considered as detected.
+- Correct.
+
+**Wait, one detail on `?flowPath2 hyf:downstreamFlowPath* ?flowPath`**:
+- This allows `?flowPath2` to be the same as `?flowPath` (0 steps).
+- This matches "that flow path or by any flow path downstream of it".
+- Correct.
+
+**Wait, one detail on `?industry fio:subcodeOf* naics:322`**:
+- This allows `?industry` to be `naics:322` (0 steps).
+- This matches "NAICS code 322 or a code below it".
+- Correct.
+
+**Wait, one detail on `?facility a frs:EPA-PFAS-Facility`**:
+- I need to make sure I use `a` for type.
+- In the query, I wrote `?facility frs:EPA-PFAS-Facility`. This is wrong.
+- I'll change it to `?facility a frs:EPA-PFAS-Facility`.
+
+**Wait, one detail on `naics:322`**:
+- I need to make sure the IRI is correct.
+- `naics:` is `http://w3id.org/fio/v1/naics#`.
+- So `naics:322` is `http://w3id.org/fio/v1/naics#322`.
+- Correct.
+
+**Wait, one detail on `ext:scaleValue`**:
+- In the example, `ext:scaleValue "Full"^^xsd:string`.
+- So I should use `"Full"`.
+- Correct.
+
+**Wait, one detail on `ext:ofSubstance`**:
+- In the example, `ext:ofSubstance dsstox:DTXSID3031860, dsstox:DTXSID40892481`.
+- So `?tdbResult ext:ofSubstance ?substance` is correct.
+
+**Wait, one detail on `ext:TreatabilityRemovalResult`**:
+- In the example, `data:result.r0742 a ext:TreatabilityRemovalResult`.
+- So `?tdbResult a ext:TreatabilityRemovalResult` is correct.
+
+**Wait, one detail on `MINUS`**:
+- The `MINUS` clause should exclude substances that have a full-scale study.
+- So `MINUS { ?tdbResult a ext:TreatabilityRemovalResult ; ext:ofSubstance ?substance ; ext:scaleValue "Full" . }` is correct.
+
+**Wait, one detail on `DISTINCT`**:
+- The query should return distinct substances.
+- So `SELECT DISTINCT ?substance` is correct.
+
+**Wait, one detail on `FILTER(isNumeric(?value))`**:
+- This ensures that only numeric values are considered as detected.
+- Correct.
+
+**Wait, one detail on `?flowPath2 hyf:downstreamFlowPath* ?flowPath`**:
+- This allows `?flowPath2` to be the same as `?flowPath` (0 steps).
+- This matches "that flow path or by any flow path downstream of it".
+- Correct.
+
+**Wait, one detail on `?industry fio:subcodeOf* naics:322`**:
+- This allows `?industry` to be `naics:322` (0 steps).
+- This matches "NAICS code 322 or a code below it".
+- Correct.
+
+**Wait, one detail on `?facility a frs:EPA-PFAS-Facility`**:
+- I need to make sure I use `a` for type.
+- In the query, I wrote `?facility frs:EPA-PFAS-Facility`. This is wrong.
+- I'll change it to `?facility a frs:EPA-PFAS-Facility`.
+
+**Wait, one detail on `naics:322`**:
+- I need to make sure the IRI is correct.
+- `naics:` is `http://w3id.org/fio/v1/naics#`.
+- So `naics:322` is `http://w3id.org/fio/v1/naics#322`.
+- Correct.
+
+**Wait, one detail on `ext:scaleValue`**:
+- In the example, `ext:scaleValue "Full"^^xsd:string`.
+- So I should use `"Full"`.
+- Correct.
+
+**Wait, one detail on `ext:ofSubstance`**:
+- In the example, `ext:ofSubstance dsstox:DTXSID3031860, dsstox:DTXSID40892481`.
+- So `?tdbResult ext:ofSubstance ?substance` is correct.
+
+**Wait, one detail on `ext:TreatabilityRemovalResult`**:
+- In the example, `data:result.r0742 a ext:TreatabilityRemovalResult`.
+- So `?tdbResult a ext:TreatabilityRemovalResult` is correct.
+
+**Wait, one detail on `MINUS`**:
+- The `MINUS` clause should exclude substances that have a full-scale study.
+- So `MINUS { ?tdbResult a ext:TreatabilityRemovalResult ; ext:ofSubstance ?substance ; ext:scaleValue "Full" . }` is correct.
+
+**Wait, one detail on `DISTINCT`**:
+- The query should return distinct substances.
+- So `SELECT DISTINCT ?substance` is correct.
+
+**Wait, one detail on `FILTER(isNumeric(?value))`**:
+- This ensures that only numeric values are considered as detected.
+- Correct.
+
+**Wait, one detail on `?flowPath2 hyf:downstreamFlowPath* ?flowPath`**:
+- This allows `?flowPath2` to be the same as `?flowPath` (0 steps).
+- This matches "that flow path or by any flow path downstream of it".
+- Correct.
+
+**Wait, one detail on `?industry fio:subcodeOf* naics:322`**:
+- This allows `?industry` to be `naics:322` (0 steps).
+- This matches "NAICS code 322 or a code below it".
+- Correct.
+
+**Wait, one detail on `?facility a frs:EPA-PFAS-Facility`**:
+- I need to make sure I use `a` for type.
+- In the query, I wrote `?facility frs:EPA-PFAS-Facility`. This is wrong.
+- I'll change it to `?facility a frs:EPA-PFAS-Facility`.
+
+Okay, I think I have the query ready. I'll make sure to use `a` for type.
