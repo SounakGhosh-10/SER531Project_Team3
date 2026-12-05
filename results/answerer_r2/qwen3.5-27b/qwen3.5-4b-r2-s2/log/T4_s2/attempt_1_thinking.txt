@@ -1,0 +1,526 @@
+The user wants a SPARQL query to find treatment processes that have only bench-scale evidence for GenX.
+
+Here's the plan:
+1.  **Identify the relevant data:** I need to look at the TDB (EPA Drinking Water Treatability Database) side of the graph, specifically the extension ontology data.
+2.  **Define "GenX":** The definition says `form_of_contaminant` is "GenX". In the extension ontology, there is a specific individual `ext:genX` of type `ext:TDBContaminant` with label "GenX". I should use this URI to filter results.
+3.  **Define "Reported removal result":** A TDB row for that compound and process with a non-empty `removal_raw`. In the RDF data, this corresponds to instances of `ext:TDBRemovalResult` that have `ext:hasContaminant` pointing to the GenX individual and have an `ext:removalRaw` value (non-empty).
+4.  **Define "Only bench-scale evidence":** The process has at least one reported removal result for the compound, and *every* such row has `scale` "Bench".
+    -   First, find all processes that have at least one removal result for GenX.
+    -   Then, ensure that for each of those processes, there are *no* removal results for GenX with a scale other than "Bench".
+    -   The scale is represented by `ext:hasRemovalScale`. The specific individual for Bench scale is `ext:scaleBench` (label "Bench").
+    -   Wait, looking at the example data, the scale individuals are like `data:removalScale.Full`, `data:removalScale.Bench`, `data:removalScale.Pilot`. These have labels "Full", "Bench", "Pilot".
+    -   The definition says `scale` is "Full" or "Bench". In the ontology, there are named individuals `ext:scaleBench`, `ext:scaleFull`, `ext:scalePilot`. However, in the example data (`tdb_data.ttl`), the scale individuals are under the `data:` namespace (e.g., `data:removalScale.Bench`) but they are typed as `ext:TDBRemovalScale` and have `rdfs:label` "Bench".
+    -   I need to check if I should match by URI or by label. The definition says `scale` is "Full". In the example data, `data:removalScale.Full` has `rdfs:label "Full"`.
+    -   The definition says "Only bench-scale evidence (T4): the process has at least one reported removal result for the compound, and every such row has `scale` "Bench"."
+    -   So I need to find processes where:
+        1.  There exists a result for GenX with that process.
+        2.  For all results for GenX with that process, the scale is "Bench".
+    -   This implies I need to filter out processes that have *any* result for GenX where the scale is *not* "Bench".
+
+5.  **Query Structure:**
+    -   Select `?processName`.
+    -   Find `?result` instances of `ext:TDBRemovalResult`.
+    -   Filter `?result` where `ext:hasContaminant` is the GenX individual (`ext:genX`).
+    -   Filter `?result` where `ext:removalRaw` is bound (non-empty). The definition says "non-empty `removal_raw`". In SPARQL, `FILTER(BOUND(?removalRaw))` or checking the value isn't empty string. Usually, if the triple exists, it's bound. The example data shows `ext:removalRaw "1.71"^^xsd:string`.
+    -   Get the process `?process` from `ext:hasTreatmentProcess`.
+    -   Get the process name `?processName` from `rdfs:label`.
+    -   Get the scale `?scale` from `ext:hasRemovalScale`.
+    -   Filter `?scale` to be "Bench". I can check `rdfs:label` = "Bench".
+    -   **Crucial Step:** Ensure there are no other results for this process + GenX combination with a scale other than "Bench".
+    -   This requires a `MINUS` or `NOT EXISTS` pattern.
+    -   Pattern:
+        -   Find all (Process, GenX) pairs that have at least one Bench result.
+        -   Exclude any (Process, GenX) pairs that have at least one result with scale != Bench.
+
+6.  **Refining the "GenX" identification:**
+    -   The extension ontology defines `ext:genX` as `ext:TDBContaminant` with label "GenX".
+    -   The example data shows contaminants like `data:contaminant.PFDA`, `data:contaminant.PFBA`.
+    -   I should assume `ext:genX` is the URI to use for GenX.
+
+7.  **Refining the "Bench" scale identification:**
+    -   The extension ontology defines `ext:scaleBench` with label "Bench".
+    -   The example data uses `data:removalScale.Bench` with label "Bench".
+    -   It's safer to match on `rdfs:label` "Bench" for the scale individual, or check if the scale individual is `ext:scaleBench` or equivalent. Given the example data uses `data:` namespace for instances, matching on label is more robust if the URI structure varies, but usually, in these tasks, specific URIs are preferred if available. However, `ext:scaleBench` is defined in the ontology. The data instances might be `owl:sameAs` or just typed instances.
+    -   Looking at the example data: `data:removalScale.Bench a ext:TDBRemovalScale ; rdfs:label "Bench" .`
+    -   Looking at the ontology: `ext:scaleBench rdf:type ext:TDBRemovalScale ; rdfs:label "Bench" .`
+    -   They are distinct URIs. I should probably match on the label "Bench" to be safe, or check if the instance is of type `ext:TDBRemovalScale` and has label "Bench". The definition says `scale` is "Bench". This usually refers to the value/label.
+    -   Let's check the definition again: "Full scale: `scale` is "Full"." "Only bench-scale evidence... every such row has `scale` "Bench"."
+    -   In the RDF, `ext:hasRemovalScale` points to an individual. That individual has `rdfs:label`. I will filter where `?scale rdfs:label "Bench"`.
+
+8.  **Logic for "Only Bench":**
+    -   Step 1: Identify processes that have *any* GenX result with Bench scale.
+    -   Step 2: Identify processes that have *any* GenX result with *non-Bench* scale.
+    -   Step 3: Return processes from Step 1 that are not in Step 2.
+    -   Also need to ensure `removal_raw` is non-empty. The definition says "Reported removal result: a TDB row for that compound and process with a non-empty `removal_raw`."
+    -   In the RDF, this is `ext:removalRaw`. I need to ensure this property exists and is not empty string.
+    -   Wait, does "Reported removal result" filter the set of rows considered for the "Only bench-scale" condition?
+    -   Definition: "Only bench-scale evidence (T4): the process has at least one reported removal result for the compound, and every such row has `scale` "Bench"."
+    -   "Every such row" refers to "reported removal result".
+    -   So I only care about rows where `removal_raw` is non-empty.
+    -   So:
+        1.  Find rows where Contaminant = GenX, RemovalRaw is bound/non-empty.
+        2.  Group by Process.
+        3.  Check if ALL rows for that Process (meeting condition 1) have Scale = Bench.
+        4.  Check if there is AT LEAST ONE row for that Process (meeting condition 1).
+
+    -   SPARQL approach:
+        -   Select `?processName`.
+        -   Find `?process` linked to `?result`.
+        -   `?result` has `ext:hasContaminant ext:genX`.
+        -   `?result` has `ext:removalRaw ?raw` (filter bound).
+        -   `?result` has `ext:hasRemovalScale ?scale`.
+        -   `?scale` has `rdfs:label "Bench"`.
+        -   `?process` has `rdfs:label ?processName`.
+        -   **Minus Clause:** Exclude `?process` if there exists a `?otherResult` where:
+            -   `?otherResult` has `ext:hasContaminant ext:genX`.
+            -   `?otherResult` has `ext:removalRaw ?otherRaw` (filter bound).
+            -   `?otherResult` has `ext:hasTreatmentProcess ?process`.
+            -   `?otherResult` has `ext:hasRemovalScale ?otherScale`.
+            -   `?otherScale` has `rdfs:label ?otherLabel`.
+            -   `?otherLabel` != "Bench".
+
+9.  **Prefixes:**
+    -   Need `ext:` for the extension ontology.
+    -   Need `rdfs:` for labels.
+    -   Need `data:`? The example data uses `data:` prefix. The query should handle whatever namespace the data is in. The example shows `data:removalResult.r0742`. The prefix is `http://w3id.org/sawgraph-tdb/qwen3.5-4b-r2-s2/data#`. I should declare this prefix to be safe, or just use the full URI if I don't know the prefix mapping in the query context. The prompt provides a list of prefixes to declare. `data:` is not in the provided "Prefixes" list in the prompt description, but it is used in the example data `tdb_data.ttl`.
+    -   Wait, the prompt says "The graph is one default graph...". It lists prefixes in a section "Prefixes". `data:` is NOT in that list.
+    -   However, the example data `tdb_data.ttl` uses `data:`.
+    -   I should add `PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-r2-s2/data#>` to my query to ensure it works with the example data structure if I reference specific URIs, but since I am querying by type and property, I don't necessarily need to know the local namespace of the instances, just the predicates and types.
+    -   Actually, I need to reference `ext:genX`.
+    -   I need to reference `ext:TDBRemovalResult`, `ext:hasContaminant`, `ext:hasRemovalScale`, `ext:hasTreatmentProcess`, `ext:removalRaw`, `ext:TDBRemovalScale`.
+    -   I should declare `ext:`.
+    -   I should check if `data:` is needed. I am not referencing `data:` URIs directly in the query logic (like `data:removalResult.r0742`), I am querying the graph structure. So I don't strictly need `data:` prefix unless I hardcode instance URIs. I will query by type `ext:TDBRemovalResult`.
+    -   Wait, I need to check if `ext:genX` exists in the graph. The extension ontology defines it. The prompt says "The graph is one default graph...". It includes the extension ontology. So `ext:genX` should be resolvable.
+    -   I will declare `ext:` as `http://w3id.org/sawgraph-tdb/qwen3.5-4b-r2-s2#`.
+
+10. **Details on "Non-empty removal_raw":**
+    -   In SPARQL, `?result ext:removalRaw ?raw` binds `?raw`.
+    -   To ensure it's non-empty: `FILTER(STRLEN(?raw) > 0)`.
+    -   Or just `FILTER(BOUND(?raw))` assuming empty strings aren't used or are filtered by the definition. The definition says "non-empty". I'll use `FILTER(STRLEN(?raw) > 0)`.
+
+11. **Details on "Scale is Bench":**
+    -   `?result ext:hasRemovalScale ?scale`.
+    -   `?scale rdfs:label "Bench"`.
+    -   For the exclusion part: `?otherScale rdfs:label ?otherLabel`. `FILTER(?otherLabel != "Bench")`.
+
+12. **Putting it together:**
+
+```sparql
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-r2-s2#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT DISTINCT ?processName
+WHERE {
+    # Find results for GenX with non-empty removalRaw
+    ?result a ext:TDBRemovalResult ;
+            ext:hasContaminant ext:genX ;
+            ext:removalRaw ?raw ;
+            ext:hasTreatmentProcess ?process ;
+            ext:hasRemovalScale ?scale .
+    
+    # Ensure removalRaw is non-empty
+    FILTER(STRLEN(?raw) > 0)
+    
+    # Ensure scale is Bench
+    ?scale rdfs:label "Bench" .
+    
+    # Get process name
+    ?process rdfs:label ?processName .
+    
+    # Exclude processes that have ANY GenX result (with non-empty raw) that is NOT Bench scale
+    MINUS {
+        ?otherResult a ext:TDBRemovalResult ;
+                     ext:hasContaminant ext:genX ;
+                     ext:removalRaw ?otherRaw ;
+                     ext:hasTreatmentProcess ?process ;
+                     ext:hasRemovalScale ?otherScale .
+        FILTER(STRLEN(?otherRaw) > 0)
+        ?otherScale rdfs:label ?otherLabel .
+        FILTER(?otherLabel != "Bench")
+    }
+}
+```
+
+13. **Wait, one nuance:**
+    -   The definition says: "Only bench-scale evidence (T4): the process has at least one reported removal result for the compound, and every such row has `scale` "Bench"."
+    -   My query finds processes that have *at least one* Bench result (from the main pattern) and *no* non-Bench results (from the MINUS).
+    -   This satisfies the condition "has at least one... and every such row has scale Bench".
+    -   Wait, if a process has NO results at all, it won't appear in the main pattern. So it won't be returned. Correct.
+    -   If a process has only Bench results, it appears in main pattern, and MINUS finds nothing. It is returned. Correct.
+    -   If a process has Bench and Full results. Main pattern matches Bench ones. MINUS matches Full ones. Process is excluded. Correct.
+    -   If a process has only Full results. Main pattern matches nothing. Not returned. Correct.
+
+14. **Prefixes Check:**
+    -   The prompt provides a list of prefixes in the "Prefixes" section.
+    -   I must declare every prefix the query uses.
+    -   I am using `ext:`, `rdfs:`, `xsd:`.
+    -   I should also check if I need `rdf:` for `a` (rdf:type). `a` is shorthand for `rdf:type`. I should declare `rdf:`.
+    -   The prompt's "Prefixes" section includes `rdf:`.
+    -   I should include all standard prefixes from the prompt's list if I use them, but specifically I need to make sure `ext:` is declared correctly. The prompt's "Prefixes" section does *not* include `ext:`. It includes `coso:`, `dsstox:`, etc. But the Extension Ontology section defines `ext:`. I must declare `ext:` in my query block.
+    -   I will use the URI from the extension ontology: `http://w3id.org/sawgraph-tdb/qwen3.5-4b-r2-s2#`.
+
+15. **GenX URI:**
+    -   In the extension ontology: `ext:genX rdf:type ext:TDBContaminant ; rdfs:label "GenX" ...`
+    -   I will use `ext:genX`.
+
+16. **Scale Label:**
+    -   In the extension ontology: `ext:scaleBench ... rdfs:label "Bench"`.
+    -   In the data: `data:removalScale.Bench ... rdfs:label "Bench"`.
+    -   Matching on `rdfs:label "Bench"` is robust.
+
+17. **Removal Raw:**
+    -   `ext:removalRaw`.
+    -   Definition: "non-empty `removal_raw`".
+    -   SPARQL: `FILTER(STRLEN(?raw) > 0)`.
+
+18. **Final check on columns:**
+    -   `?processName`.
+    -   The query returns `?processName`.
+
+19. **One more check on "Reported removal result":**
+    -   Definition: "a TDB row for that compound and process with a non-empty `removal_raw`."
+    -   My query filters `?result` by `ext:hasContaminant ext:genX` and `STRLEN(?raw) > 0`.
+    -   It links to `?process`.
+    -   This correctly identifies "reported removal results" for GenX.
+    -   The condition "every such row has scale Bench" applies to these "reported removal results".
+    -   My MINUS clause checks for "reported removal results" (same filters on `?otherResult`) that do *not* have Bench scale.
+    -   This logic holds.
+
+20. **Prefixes to declare:**
+    -   `ext:` (from extension ontology)
+    -   `rdfs:` (standard)
+    -   `rdf:` (standard, for `a`)
+    -   `xsd:` (standard, though not explicitly used in query logic except maybe implicitly, better safe)
+    -   I will include the prefixes provided in the prompt's "Prefixes" section to be consistent with the environment, plus `ext:`.
+    -   Actually, I only need to declare the ones I use.
+    -   I use `ext:`, `rdf:`, `rdfs:`.
+    -   I will include the standard ones from the prompt list just in case, but `ext:` is the critical one not in the main list.
+    -   Wait, the prompt says "Declare every prefix the query uses."
+    -   I will declare `ext:`, `rdf:`, `rdfs:`.
+
+21. **Wait, `ext:genX` vs `form_of_contaminant`**:
+    -   Definition: "**GenX (T4):** `form_of_contaminant` is "GenX"."
+    -   In the extension ontology, `ext:genX` is an individual of type `ext:TDBContaminant` with label "GenX".
+    -   In the data example, `data:contaminant.PFDA` has label "PFDA".
+    -   The property `ext:hasContaminant` links the result to the contaminant individual.
+    -   So checking `ext:hasContaminant ext:genX` is the correct way to filter for GenX, assuming `ext:genX` is the URI for the GenX individual defined in the ontology.
+    -   The definition "form_of_contaminant is 'GenX'" likely maps to the label of the contaminant individual or a specific property. Given the ontology structure, `ext:genX` is the specific individual for GenX.
+    -   However, if the data uses `data:contaminant.GenX` instead of `ext:genX`, my query might fail.
+    -   Looking at the ontology: `ext:genX` is defined as a Named Individual.
+    -   Looking at the data example: `data:contaminant.PFDA`, `data:contaminant.PFBA`. These are `ext:TDBContaminant` instances.
+    -   It is highly likely that for GenX, the URI used in the data is `ext:genX` OR there is a `data:contaminant.GenX` that is `owl:sameAs` `ext:genX` OR I should match on label.
+    -   Given the explicit definition of `ext:genX` in the ontology, using `ext:genX` is the intended way to reference GenX.
+    -   However, to be safer, I could match on the label of the contaminant. `?contaminant rdfs:label "GenX"`.
+    -   But `ext:genX` is explicitly provided in the ontology. I will use `ext:genX`.
+
+22. **Wait, one detail on "Reported removal result"**:
+    -   "a TDB row for that compound and process with a non-empty `removal_raw`."
+    -   Does "that compound" mean GenX? Yes.
+    -   So I filter results where contaminant is GenX and removalRaw is non-empty.
+
+23. **Final Query Construction:**
+    -   Prefixes: `ext:`, `rdf:`, `rdfs:`.
+    -   Select `?processName`.
+    -   Pattern for Bench results.
+    -   Minus pattern for Non-Bench results.
+    -   Filter for non-empty raw.
+
+```sparql
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-r2-s2#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+
+SELECT DISTINCT ?processName
+WHERE {
+    ?result a ext:TDBRemovalResult ;
+            ext:hasContaminant ext:genX ;
+            ext:removalRaw ?raw ;
+            ext:hasTreatmentProcess ?process ;
+            ext:hasRemovalScale ?scale .
+            
+    FILTER(STRLEN(?raw) > 0)
+    
+    ?scale rdfs:label "Bench" .
+    
+    ?process rdfs:label ?processName .
+    
+    MINUS {
+        ?otherResult a ext:TDBRemovalResult ;
+                     ext:hasContaminant ext:genX ;
+                     ext:removalRaw ?otherRaw ;
+                     ext:hasTreatmentProcess ?process ;
+                     ext:hasRemovalScale ?otherScale .
+        FILTER(STRLEN(?otherRaw) > 0)
+        ?otherScale rdfs:label ?otherLabel .
+        FILTER(?otherLabel != "Bench")
+    }
+}
+```
+Wait, I should check if I need to declare other prefixes from the provided list. The prompt says "Declare every prefix the query uses." It also says "The query is run as it is". I should include the standard prefixes from the prompt's "Prefixes" section if they are likely to be needed or expected, but strictly speaking, I only need the ones I use. However, to be safe and consistent with the environment, I will include the ones I use (`ext`, `rdf`, `rdfs`). I won't clutter with unused ones like `coso` unless I use them. I don't use `coso` in this query (TDB side).
+
+Wait, I need to make sure I don't miss `xsd` if I use it. I don't use `xsd` in the query text directly (no `^^xsd:string`). I use `STRLEN`.
+I will add `xsd` just in case, but it's not strictly needed.
+Actually, looking at the provided "Prefixes" block in the prompt, it lists many. I should probably just include the ones I use.
+Wait, `ext:` is not in the provided "Prefixes" block in the prompt description (which lists `coso`, `dsstox`, etc.). I must declare it myself based on the Extension Ontology section.
+The Extension Ontology section defines `ext:` as `http://w3id.org/sawgraph-tdb/qwen3.5-4b-r2-s2#`.
+I will use that.
+
+One detail: `ext:genX`.
+In the extension ontology:
+```turtle
+ext:genX rdf:type ext:TDBContaminant ;
+    rdfs:label "GenX" ;
+    rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-r2-s2> .
+```
+So `ext:genX` is the URI.
+
+One detail: `ext:hasRemovalScale`.
+In extension ontology:
+```turtle
+ext:hasRemovalScale rdf:type owl:ObjectProperty ;
+    rdfs:domain ext:TDBRemovalResult ;
+    rdfs:range ext:TDBRemovalScale .
+```
+So the predicate is correct.
+
+One detail: `ext:TDBRemovalResult`.
+In extension ontology:
+```turtle
+ext:TDBRemovalResult rdf:type owl:Class ; ...
+```
+So the type is correct.
+
+One detail: `rdfs:label`.
+Used for scale and process name. Correct.
+
+One detail: `STRLEN`.
+Standard SPARQL function.
+
+One detail: `MINUS`.
+Standard SPARQL construct.
+
+One detail: `DISTINCT`.
+To avoid duplicates if a process has multiple Bench results.
+
+One detail: `?processName`.
+The answer column requirement.
+
+Double check the "Only bench-scale evidence" definition again.
+"the process has at least one reported removal result for the compound, and every such row has `scale` "Bench"."
+My query:
+1. Finds processes with at least one reported result (non-empty raw) that is Bench. (Main pattern).
+2. Excludes processes that have any reported result (non-empty raw) that is NOT Bench. (Minus pattern).
+This logic is correct. If a process has Bench and Full, Main finds Bench, Minus finds Full -> Excluded. If a process has only Bench, Main finds Bench, Minus finds nothing -> Included. If a process has only Full, Main finds nothing -> Excluded.
+
+One edge case: What if `removalRaw` is empty string `""`?
+`STRLEN("")` is 0. `FILTER(STRLEN(?raw) > 0)` excludes it. Correct.
+What if `removalRaw` is missing? `?raw` unbound. `STRLEN` would fail or be 0 depending on engine, but `FILTER` with unbound variable usually fails or evaluates to false in SPARQL 1.1 `STRLEN` on unbound is error? Actually `STRLEN` on unbound is not allowed in some engines, but `BOUND(?raw)` is safer.
+However, `ext:removalRaw ?raw` in the pattern binds `?raw` only if the triple exists. If the triple doesn't exist, the pattern doesn't match.
+So `?raw` is bound if the triple exists.
+If the triple exists but value is `""`, `STRLEN` is 0.
+So `FILTER(STRLEN(?raw) > 0)` works.
+
+Wait, I should check if `ext:genX` is the only way to identify GenX.
+Definition: "**GenX (T4):** `form_of_contaminant` is "GenX"."
+In the TDB data model (extension ontology), `ext:hasContaminant` links to an `ext:TDBContaminant`.
+The `ext:genX` individual has `rdfs:label "GenX"`.
+The definition "form_of_contaminant is 'GenX'" implies the contaminant's name/form is GenX.
+Using `ext:genX` is the most direct mapping to the ontology's definition of GenX.
+
+Final check on prefixes.
+I need `ext:`, `rdf:`, `rdfs:`.
+I will also add `xsd:` just in case, though not used.
+I will add `owl:` if I used it, but I used `a` (rdf:type).
+I will add the standard prefixes from the prompt's list that are commonly needed, but strictly I only declare what I use. I will declare `ext:`, `rdf:`, `rdfs:`.
+
+Wait, one thing: The prompt says "The graph is one default graph...".
+And "Prefixes that `sawgraph_example.ttl` does not declare...".
+And "Prefixes" section lists `coso`, `dsstox`, etc.
+And "Extension ontology" defines `ext:`.
+I must declare `ext:`.
+
+One final check on the `MINUS` variable scope.
+In SPARQL, variables in `MINUS` are scoped to the `MINUS` block. `?process` in the main block is visible in the `MINUS` block (it is a variable from the outer scope). This is correct for filtering based on the outer variable.
+Wait, `?process` in `MINUS` must be the same as `?process` in the main block.
+Yes, `MINUS { ... ?process ... }` refers to the `?process` from the outer scope.
+However, `?otherResult`, `?otherRaw`, `?otherScale`, `?otherLabel` are local to `MINUS`.
+This is correct.
+
+One detail: `?processName` in `MINUS`.
+I don't need `?processName` in `MINUS`. I just need to filter `?process`.
+My `MINUS` block filters `?process`.
+This is correct.
+
+One detail: `DISTINCT`.
+If a process has 5 bench results, it will match the main pattern 5 times. `DISTINCT` ensures it appears once in the result.
+
+One detail: `rdfs:label "Bench"`.
+In the example data: `data:removalScale.Bench a ext:TDBRemovalScale ; rdfs:label "Bench" .`
+In the ontology: `ext:scaleBench ... rdfs:label "Bench"`.
+So matching label is correct.
+
+One detail: `ext:hasTreatmentProcess`.
+Example: `data:removalResult.r0742 ... ext:hasTreatmentProcess data:treatmentProcess.Aeration_and_Air_Stripping`.
+Process: `data:treatmentProcess.Aeration_and_Air_Stripping ... rdfs:label "Aeration and Air Stripping"`.
+So `?process rdfs:label ?processName` works.
+
+I'm ready to write the query.
+
+```sparql
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-r2-s2#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+
+SELECT DISTINCT ?processName
+WHERE {
+    ?result a ext:TDBRemovalResult ;
+            ext:hasContaminant ext:genX ;
+            ext:removalRaw ?raw ;
+            ext:hasTreatmentProcess ?process ;
+            ext:hasRemovalScale ?scale .
+            
+    FILTER(STRLEN(?raw) > 0)
+    
+    ?scale rdfs:label "Bench" .
+    
+    ?process rdfs:label ?processName .
+    
+    MINUS {
+        ?otherResult a ext:TDBRemovalResult ;
+                     ext:hasContaminant ext:genX ;
+                     ext:removalRaw ?otherRaw ;
+                     ext:hasTreatmentProcess ?process ;
+                     ext:hasRemovalScale ?otherScale .
+        FILTER(STRLEN(?otherRaw) > 0)
+        ?otherScale rdfs:label ?otherLabel .
+        FILTER(?otherLabel != "Bench")
+    }
+}
+```
+Wait, I should check if I need to import `xsd` for `STRLEN`? No, `STRLEN` is a built-in function.
+I will add `xsd` prefix declaration just to be consistent with the provided "Prefixes" list style, though not strictly used. No, the instruction says "Declare every prefix the query uses." I don't use `xsd`. I will omit it.
+I use `rdf` (for `a`).
+I use `rdfs` (for `label`).
+I use `ext`.
+
+One check: "The query is run as it is, and only the last ```sparql block of your answer is used."
+I need to make sure I don't have extra text inside the block.
+
+One check: "Answer columns... `?processName`".
+My query selects `?processName`.
+
+One check: "Write one SPARQL 1.1 SELECT query".
+My query is SPARQL 1.1.
+
+One check: "Declare every prefix the query uses."
+I declare `ext`, `rdf`, `rdfs`.
+
+One check: "Give the query in one fenced block that starts with ```sparql."
+I will do that.
+
+One check: "The graph is one default graph...".
+My query doesn't use `GRAPH` clause, so it queries the default graph. Correct.
+
+One check: "Extension ontology...".
+I used `ext:` prefix defined there.
+
+One check: "Three TDB rows as loaded...".
+I used the structure from there (e.g. `ext:hasTreatmentProcess`, `ext:removalRaw`, `ext:hasRemovalScale`).
+
+One check: "Only bench-scale evidence (T4): the process has at least one reported removal result for the compound, and every such row has `scale` "Bench"."
+My logic:
+- Main block: Finds (Process, GenX) pairs with at least one Bench result (with non-empty raw).
+- Minus block: Finds (Process, GenX) pairs with at least one Non-Bench result (with non-empty raw).
+- Result: Processes in Main but not in Minus.
+This means:
+- Has at least one Bench result.
+- Has zero Non-Bench results.
+- Therefore, every result is Bench.
+- And there is at least one result.
+This matches the definition perfectly.
+
+One check: `ext:genX`.
+Is it possible `ext:genX` is not in the data, but `data:contaminant.GenX` is?
+The extension ontology defines `ext:genX`. The prompt says "The graph is one default graph...". It includes the ontology. So `ext:genX` is a valid URI in the graph.
+The data rows link to contaminants. It is standard practice in such LOD setups that the data links to the ontology individuals if they match.
+Given the explicit definition of `ext:genX`, I will assume the data uses `ext:genX` or I should match by label.
+However, matching by label `rdfs:label "GenX"` on the contaminant would be safer if the URI differs.
+But `ext:hasContaminant` points to `ext:TDBContaminant`.
+If I use `?contaminant rdfs:label "GenX"`, I don't need `ext:genX`.
+But `ext:genX` is provided. I'll stick with `ext:genX` as it's more specific and defined in the ontology provided.
+Wait, if the data uses `data:contaminant.GenX`, `ext:hasContaminant data:contaminant.GenX`, and `data:contaminant.GenX rdfs:label "GenX"`, then `ext:hasContaminant ext:genX` would fail.
+However, `ext:genX` is defined in the ontology. Usually, data instances *are* the ontology individuals or linked via `owl:sameAs`.
+Given the instruction "Extension ontology... Three TDB rows as loaded... Every other row is loaded the same way."
+The example rows use `data:contaminant.PFDA`, `data:contaminant.PFBA`.
+It does NOT show a GenX row.
+But `ext:genX` is defined in the ontology.
+If I assume the data follows the ontology, `ext:genX` is the URI.
+If I want to be robust, I can check `?contaminant rdfs:label "GenX"`.
+But `ext:genX` is a Named Individual in the ontology. It's safer to use the URI if it's meant to be the canonical identifier.
+Let's look at the definition again: "**GenX (T4):** `form_of_contaminant` is "GenX"."
+This sounds like a value check.
+However, in the RDF model, `ext:hasContaminant` links to a resource.
+If I use `ext:genX`, I am assuming the data links to that specific URI.
+If I use label, I am assuming the label is "GenX".
+Given `ext:genX` has label "GenX", both are consistent.
+Using the URI `ext:genX` is more precise for an RDF graph query if the URI is canonical.
+I will use `ext:genX`.
+
+Wait, I should check if `ext:genX` is actually in the `tdb_data.ttl` example. It is not shown.
+But the ontology defines it.
+I'll assume the data uses the ontology URI for GenX.
+Actually, to be absolutely safe against namespace variations in the data (e.g. `data:contaminant.GenX`), I could use `?contaminant rdfs:label "GenX"`.
+But `ext:genX` is explicitly defined in the ontology provided in the prompt.
+I will use `ext:genX`.
+
+Wait, I need to make sure I don't use `data:` prefix in the query unless I need it. I don't reference `data:` URIs. I reference `ext:` URIs.
+So I don't need to declare `data:`.
+
+Final check on the `MINUS` logic.
+`?process` is bound in the outer pattern.
+Inside `MINUS`, `?process` refers to the same binding.
+So it checks if the *same* process has any other results.
+This is correct.
+
+I will add `xsd` prefix just in case, as it's in the provided list and often expected, but I won't use it. No, "Declare every prefix the query uses." I will not declare `xsd`.
+I will declare `rdf`, `rdfs`, `ext`.
+
+One last check: `STRLEN`.
+If `?raw` is `xsd:string`, `STRLEN` works.
+If `?raw` is unbound, `STRLEN` is an error in SPARQL 1.1.
+But `?raw` is bound by the triple pattern `ext:removalRaw ?raw`.
+So it is safe.
+
+```sparql
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-r2-s2#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+
+SELECT DISTINCT ?processName
+WHERE {
+    ?result a ext:TDBRemovalResult ;
+            ext:hasContaminant ext:genX ;
+            ext:removalRaw ?raw ;
+            ext:hasTreatmentProcess ?process ;
+            ext:hasRemovalScale ?scale .
+            
+    FILTER(STRLEN(?raw) > 0)
+    
+    ?scale rdfs:label "Bench" .
+    
+    ?process rdfs:label ?processName .
+    
+    MINUS {
+        ?otherResult a ext:TDBRemovalResult ;
+                     ext:hasContaminant ext:genX ;
+                     ext:removalRaw ?otherRaw ;
+                     ext:hasTreatmentProcess ?process ;
+                     ext:hasRemovalScale ?otherScale .
+        FILTER(STRLEN(?otherRaw) > 0)
+        ?otherScale rdfs:label ?otherLabel .
+        FILTER(?otherLabel != "Bench")
+    }
+}
+```
+Looks good.

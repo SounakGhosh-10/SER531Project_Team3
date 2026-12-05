@@ -1,0 +1,335 @@
+The user wants a SPARQL query to find treatment processes that have only bench-scale evidence for GenX.
+
+1.  **Analyze the question:** "Which treatment processes have only bench-scale evidence for GenX?"
+2.  **Definitions:**
+    *   **GenX:** `form_of_contaminant` is "GenX".
+    *   **Reported removal result:** A TDB row for that compound and process with a non-empty `removal_raw`.
+    *   **Only bench-scale evidence (T4):** The process has at least one reported removal result for the compound, and every such row has `scale` "Bench".
+    *   **Answer columns:** `?processName`.
+3.  **Data Source:** The TDB side of the graph.
+    *   Look at `extension.ttl` for the ontology structure.
+    *   Look at `tdb_data.ttl` for the actual data structure.
+    *   Relevant class: `ext:RemovalResult`.
+    *   Relevant properties:
+        *   `ext:formOfContaminant` (value "GenX")
+        *   `ext:scale` (value "Bench")
+        *   `ext:removalRaw` (must be non-empty)
+        *   `ext:hasTreatmentProcess` -> `ext:TreatmentProcess` -> `ext:treatmentProcessName`.
+4.  **Logic:**
+    *   Find all `ext:RemovalResult` instances where `ext:formOfContaminant` = "GenX" and `ext:removalRaw` is not empty.
+    *   Group by treatment process.
+    *   Ensure that for each process, *all* associated results for GenX have `scale` = "Bench".
+    *   Ensure that there is at least one result (implied by finding the process via results).
+    *   Select the `processName`.
+
+5.  **SPARQL Construction:**
+    *   **SELECT:** `?processName`
+    *   **WHERE:**
+        *   Identify results for GenX.
+        *   `?result a ext:RemovalResult ; ext:formOfContaminant "GenX" ; ext:removalRaw ?raw ; ext:scale ?scale ; ext:hasTreatmentProcess ?process .`
+        *   Filter `?raw` is not empty (BIND or FILTER).
+        *   Get process name: `?process ext:treatmentProcessName ?processName .`
+        *   **Constraint:** We need to ensure *only* bench-scale evidence exists for GenX for that process.
+        *   This usually requires a `NOT EXISTS` subquery or a `HAVING` clause with aggregation.
+        *   Approach 1 (HAVING):
+            *   Group by `?process`, `?processName`.
+            *   Count total results for GenX.
+            *   Count bench results for GenX.
+            *   If total == bench, then only bench.
+            *   Also need to ensure total > 0 (at least one reported removal result).
+        *   Approach 2 (NOT EXISTS):
+            *   Find processes that have at least one GenX result.
+            *   Exclude processes that have *any* GenX result where scale != "Bench".
+            *   Also need to ensure `removalRaw` is not empty.
+
+    *   Let's check the definition of "Reported removal result": "a TDB row for that compound and process with a non-empty `removal_raw`".
+    *   Let's check the definition of "Only bench-scale evidence": "the process has at least one reported removal result for the compound, and every such row has `scale` "Bench"."
+
+    *   So, filter for `ext:removalRaw` != "".
+    *   Filter for `ext:formOfContaminant` = "GenX".
+    *   Group by Process.
+    *   Check if all scales are "Bench".
+
+    *   Query structure using NOT EXISTS:
+        ```sparql
+        SELECT DISTINCT ?processName
+        WHERE {
+            # Find a process that has at least one reported GenX result
+            ?result a ext:RemovalResult ;
+                    ext:formOfContaminant "GenX" ;
+                    ext:removalRaw ?raw ;
+                    ext:hasTreatmentProcess ?process .
+            FILTER(BOUND(?raw) && STRLEN(?raw) > 0) # Non-empty removal_raw
+            
+            ?process ext:treatmentProcessName ?processName .
+            
+            # Ensure no GenX result for this process has scale != "Bench"
+            # AND ensure no GenX result for this process has empty removal_raw? 
+            # Wait, "every such row" refers to "reported removal result". 
+            # So if a row has empty removal_raw, it's not a "reported removal result", so it doesn't count towards the "only bench-scale" constraint?
+            # Definition: "Only bench-scale evidence (T4): the process has at least one reported removal result for the compound, and every such row has `scale` "Bench"."
+            # "such row" refers to "reported removal result".
+            # So we only care about rows where removal_raw is non-empty.
+            
+            FILTER NOT EXISTS {
+                ?result2 a ext:RemovalResult ;
+                         ext:formOfContaminant "GenX" ;
+                         ext:removalRaw ?raw2 ;
+                         ext:hasTreatmentProcess ?process ;
+                         ext:scale ?scale2 .
+                FILTER(BOUND(?raw2) && STRLEN(?raw2) > 0)
+                FILTER(?scale2 != "Bench")
+            }
+        }
+        ```
+    *   Wait, I need to make sure I select the process name correctly.
+    *   The `ext:treatmentProcessName` property is on `ext:TreatmentProcess` instances (according to `extension.ttl` domain `ext:TreatmentProcess`).
+    *   In `tdb_data.ttl` example: `data:treatment_process.Aeration_and_Air_Stripping a ext:TreatmentProcess .` and `ext:treatmentProcessName "Aeration and Air Stripping"^^xsd:string`.
+    *   So `?process` is the `ext:TreatmentProcess` URI.
+
+    *   Refined Query Plan:
+        1.  Select `?processName`.
+        2.  Find `?process` linked to `?result` where `?result` is for "GenX" and has non-empty `removalRaw`.
+        3.  Ensure `?process` has no other `?result2` for "GenX" with non-empty `removalRaw` where `scale` is not "Bench".
+        4.  Get `?processName` from `?process`.
+
+    *   Prefixes needed: `ext:`, `xsd:`, `rdf:`, `rdfs:` (standard ones provided in the prompt's prefix block).
+    *   The prompt provides a list of prefixes. I should use those. `ext:` is defined in `extension.ttl` as `http://w3id.org/sawgraph-tdb/qwen3.5-9b-s1#`. The prompt's prefix block doesn't explicitly list `ext:` but lists others. However, the extension ontology section defines it. I should add `ext:` to the prefix declarations in the query to be safe, or use the full URI. The prompt says "Declare every prefix the query uses." and gives a list of prefixes in the "Prefixes" section, but `ext:` is not in that specific list, it is in the `extension.ttl` section. I will include `ext:` in my query's prefix declaration.
+    *   Wait, looking at the "Prefixes" section provided in the prompt:
+        ```sparql
+        PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+        ...
+        PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+        PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+        PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+        PREFIX fio: <http://w3id.org/fio/v1/fio#>
+        PREFIX naics: <http://w3id.org/fio/v1/naics#>
+        PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+        ```
+        It does not include `ext:`. However, the `extension.ttl` defines `ext:`. I must declare it in my query.
+        Also `data:` prefix is used in `tdb_data.ttl` examples (`data:removal_result.r0742`). I might not need it if I query by type `ext:RemovalResult`.
+        I will add `PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s1#>`.
+
+    *   Wait, I need to check if `ext:treatmentProcessName` is the right property.
+        In `extension.ttl`:
+        ```turtle
+        ext:treatmentProcessName rdf:type owl:DatatypeProperty ;
+            rdfs:label "treatment process name" ;
+            rdfs:comment "The name of the treatment process." ;
+            rdfs:domain ext:TreatmentProcess ;
+            rdfs:isDefinedBy ext:Ontology .
+        ```
+        Yes.
+        In `tdb_data.ttl`:
+        ```turtle
+        data:treatment_process.Aeration_and_Air_Stripping a ext:TreatmentProcess .
+        ext:treatmentProcessName "Aeration and Air Stripping"^^xsd:string ;
+        ```
+        Wait, the example data shows `ext:treatmentProcessName` on the `data:removal_result.r0742` node?
+        Let's check `tdb_data.ttl` snippet 1:
+        ```turtle
+        data:removal_result.r0742 a ext:RemovalResult ;
+            ...
+            ext:hasTreatmentProcess data:treatment_process.Aeration_and_Air_Stripping ;
+            ...
+            ext:treatmentProcessName "Aeration and Air Stripping"^^xsd:string ;
+            ...
+        ```
+        It seems `ext:treatmentProcessName` is asserted on the `RemovalResult` node in the example data, NOT on the `TreatmentProcess` node.
+        However, the ontology says `rdfs:domain ext:TreatmentProcess`.
+        This is a discrepancy between the ontology definition and the example data provided.
+        In SPARQL, I should follow the data structure if possible, or the ontology if the data follows it.
+        The example data clearly puts `ext:treatmentProcessName` on `data:removal_result.r0742` (the `ext:RemovalResult` instance).
+        But it also links `ext:hasTreatmentProcess` to `data:treatment_process.Aeration_and_Air_Stripping`.
+        If I query `?process ext:treatmentProcessName ?processName`, I need to know where the name lives.
+        If the data follows the ontology strictly, it should be on `?process`.
+        If the data follows the example `tdb_data.ttl`, it is on `?result`.
+        The prompt says "Three loaded rows are shown after it." (referring to TDB rows).
+        It also says "The extension ontology declares its own prefixes." and "The graph is one default graph...".
+        Usually, in these tasks, if the example data shows a property on a specific node, I should query that node.
+        However, the ontology definition says domain `ext:TreatmentProcess`.
+        Let's look closely at `tdb_data.ttl` again.
+        Row 1: `data:removal_result.r0742` has `ext:treatmentProcessName "Aeration and Air Stripping"`.
+        Row 2: `data:removal_result.r0001` has `ext:treatmentProcessName "Adsorptive Media"`.
+        Row 3: `data:removal_result.r1647` has `ext:treatmentProcessName "Granular Activated Carbon"`.
+        The `data:treatment_process.*` nodes are created (`a ext:TreatmentProcess`) but do not explicitly show `ext:treatmentProcessName` in the snippet (though they might have it, it's not shown in the snippet for the process nodes).
+        Wait, looking at Row 1:
+        ```turtle
+        data:treatment_process.Aeration_and_Air_Stripping a ext:TreatmentProcess .
+        ```
+        It does NOT show `ext:treatmentProcessName` on the process node in the snippet.
+        It DOES show `ext:treatmentProcessName` on the `RemovalResult` node.
+        So to be safe and match the provided data examples, I should retrieve `?processName` from `?result` (the `ext:RemovalResult`).
+        However, the question asks for "Which treatment processes". If I get the name from the result, it's the same string.
+        But wait, if I group by process, I need to identify the process.
+        The process is identified by `ext:hasTreatmentProcess`.
+        If I select `?processName` from the result, I can just select `DISTINCT ?processName`.
+        But I need to ensure the logic "Only bench-scale evidence" applies to the process.
+        So I need to link results to the process to check the constraint.
+        
+        Plan:
+        1. Find `?result` (GenX, non-empty raw).
+        2. Get `?process` via `ext:hasTreatmentProcess`.
+        3. Get `?processName` via `ext:treatmentProcessName` on `?result` (based on data example) OR on `?process` (based on ontology).
+        Given the data example explicitly puts it on `?result`, I will use `?result ext:treatmentProcessName ?processName`.
+        Wait, if I use `?result`, I might get duplicates if there are multiple results for the same process (which there might be).
+        I need `DISTINCT ?processName`.
+        
+        Let's re-read the definition of "Only bench-scale evidence".
+        "the process has at least one reported removal result for the compound, and every such row has `scale` "Bench"."
+        So I need to group by process to check the "every such row" condition.
+        
+        Query Logic:
+        ```sparql
+        SELECT DISTINCT ?processName
+        WHERE {
+            # Identify the process via a reported GenX result
+            ?result a ext:RemovalResult ;
+                    ext:formOfContaminant "GenX" ;
+                    ext:removalRaw ?raw ;
+                    ext:hasTreatmentProcess ?process ;
+                    ext:treatmentProcessName ?processName .
+            FILTER(BOUND(?raw) && STRLEN(?raw) > 0)
+            
+            # Check that NO GenX reported result for this process has scale != "Bench"
+            FILTER NOT EXISTS {
+                ?otherResult a ext:RemovalResult ;
+                             ext:formOfContaminant "GenX" ;
+                             ext:removalRaw ?otherRaw ;
+                             ext:hasTreatmentProcess ?process ;
+                             ext:scale ?otherScale .
+                FILTER(BOUND(?otherRaw) && STRLEN(?otherRaw) > 0)
+                FILTER(?otherScale != "Bench")
+            }
+        }
+        ```
+        Wait, I need to check if `ext:treatmentProcessName` is available on `?process` or `?result`.
+        In the example data:
+        `data:removal_result.r0742` has `ext:treatmentProcessName`.
+        `data:treatment_process.Aeration_and_Air_Stripping` does NOT show it in the snippet.
+        So I will fetch it from `?result`.
+        However, `?result` is bound in the outer block.
+        If I use `FILTER NOT EXISTS`, `?process` is bound.
+        I need to make sure `?processName` is bound for the selected row.
+        Since I use `DISTINCT`, it will return unique names.
+        
+        One detail: `ext:formOfContaminant` is "GenX".
+        In the example data, `ext:formOfContaminant` is "PFDA", "PFBA", "PFPrS".
+        I assume "GenX" exists in the full graph.
+        
+        Is there any other constraint?
+        "Reported removal result": non-empty `removal_raw`.
+        "Only bench-scale evidence": at least one reported result, every such row has `scale` "Bench".
+        My query ensures at least one (the `?result` in the main pattern) and ensures no non-bench exists (the `NOT EXISTS`).
+        This satisfies the condition.
+        
+        Wait, I need to check if `ext:treatmentProcessName` is the best way to get the name.
+        The ontology says `rdfs:domain ext:TreatmentProcess`.
+        The data shows it on `ext:RemovalResult`.
+        Usually, data might be inconsistent with ontology in these tasks. I should trust the data example for property location if it's explicit.
+        However, `?process` is the `ext:TreatmentProcess` resource.
+        If the data is consistent with the ontology, `?process ext:treatmentProcessName ?processName` should work.
+        If the data is consistent with the example, `?result ext:treatmentProcessName ?processName` works.
+        Given the snippet explicitly shows it on `RemovalResult` and NOT on `TreatmentProcess`, I will use `?result`.
+        Actually, looking at `extension.ttl`:
+        `ext:treatmentProcessName` domain `ext:TreatmentProcess`.
+        But in `tdb_data.ttl`:
+        `data:removal_result.r0742` ... `ext:treatmentProcessName "Aeration and Air Stripping"^^xsd:string`.
+        This is a direct contradiction.
+        However, since I am writing a query over "this graph" (which includes the loaded data), and the example data shows the property on `RemovalResult`, I should query `RemovalResult`.
+        Wait, if I query `?result ext:treatmentProcessName ?processName`, I get the name associated with that result.
+        If there are multiple results for the same process, they should have the same name.
+        Using `DISTINCT` handles duplicates.
+        
+        Wait, I should check if `ext:scale` is on `?result`.
+        Example: `ext:scale "Full"^^xsd:string`. Yes.
+        
+        One more check: `removal_raw` non-empty.
+        Example: `ext:removalRaw "<-33#"^^xsd:string`.
+        Example 2: `ext:removalRaw "1.71"^^xsd:string`.
+        Example 3: `ext:removalRaw "90#"^^xsd:string`.
+        All are non-empty strings.
+        So `FILTER(BOUND(?raw) && STRLEN(?raw) > 0)` is correct.
+        
+        One detail on `ext:formOfContaminant`: "GenX".
+        Is it case sensitive? Usually yes in SPARQL string literals.
+        Definition says: `form_of_contaminant` is "GenX".
+        So `ext:formOfContaminant "GenX"`.
+        
+        Prefixes:
+        I need to declare `ext:`.
+        I need to declare `xsd:` (standard).
+        I need to declare `rdf:` (standard).
+        I need to declare `rdfs:` (standard).
+        The prompt's "Prefixes" block includes `rdf`, `rdfs`, `xsd` (implied by `xsd:` in `Prefixes` block? No, `xsd:` is in the block).
+        Wait, the "Prefixes" block in the prompt:
+        ```sparql
+        PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+        ...
+        ```
+        Yes, `xsd` is there.
+        `ext:` is NOT in the "Prefixes" block, but is in `extension.ttl`. I must add it.
+        
+        Final check on query logic.
+        Select `?processName`.
+        Where `?result` is GenX, non-empty raw, linked to `?process`.
+        Name from `?result`.
+        Not exists `?otherResult` for `?process` where GenX, non-empty raw, scale != "Bench".
+        
+        Wait, if `?result` has `scale` "Bench", it passes the main pattern.
+        The `NOT EXISTS` checks if there are ANY `?otherResult` for `?process` that violate the condition.
+        This covers the "every such row" part.
+        The main pattern covers the "at least one" part.
+        This seems correct.
+        
+        One nuance: `ext:hasTreatmentProcess` links `RemovalResult` to `TreatmentProcess`.
+        `?process` is the `TreatmentProcess` URI.
+        `?result` is the `RemovalResult` URI.
+        If I get `?processName` from `?result`, I don't need to traverse to `?process` to get the name, but I need `?process` to enforce the `NOT EXISTS` constraint (grouping by process).
+        So `?result ext:hasTreatmentProcess ?process` is necessary.
+        
+        Wait, what if `ext:treatmentProcessName` is only on `TreatmentProcess` in the actual graph, and the example `tdb_data.ttl` snippet is misleading or partial?
+        The prompt says "Three loaded rows are shown after it." (referring to TDB rows).
+        It says "Every other row is loaded the same way."
+        This implies the structure in `tdb_data.ttl` is the ground truth for how data is loaded.
+        In `tdb_data.ttl`, `ext:treatmentProcessName` is on `RemovalResult`.
+        So I will use `?result ext:treatmentProcessName ?processName`.
+        
+        Wait, I should check if `?processName` is defined on `?process` in the ontology.
+        `ext:treatmentProcessName` domain `ext:TreatmentProcess`.
+        If the data follows the ontology, `?process ext:treatmentProcessName ?processName` would be valid.
+        If the data follows the example, `?result ext:treatmentProcessName ?processName` is valid.
+        Since I must query the graph, and the graph contains the loaded data...
+        If I query `?process ext:treatmentProcessName ?processName` and it's not there, I get no results.
+        If I query `?result ext:treatmentProcessName ?processName` and it's not there, I get no results.
+        Given the explicit instruction "Three loaded rows are shown... Every other row is loaded the same way", I should trust the data structure shown.
+        In the data structure shown, `ext:treatmentProcessName` is on `RemovalResult`.
+        So I will use `?result`.
+        
+        Wait, I need to check if `ext:scale` is on `RemovalResult`.
+        Yes, `ext:scale "Full"^^xsd:string` on `data:removal_result.r0742`.
+        
+        Wait, I need to check if `ext:formOfContaminant` is on `RemovalResult`.
+        Yes, `ext:formOfContaminant "PFDA"^^xsd:string`.
+        
+        Okay, I'm confident in the property locations based on `tdb_data.ttl`.
+        
+        One more thing: `removalRaw` non-empty.
+        In `tdb_data.ttl`, `ext:removalRaw` is always present in the examples.
+        But the definition says "with a non-empty `removal_raw`".
+        So `FILTER(BOUND(?raw) && STRLEN(?raw) > 0)` is good practice.
+        
+        Final check on variable names.
+        Answer columns: `?processName`.
+        
+        One detail: `ext:` prefix.
+        I will add `PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s1#>`.
+        
+        Wait, I need to check if `ext:formOfContaminant` value is exactly "GenX".
+        Definition: `form_of_contaminant` is "GenX".
+        So `ext:formOfContaminant "GenX"`.
+        
+        Wait, in the example data, `ext:formOfContaminant` has `^^xsd:string`.
+        In SPARQL, `"GenX"` matches `"GenX"^^xsd:string`.
+        
+        Okay, ready to write.

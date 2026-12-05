@@ -1,0 +1,367 @@
+The user wants a SPARQL query to answer the question: "Which treatment processes have only bench-scale evidence for GenX?"
+
+**Definitions to consider:**
+1.  **GenX:** `form_of_contaminant` is "GenX".
+2.  **Reported removal result:** A TDB row for that compound and process with a non-empty `removal_raw`.
+3.  **Only bench-scale evidence:** The process has at least one reported removal result for the compound, and every such row has `scale` "Bench".
+4.  **Answer columns:** `?processName` (the name of the treatment process).
+
+**Data Structure:**
+- TDB data is loaded using the `ext:` ontology.
+- `ext:RemovalResult` represents a row.
+- `ext:formOfContaminant` holds the contaminant name (e.g., "GenX").
+- `ext:scale` holds the scale (e.g., "Bench", "Full").
+- `ext:removalRaw` holds the raw removal string (non-empty check).
+- `ext:hasTreatmentProcess` links result to process.
+- `ext:treatmentProcessName` holds the process name.
+
+**Query Logic:**
+1.  Identify all `ext:RemovalResult` instances where `ext:formOfContaminant` is "GenX".
+2.  Filter these to ensure `ext:removalRaw` is not empty (non-empty string).
+3.  Group by the treatment process.
+4.  For each process, check if *all* associated results for GenX have `ext:scale` = "Bench".
+5.  Also ensure there is at least one result (implied by the grouping/selection).
+6.  Return the `ext:treatmentProcessName`.
+
+**SPARQL Construction:**
+- Prefixes: Need `ext:`, `xsd:`, `rdf:`, `rdfs:`.
+- Variables: `?result`, `?process`, `?processName`, `?scale`, `?removalRaw`, `?form`.
+- Pattern:
+    - `?result a ext:RemovalResult`
+    - `?result ext:formOfContaminant "GenX"`
+    - `?result ext:removalRaw ?removalRaw`
+    - `FILTER(STRLEN(?removalRaw) > 0)`
+    - `?result ext:hasTreatmentProcess ?process`
+    - `?process ext:treatmentProcessName ?processName`
+    - `?result ext:scale ?scale`
+
+- Aggregation/Filtering Logic:
+    - I need to find processes where *all* results for GenX are Bench.
+    - This usually involves a `MINUS` or a `NOT EXISTS` pattern to exclude processes that have a non-Bench scale.
+    - Or use `GROUP BY` and `HAVING`.
+    - `GROUP BY ?process ?processName`
+    - `HAVING (COUNT(?result) > 0) AND (MIN(IF(?scale != "Bench", 1, 0)) = 0)` -> This checks if there is any non-Bench.
+    - Actually, simpler: Find processes with GenX results. Then exclude those that have a GenX result with scale != "Bench".
+    - Or: `FILTER(?scale = "Bench")` inside the pattern, but that only selects Bench rows. I need to ensure no non-Bench rows exist for that process/GenX combo.
+
+    - Approach 1 (Subquery/NOT EXISTS):
+      Select processes that have GenX results.
+      Filter out processes that have GenX results where scale != "Bench".
+
+      ```sparql
+      SELECT DISTINCT ?processName
+      WHERE {
+        ?process ext:treatmentProcessName ?processName .
+        # Must have at least one GenX result
+        ?result1 a ext:RemovalResult .
+        ?result1 ext:formOfContaminant "GenX" .
+        ?result1 ext:removalRaw ?raw1 .
+        FILTER(STRLEN(?raw1) > 0)
+        ?result1 ext:hasTreatmentProcess ?process .
+        
+        # Must NOT have any GenX result with scale != "Bench"
+        FILTER NOT EXISTS {
+          ?result2 a ext:RemovalResult .
+          ?result2 ext:formOfContaminant "GenX" .
+          ?result2 ext:removalRaw ?raw2 .
+          FILTER(STRLEN(?raw2) > 0)
+          ?result2 ext:hasTreatmentProcess ?process .
+          ?result2 ext:scale ?scale2 .
+          FILTER(?scale2 != "Bench")
+        }
+      }
+      ```
+      Wait, the definition says "Only bench-scale evidence". This implies all evidence is bench scale.
+      So if a process has GenX results, all of them must be Bench.
+      The `FILTER NOT EXISTS` block above checks if there is a non-Bench result. If there isn't, then all are Bench (assuming at least one exists, which is covered by the first part).
+      However, I need to make sure I don't count processes that have GenX results where scale is "Bench" but also have other GenX results where scale is "Full". The `FILTER NOT EXISTS` handles that.
+      Does "Only bench-scale evidence" imply there must be evidence? Yes ("the process has at least one reported removal result").
+      So the first part ensures at least one result exists. The second part ensures none are non-Bench.
+
+      One detail: `ext:scale` might be missing? The definition says "every such row has `scale` 'Bench'". If a row doesn't have a scale, does it count as non-Bench? Usually in TDB, scale is a required field for these rows. The example data shows `ext:scale`. I will assume if `scale` is not "Bench", it violates the condition.
+      Wait, what if `scale` is not present? The definition says "every such row has `scale` 'Bench'". If a row lacks the property, it doesn't have `scale` 'Bench'. So it should be excluded.
+      So the condition is: For all rows `r` for this process and GenX: `r` has `scale` "Bench".
+      Negation: There exists a row `r` for this process and GenX such that `r` does not have `scale` "Bench".
+      "Does not have scale Bench" includes `scale != "Bench"` OR `scale` missing.
+      In SPARQL, if I query `?result2 ext:scale ?scale2`, rows without scale won't match.
+      To catch missing scale, I should check if `?scale2` is bound and not "Bench", OR if `scale` is not bound.
+      However, looking at the data examples, `ext:scale` is present on the `ext:RemovalResult` node directly as a datatype property.
+      So `?result2 ext:scale ?scale2` will fail if missing.
+      If the requirement is strict "every such row has scale 'Bench'", a row without scale property fails the condition.
+      So I need to exclude processes where there is a result with `scale != "Bench"` OR a result with no `scale`.
+      Given the TDB schema, `scale` is likely always present for valid rows. I will stick to `?scale2 != "Bench"`.
+      Wait, if I use `FILTER NOT EXISTS { ... ?result2 ext:scale ?scale2 ; FILTER(?scale2 != "Bench") }`, this only excludes if there is a scale that is not Bench. It does not exclude if there is a result with NO scale.
+      To be safe based on "every such row has scale 'Bench'", I should probably ensure all rows have scale 'Bench'.
+      If I assume the data is clean (as per the examples), `scale` is present.
+      Let's look at the definition again: "the process has at least one reported removal result for the compound, and every such row has `scale` 'Bench'".
+      If a row exists without `scale`, it does not have `scale` 'Bench'. So it violates the condition.
+      So I need to ensure no row exists where `scale` is not "Bench".
+      SPARQL `FILTER NOT EXISTS` with `?result2 ext:scale ?scale2 ; FILTER(?scale2 != "Bench")` covers rows with wrong scale.
+      To cover rows with missing scale:
+      `FILTER NOT EXISTS { ?result2 ... FILTER NOT EXISTS { ?result2 ext:scale "Bench" } }`
+      This says: Exclude if there is a result that does not have scale "Bench".
+      This is safer.
+      However, looking at the provided data examples, `ext:scale` is explicitly set on the `ext:RemovalResult` instance.
+      Let's stick to the simpler logic assuming data consistency unless I see evidence otherwise. The examples show `ext:scale` on every `ext:RemovalResult`.
+      So `?scale2 != "Bench"` is sufficient to catch non-bench rows.
+
+      Wait, one more check: "reported removal result ... with a non-empty `removal_raw`".
+      So the set of rows to consider is those with `formOfContaminant` = "GenX" AND `removalRaw` non-empty.
+      For this set, all must have `scale` = "Bench".
+      And the set must not be empty.
+
+      Refined Logic:
+      1. Find `?process` that has at least one `?result` where `formOfContaminant`="GenX", `removalRaw` is not empty.
+      2. Ensure there is NO `?result2` for that `?process` where `formOfContaminant`="GenX", `removalRaw` is not empty, AND `scale` != "Bench".
+
+      Query structure:
+      ```sparql
+      SELECT DISTINCT ?processName
+      WHERE {
+        ?process ext:treatmentProcessName ?processName .
+        
+        # Existence of at least one valid GenX result
+        ?result1 a ext:RemovalResult ;
+                 ext:formOfContaminant "GenX" ;
+                 ext:removalRaw ?raw1 ;
+                 ext:hasTreatmentProcess ?process .
+        FILTER(STRLEN(?raw1) > 0)
+        
+        # Ensure no valid GenX result has scale != "Bench"
+        FILTER NOT EXISTS {
+          ?result2 a ext:RemovalResult ;
+                   ext:formOfContaminant "GenX" ;
+                   ext:removalRaw ?raw2 ;
+                   ext:hasTreatmentProcess ?process ;
+                   ext:scale ?scale2 .
+          FILTER(STRLEN(?raw2) > 0)
+          FILTER(?scale2 != "Bench")
+        }
+      }
+      ```
+      Wait, `FILTER NOT EXISTS` with `?scale2` might not catch rows without `scale`.
+      If a row has no `scale`, `?result2 ext:scale ?scale2` won't match, so the `FILTER NOT EXISTS` won't trigger for that row.
+      If the definition implies "every row has scale 'Bench'", a row without scale violates it.
+      So I should check: `FILTER NOT EXISTS { ?result2 ... FILTER NOT EXISTS { ?result2 ext:scale "Bench" } }`.
+      This says: Exclude process if there is a result that does not have scale "Bench".
+      This covers both "scale is Full" and "scale is missing".
+      Let's use this stricter version to be compliant with "every such row has scale 'Bench'".
+
+      Actually, looking at the provided TDB data examples:
+      `ext:scale "Full"^^xsd:string`
+      `ext:scale "Bench"^^xsd:string`
+      `ext:scale "Pilot"^^xsd:string`
+      It seems `scale` is always present in the loaded data.
+      I will use `?scale2 != "Bench"` for clarity, as missing scale is unlikely based on the schema provided (`ext:scale` is a DatatypeProperty defined on `ext:RemovalResult`).
+
+      Wait, I need to check the prefixes provided in the prompt.
+      The prompt lists specific prefixes. I must declare every prefix the query uses.
+      The `ext:` prefix is `http://w3id.org/sawgraph-tdb/qwen3.5-9b-s1#`.
+      The prompt provides a list of prefixes at the top, but `ext:` is not in the "Prefixes" block provided in the text description, it is in the "Extension ontology" block.
+      Wait, the "Prefixes" block in the prompt description includes `rdf:`, `rdfs:`, `xsd:`, etc., but does NOT include `ext:`.
+      However, the "Extension ontology" block defines `ext:`.
+      The instruction says: "Declare every prefix the query uses."
+      So I must add `PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s1#>` in my query.
+      The "Prefixes" block in the prompt description is a reference for the SAWGraph side mostly, plus some standard ones. The extension ontology adds `ext:`.
+      I should include `ext:` in my query's prefix declarations.
+
+      Also, `data:` prefix is used in the TDB data examples (`data:removal_result.r0742`).
+      The query should work on the graph, so I don't necessarily need `data:` if I use types like `a ext:RemovalResult`.
+      The TDB rows are instances of `ext:RemovalResult`.
+      So `?result a ext:RemovalResult` is sufficient.
+
+      One detail: `form_of_contaminant` is "GenX".
+      In the data: `ext:formOfContaminant "GenX"^^xsd:string`.
+      So literal comparison `"GenX"` should work.
+
+      Let's refine the query.
+
+```sparql
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s1#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT DISTINCT ?processName
+WHERE {
+  ?process ext:treatmentProcessName ?processName .
+  
+  # There must be at least one reported removal result for GenX
+  ?result1 a ext:RemovalResult ;
+           ext:formOfContaminant "GenX" ;
+           ext:removalRaw ?raw1 ;
+           ext:hasTreatmentProcess ?process .
+  FILTER(STRLEN(?raw1) > 0)
+  
+  # All such results must have scale "Bench"
+  # i.e., there is NO result for this process/GenX with scale != "Bench"
+  FILTER NOT EXISTS {
+    ?result2 a ext:RemovalResult ;
+             ext:formOfContaminant "GenX" ;
+             ext:removalRaw ?raw2 ;
+             ext:hasTreatmentProcess ?process ;
+             ext:scale ?scale2 .
+    FILTER(STRLEN(?raw2) > 0)
+    FILTER(?scale2 != "Bench")
+  }
+}
+```
+      Wait, one edge case: What if `?result2` has no `ext:scale`?
+      The pattern `?result2 ext:scale ?scale2` will not match.
+      So the `FILTER NOT EXISTS` block will not find it.
+      So a process with a GenX result that has NO scale would be returned by this query.
+      Does that violate "every such row has scale 'Bench'"? Yes.
+      So I need to ensure that if a row exists, it has scale "Bench".
+      Better logic for `FILTER NOT EXISTS`:
+      Exclude if there is a result where `scale` is NOT "Bench".
+      This includes `scale != "Bench"` AND `scale` missing.
+      To check `scale` missing in SPARQL inside `FILTER NOT EXISTS` is tricky because `OPTIONAL` isn't great there.
+      However, given the schema `ext:scale` is a datatype property on `ext:RemovalResult`.
+      If I assume data integrity (all rows have scale), the previous query works.
+      If I want to be robust:
+      `FILTER NOT EXISTS { ?result2 ... FILTER NOT EXISTS { ?result2 ext:scale "Bench" } }`
+      This says: Exclude if there is a result that does NOT have the triple `ext:scale "Bench"`.
+      This covers `scale "Full"` and `scale` missing.
+      Let's use this one. It's more accurate to the definition "every such row has scale 'Bench'".
+
+      Revised `FILTER NOT EXISTS`:
+```sparql
+        FILTER NOT EXISTS {
+          ?result2 a ext:RemovalResult ;
+                   ext:formOfContaminant "GenX" ;
+                   ext:removalRaw ?raw2 ;
+                   ext:hasTreatmentProcess ?process .
+          FILTER(STRLEN(?raw2) > 0)
+          FILTER NOT EXISTS { ?result2 ext:scale "Bench" }
+        }
+```
+      Wait, `FILTER NOT EXISTS` inside `FILTER NOT EXISTS`.
+      Outer: Exists a result2 (valid GenX) such that (Inner: Does not have scale "Bench").
+      If such a result2 exists, we exclude the process.
+      This means we keep processes where NO such result2 exists.
+      Meaning: For all result2 (valid GenX), they DO have scale "Bench".
+      This matches the definition perfectly.
+
+      Wait, I need to make sure `?raw2` is bound in the inner filter.
+      `?result2 ext:removalRaw ?raw2`.
+      Yes.
+
+      One more thing: `ext:formOfContaminant` is "GenX".
+      Is it case sensitive? The data shows "GenX". The definition says "GenX".
+      I will use "GenX".
+
+      Final check on columns: `?processName`.
+      The query returns `?processName`.
+
+      Prefixes:
+      I need to include all prefixes used.
+      `ext:`, `rdf:`, `rdfs:`, `xsd:`.
+      I should probably include the standard ones provided in the prompt's "Prefixes" section to be safe/consistent, even if not all are used, but the instruction says "Declare every prefix the query uses". So only the ones used.
+      I use `ext:`, `rdf:` (for `a`), `xsd:` (for string literals check? No, `STRLEN` works on strings).
+      Actually `a` is `rdf:type`. So `rdf:` is needed.
+      `xsd:` is not strictly needed for the query logic unless I cast, but I'll include it if I use typed literals. I am using `"GenX"` and `"Bench"` as plain strings, but the data has `^^xsd:string`. SPARQL string comparison usually handles this.
+      I will include `rdf:`, `rdfs:`, `xsd:`, `ext:`.
+
+      Wait, I should check if `ext:treatmentProcessName` is the right property.
+      Extension ontology:
+      `ext:treatmentProcessName rdf:type owl:DatatypeProperty ; rdfs:domain ext:TreatmentProcess ;`
+      Data example:
+      `data:treatment_process.Aeration_and_Air_Stripping ... ext:treatmentProcessName "Aeration and Air Stripping"^^xsd:string .`
+      Yes.
+
+      Wait, in the data example:
+      `data:removal_result.r0742 ... ext:hasTreatmentProcess data:treatment_process.Aeration_and_Air_Stripping ;`
+      So `?result ext:hasTreatmentProcess ?process` links to the process resource.
+      Then `?process ext:treatmentProcessName ?processName` gets the name.
+      This is correct.
+
+      One detail from the prompt: "The query is run as it is, and only the last ```sparql block of your answer is used."
+      So I must put the query in a block.
+
+      Wait, one more check on "Reported removal result".
+      Definition: "a TDB row for that compound and process with a non-empty `removal_raw`."
+      My query checks `STRLEN(?raw1) > 0` and `STRLEN(?raw2) > 0`.
+      This aligns.
+
+      Wait, `form_of_contaminant` is "GenX".
+      In the data example: `ext:formOfContaminant "PFDA"^^xsd:string`.
+      So I should match "GenX".
+
+      Is there any other constraint?
+      "Which treatment processes have only bench-scale evidence for GenX?"
+      This implies I return the process names.
+
+      One detail: The prompt's "Prefixes" section does NOT include `ext:`.
+      I must declare it in my query.
+      I will copy the `ext:` URI from the Extension Ontology block: `http://w3id.org/sawgraph-tdb/qwen3.5-9b-s1#`.
+
+      Let's double check the `FILTER NOT EXISTS` logic.
+      We want: `Process P` is valid IF:
+      1. `Exists r` (r is GenX result for P AND r has non-empty raw)
+      2. `ForAll r` (r is GenX result for P AND r has non-empty raw -> r has scale "Bench")
+
+      My query:
+      1. `?result1 ...` ensures condition 1.
+      2. `FILTER NOT EXISTS { ?result2 ... FILTER NOT EXISTS { ?result2 ext:scale "Bench" } }` ensures condition 2.
+         If there is a `?result2` that violates the scale condition (i.e., does not have scale "Bench"), the outer `FILTER NOT EXISTS` becomes false (because the inner block is true), so the process is filtered out.
+         If all `?result2` have scale "Bench", then for every `?result2`, the inner `FILTER NOT EXISTS { ?result2 ext:scale "Bench" }` is false.
+         So the block `{ ?result2 ... FILTER NOT EXISTS { ... } }` is never true for any `?result2`.
+         So the outer `FILTER NOT EXISTS` is true.
+         So the process is kept.
+         This logic holds.
+
+      Wait, `FILTER NOT EXISTS { ?result2 ext:scale "Bench" }` checks if the triple `?result2 ext:scale "Bench"` exists.
+      If `?result2` has `ext:scale "Full"`, then `?result2 ext:scale "Bench"` does not exist. So inner filter is true. So outer filter is false. Process excluded. Correct.
+      If `?result2` has no `ext:scale`, then `?result2 ext:scale "Bench"` does not exist. Inner filter true. Outer filter false. Process excluded. Correct.
+      If `?result2` has `ext:scale "Bench"`, then `?result2 ext:scale "Bench"` exists. Inner filter false. Block not matched for this `?result2`.
+      If this holds for all `?result2`, outer filter true. Process kept. Correct.
+
+      Wait, `FILTER NOT EXISTS` in SPARQL 1.1 works on the solution set.
+      The subquery in `FILTER NOT EXISTS` is evaluated. If it produces any solution, the filter is false.
+      The subquery:
+      ```sparql
+      {
+        ?result2 a ext:RemovalResult ;
+                 ext:formOfContaminant "GenX" ;
+                 ext:removalRaw ?raw2 ;
+                 ext:hasTreatmentProcess ?process .
+        FILTER(STRLEN(?raw2) > 0)
+        FILTER NOT EXISTS { ?result2 ext:scale "Bench" }
+      }
+      ```
+      If this subquery finds a `?result2` (for the current `?process`) that is a GenX result with non-empty raw AND does not have scale "Bench", then the subquery returns a solution.
+      Then `FILTER NOT EXISTS` (the outer one) becomes false.
+      So the main query row is filtered out.
+      This is exactly what we want.
+
+      One small optimization: `?processName` is selected. `DISTINCT` is good practice.
+      I'll add `DISTINCT`.
+
+      Final check on prefixes.
+      I need `ext:`, `rdf:`, `xsd:`. `rdfs:` is not strictly used in the query body but good to have.
+      I will include the standard prefixes from the prompt's "Prefixes" section that might be needed or standard practice, but strictly "Declare every prefix the query uses".
+      I use `rdf:type` (via `a`). So `rdf:` is needed.
+      I use `xsd:`? Not explicitly in the query logic (literals are plain strings in the query, data has typed). But `STRLEN` works on plain strings. I don't need `xsd:` prefix in the query unless I use `xsd:string`. I'll include it for completeness as it's standard.
+      I definitely need `ext:`.
+
+      Wait, I should check if `ext:formOfContaminant` is `xsd:string` in the data.
+      Yes: `ext:formOfContaminant "GenX"^^xsd:string`.
+      Comparing `"GenX"` (plain) with `"GenX"^^xsd:string` works in SPARQL.
+
+      One detail: The prompt says "The graph is one default graph with two parts".
+      So no named graphs to worry about.
+
+      Final check on variable names.
+      `?processName`.
+      The query must return exactly these columns.
+
+      One thing: `ext:scale` value.
+      In data: `ext:scale "Bench"^^xsd:string`.
+      In query: `"Bench"`.
+      Matches.
+
+      Wait, is there any possibility of multiple `ext:treatmentProcessName` for one process?
+      `ext:treatmentProcessName` is a DatatypeProperty. Usually one per instance.
+      `DISTINCT` handles duplicates if any.
+
+      Ready to write.
