@@ -26,7 +26,7 @@ first run with. A query that hits it, fails, or does not parse counts as no answ
 answer set). Scoring follows slm/answer_keys.json (slm/score_answers.py). Queries run several at
 a time; each has its own process and opens the graph read-only.
 
-The job runs four queries at a time with 96 GB. The first two human-to-human controls of method B
+The job runs eight queries at a time (one per CPU) with 96 GB. The first two human-to-human controls of method B
 (jobs 3196001: 32 GB, nine at a time; 3196558: 96 GB, four at a time) had the same timings and the
 same three timeouts, so the run conditions were not the cause. The cause was the form of the
 rewritten queries (a variable with a FILTER where the gold query has a constant in the triple
@@ -149,7 +149,7 @@ def main():
     ap.add_argument("mode", choices=["answerer", "ported"])
     ap.add_argument("--graph", required=True)
     ap.add_argument("--answerers", nargs="*")
-    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--timeout", type=int, default=TIMEOUT_S)
     ap.add_argument("--redo", action="store_true", help="answerer mode: score again runs that have a score")
     ap.add_argument("--require-exact", action="store_true",
