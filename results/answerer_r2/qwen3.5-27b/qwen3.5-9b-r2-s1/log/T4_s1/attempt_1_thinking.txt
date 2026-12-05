@@ -1,0 +1,442 @@
+The user wants a SPARQL query to answer the question: "Which treatment processes have only bench-scale evidence for GenX?"
+
+Here are the definitions provided for the TDB side:
+- **GenX (T4):** `form_of_contaminant` is "GenX".
+- **Only bench-scale evidence (T4):** the process has at least one reported removal result for the compound, and every such row has `scale` "Bench".
+- **Reported removal result:** a TDB row for that compound and process with a non-empty `removal_raw`.
+
+Looking at the extension ontology and the example data:
+- The TDB rows are loaded as `ext:TreatmentStudy` instances.
+- `ext:contaminantName` corresponds to `form_of_contaminant`.
+- `ext:scale` corresponds to the scale (e.g., "Bench", "Full", "Pilot").
+- `ext:treatmentProcessName` is the name of the process.
+- `ext:removalRaw` is the raw removal value.
+
+The query needs to:
+1. Find all treatment processes associated with the contaminant "GenX".
+2. Ensure that for each process, there is at least one row with a non-empty `removalRaw` (Reported removal result).
+3. Ensure that for each process, *all* rows associated with "GenX" have `scale` = "Bench".
+4. Return the `?processName`.
+
+Let's look at the structure of the TDB data in the example:
+```turtle
+data:treatmentStudy.r0742 a ext:TreatmentStudy ;
+    ext:contaminantName "PFDA"^^xsd:string ;
+    ext:hasTreatmentProcess data:treatmentProcess.Aeration_and_Air_Stripping ;
+    ext:removalRaw "<-33#"^^xsd:string ;
+    ext:scale "Full"^^xsd:string ;
+    ext:treatmentProcessName "Aeration and Air Stripping"^^xsd:string ;
+    ...
+```
+So the properties `ext:contaminantName`, `ext:scale`, `ext:removalRaw`, and `ext:treatmentProcessName` are directly on the `ext:TreatmentStudy` node.
+
+Wait, looking closely at the example data:
+`data:treatmentStudy.r0742` has `ext:treatmentProcessName "Aeration and Air Stripping"`.
+It also has `ext:hasTreatmentProcess data:treatmentProcess.Aeration_and_Air_Stripping`.
+The `data:treatmentProcess.Aeration_and_Air_Stripping` node also has `ext:treatmentProcessName "Aeration and Air Stripping"`.
+
+It seems the `ext:TreatmentStudy` node contains the properties directly.
+`ext:contaminantName` is on `ext:TreatmentStudy`.
+`ext:scale` is on `ext:TreatmentStudy`.
+`ext:removalRaw` is on `ext:TreatmentStudy`.
+`ext:treatmentProcessName` is on `ext:TreatmentStudy`.
+
+So I can query directly against `ext:TreatmentStudy`.
+
+The logic for "Only bench-scale evidence":
+1. Filter rows where `contaminantName` is "GenX".
+2. Filter rows where `removalRaw` is not empty (non-empty string).
+3. Group by `treatmentProcessName`.
+4. For each group, check if *all* rows have `scale` = "Bench".
+5. Ensure there is at least one row in the group (implied by grouping).
+
+SPARQL aggregation approach:
+- Select `?processName`.
+- Match `ext:TreatmentStudy` where `contaminantName` = "GenX" AND `removalRaw` != "" (or exists).
+- Group by `?processName`.
+- Check that `MIN(?scale)` and `MAX(?scale)` are both "Bench" (since "Bench" is the only allowed value, min and max should be equal to "Bench"). Or use `COUNT` where scale is not "Bench" is 0.
+- Actually, simpler: `GROUP_CONCAT` or `MIN`/`MAX` check.
+- If I group by process name, I can check `MIN(scale) = "Bench"` AND `MAX(scale) = "Bench"`.
+- Wait, I need to make sure I only consider rows with non-empty `removalRaw`.
+
+Let's refine the filter for "Reported removal result":
+Definition: "a TDB row for that compound and process with a non-empty `removal_raw`".
+So `FILTER(BOUND(?removalRaw) && STRLEN(?removalRaw) > 0)`.
+
+Logic:
+1. Find all `?study` of type `ext:TreatmentStudy`.
+2. `?study ext:contaminantName "GenX"`.
+3. `?study ext:removalRaw ?removalRaw`.
+4. `FILTER(STRLEN(?removalRaw) > 0)`.
+5. `?study ext:scale ?scale`.
+6. `?study ext:treatmentProcessName ?processName`.
+7. Group by `?processName`.
+8. Filter groups where `MIN(?scale) = "Bench"` and `MAX(?scale) = "Bench"`.
+   - This ensures all scales in the group are "Bench".
+   - Note: If there are no rows, the group won't exist, so the "at least one" condition is satisfied by the existence of the group.
+
+Wait, is "GenX" the exact string?
+Definition: **GenX (T4):** `form_of_contaminant` is "GenX".
+In the data example, `ext:contaminantName` is used.
+So `ext:contaminantName "GenX"`.
+
+Let's construct the query.
+
+```sparql
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-r2-s1#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  ?study a ext:TreatmentStudy ;
+         ext:contaminantName "GenX" ;
+         ext:removalRaw ?removalRaw ;
+         ext:scale ?scale ;
+         ext:treatmentProcessName ?processName .
+  FILTER(STRLEN(?removalRaw) > 0)
+}
+GROUP BY ?processName
+HAVING (MIN(?scale) = "Bench" && MAX(?scale) = "Bench")
+```
+
+Wait, I need to check if there are other prefixes required. The prompt asks to declare every prefix the query uses.
+The example data uses `data:` prefix for instances, but the properties are in `ext:`.
+The query uses `ext:` and `xsd:`.
+The prompt provides a list of prefixes in the "Prefixes" section. I should use those if they match, or declare the ones I use.
+The "Prefixes" section includes `ext:`? No, it does not.
+The "Prefixes" section lists: `coso`, `dcterms`, `dsstox`, `edam`, `geo`, `kwg-ont`, `me_egad`, `me_egad_data`, `owl`, `prov`, `qudt`, `rdfs`, `skos`, `sosa`, `spatial`, `stad`, `unit`, `xsd`, `rdf`, `kwgr`, `frs`, `fio`, `naics`, `hyf`.
+It does *not* list `ext:`.
+However, the "Extension ontology (extension.ttl)" defines `ext:` as `http://w3id.org/sawgraph-tdb/qwen3.5-9b-r2-s1#`.
+And the "Three TDB rows as loaded" example uses `ext:`.
+I must declare `ext:` in my query.
+
+Also, the definition says "Reported removal result: a TDB row for that compound and process with a non-empty `removal_raw`".
+In the example data: `ext:removalRaw "<-33#"^^xsd:string`.
+So `STRLEN(?removalRaw) > 0` is correct.
+
+One detail: `ext:scale` values in example are "Full", "Bench", "Pilot".
+So checking `MIN(?scale) = "Bench" && MAX(?scale) = "Bench"` works because if any were "Full" or "Pilot", the min or max would differ (lexicographically "Bench" < "Full" < "Pilot"? No. "Bench" < "Full" is true. "Bench" < "Pilot" is true. "Full" < "Pilot" is true.
+If I have a mix of "Bench" and "Full", MIN is "Bench", MAX is "Full". The condition `MAX = "Bench"` fails.
+If I have a mix of "Bench" and "Pilot", MIN is "Bench", MAX is "Pilot". The condition `MAX = "Bench"` fails.
+If I have only "Bench", MIN is "Bench", MAX is "Bench". Condition passes.
+So this logic holds.
+
+Wait, are there any other constraints?
+"the process has at least one reported removal result for the compound".
+Since we are grouping by `?processName` from rows that passed the `FILTER(STRLEN(?removalRaw) > 0)` and `contaminantName = "GenX"`, the existence of the group implies at least one row.
+
+Is there any ambiguity about "GenX"?
+Definition: `form_of_contaminant` is "GenX".
+In the ontology, `ext:contaminantName` maps to this.
+The example data shows `ext:contaminantName "PFDA"`, `ext:contaminantName "PFBA"`, `ext:contaminantName "PFPrS"`.
+So I assume "GenX" will appear similarly.
+
+One thing to check: The `ext:TreatmentStudy` node has `ext:treatmentProcessName`.
+The `ext:TreatmentProcess` node (e.g., `data:treatmentProcess.Aeration_and_Air_Stripping`) also has `ext:treatmentProcessName`.
+Using the one on `ext:TreatmentStudy` is sufficient and more direct.
+
+Wait, I should check if `ext:removalRaw` can be unbound.
+The definition says "non-empty".
+In RDF, if the triple exists, it's bound.
+The filter `STRLEN(?removalRaw) > 0` handles empty strings.
+If `removalRaw` is missing, the pattern match `ext:removalRaw ?removalRaw` won't match.
+So the pattern match ensures it exists. The filter ensures it's not empty string.
+
+Wait, looking at the prefixes provided in the prompt "Prefixes" section.
+It does not include `ext:`.
+However, the "Extension ontology" section defines `ext:`.
+I must include `PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-r2-s1#>` in my query.
+I should also check if `xsd:` is in the provided list. Yes, `xsd` is in the list.
+
+Wait, I need to check if there are any other prefixes I might need.
+The query only uses `ext:` and `xsd:` (for the datatype of string literals maybe, but I don't need to cast them).
+Actually, I don't need `xsd` in the query body if I just compare strings.
+But I should declare it if I use it. I don't use it in the query body, but `xsd:string` is in the ontology.
+I will include `PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>` just in case, or rely on the provided list. The provided list has `xsd`.
+I will add `ext` prefix.
+
+One more check: "Only bench-scale evidence (T4): the process has at least one reported removal result for the compound, and every such row has `scale` "Bench"."
+My query:
+1. Selects rows for GenX with non-empty removalRaw.
+2. Groups by processName.
+3. HAVING MIN(scale) = "Bench" AND MAX(scale) = "Bench".
+
+This ensures:
+- There is at least one row (group exists).
+- All rows in the group have scale "Bench".
+- All rows are for GenX.
+- All rows have non-empty removalRaw.
+
+This matches the definition.
+
+One potential issue: `ext:treatmentProcessName` might be a literal.
+In the example: `ext:treatmentProcessName "Aeration and Air Stripping"^^xsd:string`.
+So `?processName` will be a string.
+
+Are there any other prefixes I should declare?
+The prompt says "Declare every prefix the query uses."
+I use `ext:` and `xsd:` (implicitly for string comparison, though SPARQL doesn't require prefix for string literals).
+I will declare `ext:` and `xsd:`.
+Also `rdf:` and `rdfs:` are standard but I don't use `a` (rdf:type) explicitly in the query body except `?study a ext:TreatmentStudy`.
+Wait, `a` is `rdf:type`. I should declare `rdf:`.
+The provided "Prefixes" section has `rdf:`.
+So I should use the provided prefixes where possible and add `ext:`.
+
+Let's write the query.
+
+```sparql
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-r2-s1#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  ?study rdf:type ext:TreatmentStudy ;
+         ext:contaminantName "GenX" ;
+         ext:removalRaw ?removalRaw ;
+         ext:scale ?scale ;
+         ext:treatmentProcessName ?processName .
+  FILTER(STRLEN(?removalRaw) > 0)
+}
+GROUP BY ?processName
+HAVING (MIN(?scale) = "Bench" && MAX(?scale) = "Bench")
+```
+
+Wait, `rdf:type` is usually written as `a`. I can use `a`.
+But I need to make sure `rdf` prefix is declared if I use `rdf:type`.
+Using `a` is shorthand for `rdf:type`.
+I will use `a` and ensure `rdf` is declared.
+The provided "Prefixes" section includes `rdf`.
+I will add `ext` to the list.
+
+Wait, I should check if there are any other properties I need to consider.
+The definition says "Reported removal result: a TDB row for that compound and process with a non-empty `removal_raw`".
+My query checks `ext:removalRaw`.
+The definition says "Only bench-scale evidence... every such row has `scale` "Bench"."
+My query checks `ext:scale`.
+The definition says "GenX... `form_of_contaminant` is "GenX"."
+My query checks `ext:contaminantName`.
+The definition says "Which treatment processes...".
+My query returns `?processName`.
+
+One detail: `ext:removalRaw` in the example data is `xsd:string`.
+`STRLEN` works on strings.
+If `removalRaw` is a blank node or something else, it might fail, but the ontology says `xsd:string`.
+So `STRLEN` is safe.
+
+Wait, one more thing. The prompt says "The graph is one default graph with two parts".
+So I don't need `FROM` or `FROM NAMED`.
+Just `SELECT`.
+
+I should check if I need to use `ext:` prefix in the `WHERE` clause. Yes.
+And `rdf:` for `a`.
+
+Wait, in the provided "Prefixes" block, `ext:` is NOT listed.
+I must add it.
+The prompt says "Declare every prefix the query uses."
+So I will include `PREFIX ext: ...`.
+
+One detail about the `HAVING` clause.
+`MIN(?scale) = "Bench" && MAX(?scale) = "Bench"`.
+If there are no rows, the group won't exist, so no result.
+If there is one row with "Bench", MIN="Bench", MAX="Bench". Result.
+If there are two rows, one "Bench", one "Full". MIN="Bench", MAX="Full". No Result.
+This logic is correct.
+
+I will also check if `ext:contaminantName` is the right property.
+In the example: `ext:contaminantName "PFDA"^^xsd:string`.
+In the definition: `form_of_contaminant` is "GenX".
+In the extension ontology: `ext:contaminantName` is defined as `rdfs:label "contaminant name"`.
+The mapping seems to be `ext:contaminantName` corresponds to `form_of_contaminant`.
+The prompt says: "TDB rows of EPA's Drinking Water Treatability Database (TDB), loaded with the extension ontology given below."
+And "GenX (T4): `form_of_contaminant` is "GenX"."
+So `ext:contaminantName` is the correct property to check.
+
+Wait, looking at the example data again.
+`data:treatmentStudy.r0742` has `ext:contaminantName "PFDA"`.
+So I will match `ext:contaminantName "GenX"`.
+
+Final check on prefixes.
+I will use the ones provided in the "Prefixes" section plus `ext:`.
+Actually, I only need `rdf`, `ext`, `xsd` (for `STRLEN`? No, `STRLEN` is a function).
+I'll include `rdf` and `ext`. `xsd` is good practice if I used typed literals, but I'm not.
+I'll include `xsd` just to be safe and consistent with the provided list.
+
+Wait, I notice the provided "Prefixes" block has `rdf:`.
+I will copy that.
+I will add `ext:`.
+
+One detail: `ext:removalRaw` might be a blank node? No, ontology says `xsd:string`.
+Example shows `xsd:string`.
+
+One edge case: What if `removalRaw` is " "? (Space).
+`STRLEN(" ")` is 1.
+Definition: "non-empty". Usually means not empty string.
+If it contains whitespace, is it non-empty?
+In the example: `"<-33#"`.
+I'll stick with `STRLEN > 0`.
+
+One more check: "The query is run as it is, and only the last ```sparql block of your answer is used."
+So I should not put any markdown before the block except the explanation if needed, but the instruction says "Give the query in one fenced block that starts with ```sparql."
+I will provide the explanation then the block.
+Wait, "The query is run as it is, and only the last ```sparql block of your answer is used."
+This implies I should not have multiple blocks.
+I will write the explanation and then the block.
+
+Wait, I need to make sure I don't use `data:` prefix unless necessary.
+The example data uses `data:` for instances like `data:treatmentStudy.r0742`.
+But I am querying by type `ext:TreatmentStudy`, so I don't need to know the instance prefix.
+The properties are in `ext:` namespace.
+So I don't need `data:` prefix.
+
+One more thing: `ext:TreatmentStudy` is a class.
+So `?study a ext:TreatmentStudy` is correct.
+
+Wait, is `ext:TreatmentStudy` defined in the graph?
+The extension ontology is loaded.
+The example data shows `data:treatmentStudy.r0742 a ext:TreatmentStudy`.
+So yes.
+
+Final check on the `HAVING` clause syntax.
+`HAVING (MIN(?scale) = "Bench" && MAX(?scale) = "Bench")`
+SPARQL 1.1 supports `MIN`, `MAX`, `&&`.
+This should be valid.
+
+I will write the query now.
+
+```sparql
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-r2-s1#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  ?study a ext:TreatmentStudy ;
+         ext:contaminantName "GenX" ;
+         ext:removalRaw ?removalRaw ;
+         ext:scale ?scale ;
+         ext:treatmentProcessName ?processName .
+  FILTER(STRLEN(?removalRaw) > 0)
+}
+GROUP BY ?processName
+HAVING (MIN(?scale) = "Bench" && MAX(?scale) = "Bench")
+```
+
+Wait, I should check if `ext:contaminantName` is the only place `GenX` appears.
+The definition says "GenX (T4): `form_of_contaminant` is "GenX"."
+The extension ontology maps `ext:contaminantName` to this concept.
+So `ext:contaminantName "GenX"` is correct.
+
+One detail: `ext:removalRaw` in the example is `"<-33#"^^xsd:string`.
+Is it possible that `removalRaw` is empty string `""`?
+Yes. `FILTER(STRLEN(?removalRaw) > 0)` handles that.
+Is it possible `removalRaw` is missing?
+Yes. The pattern `ext:removalRaw ?removalRaw` requires it to exist.
+So rows without `removalRaw` are excluded.
+This matches "Reported removal result... with a non-empty `removal_raw`".
+
+One detail: "every such row has `scale` "Bench"".
+"Such row" refers to "a TDB row for that compound and process with a non-empty `removal_raw`".
+So I filter for non-empty `removalRaw` first, then check scale.
+My query does exactly that.
+
+Wait, should I use `?study` or just match properties?
+Using `?study` helps to group all properties from the same row.
+If I didn't use `?study`, I might combine properties from different rows if I didn't group correctly.
+But `GROUP BY ?processName` groups by process.
+Wait, if I have multiple rows for the same process, `?study` will vary.
+The `GROUP BY` aggregates over all rows for that process.
+So `MIN(?scale)` considers all `?scale` values from all rows matching the process.
+This is correct.
+
+I will double check the prefix declaration.
+The prompt provided a list of prefixes.
+I should use the URIs from that list where applicable.
+`rdf` is in the list.
+`xsd` is in the list.
+`ext` is NOT in the list, but defined in the Extension ontology.
+I must declare `ext` with the URI from the Extension ontology: `http://w3id.org/sawgraph-tdb/qwen3.5-9b-r2-s1#`.
+I will use the exact URI.
+
+One small thing: The prompt says "The example below shows how this part looks." referring to SAWGraph data.
+Then "The PFAS rows of EPA's Drinking Water Treatability Database (TDB), loaded with the extension ontology given below."
+So the TDB data is in the same graph.
+The query should work on the whole graph.
+
+I am confident in the query.
+
+One detail: `ext:contaminantName` might have a datatype.
+In the example: `"GenX"^^xsd:string`?
+The example data shows `"PFDA"^^xsd:string`.
+So `"GenX"` literal should match `"GenX"^^xsd:string`?
+In SPARQL, `"GenX"` matches `"GenX"^^xsd:string` if the engine is lenient or if the comparison is lexical.
+Actually, `"GenX"` is a plain string. `"GenX"^^xsd:string` is a typed string.
+SPARQL 1.1 simple string comparison usually works.
+However, to be safe, I can use `"GenX"^^xsd:string`.
+But the definition says `form_of_contaminant` is "GenX".
+Usually, this implies the string value.
+I will use `"GenX"` as it is standard.
+Wait, if the data has `"GenX"^^xsd:string`, and I query `"GenX"`, does it match?
+Yes, in SPARQL 1.1, a string literal without type matches a typed string literal if the values are equal and the type is a simple type like xsd:string.
+Actually, the spec says: "A simple literal matches a typed literal if the value of the simple literal is equal to the value of the typed literal."
+Wait, no. "A simple literal matches a typed literal if the type of the typed literal is xsd:string, xsd:languageTag, or a type that is a subclass of xsd:string."
+Actually, `"GenX"` matches `"GenX"^^xsd:string`.
+So `"GenX"` is fine.
+
+I will use `"GenX"`.
+
+One more check: `ext:treatmentProcessName` is `xsd:string`.
+So `?processName` will be `xsd:string`.
+The output column is `?processName`.
+This is fine.
+
+Final check on the `HAVING` clause.
+If there are no rows for a process, it won't be in the result.
+If there are rows, but some are not "Bench", `MAX` or `MIN` will differ.
+So only processes with ALL rows being "Bench" (and at least one row) will be returned.
+This matches "only bench-scale evidence".
+
+I will construct the final response.
+
+```sparql
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-r2-s1#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  ?study a ext:TreatmentStudy ;
+         ext:contaminantName "GenX" ;
+         ext:removalRaw ?removalRaw ;
+         ext:scale ?scale ;
+         ext:treatmentProcessName ?processName .
+  FILTER(STRLEN(?removalRaw) > 0)
+}
+GROUP BY ?processName
+HAVING (MIN(?scale) = "Bench" && MAX(?scale) = "Bench")
+```
+Wait, I should check if I need `ext:` in the `a` predicate.
+`?study a ext:TreatmentStudy`.
+Yes, `a` is `rdf:type`.
+`ext:TreatmentStudy` is the class.
+This is correct.
+
+I will ensure the prefixes match the provided list where possible.
+`rdf` and `xsd` are in the provided list.
+`ext` is not, but I must declare it.
+I will use the URIs from the provided list for `rdf` and `xsd`.
+`rdf`: `http://www.w3.org/1999/02/22-rdf-syntax-ns#`
+`xsd`: `http://www.w3.org/2001/XMLSchema#`
+`ext`: `http://w3id.org/sawgraph-tdb/qwen3.5-9b-r2-s1#`
+
+One detail: `ext:contaminantName` is defined in the extension ontology as `ext:contaminantName`.
+The example data uses `ext:contaminantName`.
+So that's correct.
+
+One more thing: The definition says "GenX (T4): `form_of_contaminant` is "GenX"."
+In the extension ontology, `ext:contaminantName` is the property.
+In the example data, `ext:contaminantName` has value "PFDA".
+So "GenX" should be the value.
+Okay.
+
+I'll finalize the query.

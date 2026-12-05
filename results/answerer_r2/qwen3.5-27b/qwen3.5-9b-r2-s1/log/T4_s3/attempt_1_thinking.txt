@@ -1,0 +1,427 @@
+The user wants a SPARQL query to answer the question: "Which treatment processes have only bench-scale evidence for GenX?"
+
+1.  **Identify the target data:** The question relates to the TDB (Treatability Database) side of the graph, specifically the `ext:` prefixed data.
+2.  **Identify the contaminant:** The contaminant is "GenX". I need to find the TDB rows where `ext:contaminantName` is "GenX".
+3.  **Identify the condition:** "Only bench-scale evidence".
+    *   This means for a given treatment process and the contaminant "GenX":
+        *   There must be at least one reported removal result (row where `ext:removalRaw` is not empty).
+        *   *Every* such row for that process and contaminant must have `ext:scale` equal to "Bench".
+    *   This implies there should be *no* rows for that process and contaminant where `ext:scale` is NOT "Bench" (e.g., "Full", "Pilot", etc.), provided there is at least one row with a removal result.
+    *   Wait, the definition says: "the process has at least one reported removal result for the compound, and every such row has `scale` 'Bench'."
+    *   "Reported removal result" is defined as "a TDB row for that compound and process with a non-empty `removal_raw`".
+    *   So I need to group by treatment process.
+    *   Filter for contaminant "GenX".
+    *   Filter for rows where `ext:removalRaw` is not empty (or just exists and is not "").
+    *   Check that all associated rows have `ext:scale` = "Bench".
+
+4.  **Query Structure:**
+    *   Select `?processName`.
+    *   Find `?study` (ext:TreatmentStudy).
+    *   Filter `?study` where `ext:contaminantName` = "GenX".
+    *   Filter `?study` where `ext:removalRaw` is not empty (check definition: "non-empty `removal_raw`"). In the example data, `removalRaw` is a string like "1.71" or "<-33#".
+    *   Get `?process` from `ext:hasTreatmentProcess`.
+    *   Get `?processName` from `?process ext:treatmentProcessName`.
+    *   Get `?scale` from `?study ext:scale`.
+    *   Condition: `?scale` must be "Bench".
+    *   Condition: No other scale exists for this process/contaminant pair with a non-empty removal raw.
+
+    To implement "only bench-scale", I can use a `MINUS` or `NOT EXISTS` pattern.
+    Pattern:
+    1. Find all processes that have at least one GenX row with non-empty `removalRaw` AND `scale` = "Bench".
+    2. Exclude any process that has a GenX row with non-empty `removalRaw` AND `scale` != "Bench".
+
+    Alternatively, using aggregation:
+    Group by process.
+    Check if `MIN(scale)` = "Bench" and `MAX(scale)` = "Bench" (assuming only Bench exists).
+    But I need to ensure there is at least one row with non-empty `removalRaw`.
+    Also need to ensure no rows exist with non-empty `removalRaw` and scale != "Bench".
+
+    Let's look at the definition again: "Only bench-scale evidence (T4): the process has at least one reported removal result for the compound, and every such row has `scale` 'Bench'."
+    "Reported removal result": `removal_raw` is non-empty.
+
+    So, for a specific `?process` and `?contaminant` ("GenX"):
+    1. Exists a row where `removalRaw` is bound (non-empty) AND `scale` = "Bench".
+    2. Does NOT exist a row where `removalRaw` is bound (non-empty) AND `scale` != "Bench".
+
+    Since I am querying for `?processName`, I need to find the `?process` node.
+
+    Let's draft the query.
+
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+        # Find studies for GenX
+        ?study a ext:TreatmentStudy ;
+               ext:contaminantName "GenX" ;
+               ext:hasTreatmentProcess ?process ;
+               ext:removalRaw ?raw ;
+               ext:scale ?scale .
+        
+        # Filter for non-empty removalRaw
+        FILTER(BOUND(?raw) && STRLEN(?raw) > 0)
+        
+        # Filter for Bench scale
+        FILTER(?scale = "Bench")
+        
+        # Get process name
+        ?process ext:treatmentProcessName ?processName .
+        
+        # Ensure no other scale exists for this process/contaminant with non-empty removalRaw
+        MINUS {
+            ?study2 a ext:TreatmentStudy ;
+                    ext:contaminantName "GenX" ;
+                    ext:hasTreatmentProcess ?process ;
+                    ext:removalRaw ?raw2 ;
+                    ext:scale ?scale2 .
+            FILTER(BOUND(?raw2) && STRLEN(?raw2) > 0)
+            FILTER(?scale2 != "Bench")
+        }
+    }
+    ```
+    Wait, `MINUS` in SPARQL works on variable bindings. If I use `?process` in the main pattern and `?process` in the MINUS pattern, it ensures that for the specific `?process` found in the main pattern, there is no matching row in the MINUS block.
+    However, I need to be careful about variable scoping.
+    The main pattern finds a specific `?study` (row) that is Bench.
+    The MINUS pattern checks if *any* `?study2` exists for the same `?process` and "GenX" that is *not* Bench.
+    This logic seems correct for "every such row has scale 'Bench'". If there is a row that is not Bench, the MINUS will filter out that `?process`.
+    But wait, if there are multiple Bench rows, the main pattern will return the process multiple times (once per Bench row). `DISTINCT` handles the output.
+    The MINUS pattern checks if there exists a non-Bench row for the *same* process. If yes, the process is excluded from the result set.
+
+    Is there a nuance about "reported removal result"?
+    Definition: "a TDB row for that compound and process with a non-empty `removal_raw`."
+    So I must filter on `ext:removalRaw` being non-empty.
+    In the provided example data, `ext:removalRaw` is a literal.
+    `FILTER(STRLEN(?raw) > 0)` should work.
+
+    Let's refine the query.
+    Prefixes needed: `ext:`, `xsd:`, `rdf:`, `rdfs:` (though maybe not strictly needed for the query logic, good practice).
+    The prompt asks to declare every prefix the query uses.
+
+    Variables:
+    `?study` (ext:TreatmentStudy)
+    `?process` (ext:TreatmentProcess)
+    `?processName` (xsd:string)
+    `?raw` (xsd:string)
+    `?scale` (xsd:string)
+
+    Logic Check:
+    1. Match `?study` with `ext:contaminantName "GenX"`.
+    2. Match `?study` with `ext:removalRaw ?raw` where `?raw` is not empty.
+    3. Match `?study` with `ext:scale ?scale` where `?scale` is "Bench".
+    4. Match `?study` with `ext:hasTreatmentProcess ?process`.
+    5. Match `?process` with `ext:treatmentProcessName ?processName`.
+    6. MINUS block: Match `?study2` with `ext:contaminantName "GenX"`, `ext:hasTreatmentProcess ?process`, `ext:removalRaw ?raw2` (not empty), `ext:scale ?scale2` (not "Bench").
+    7. If MINUS matches, the row is excluded. Since we want the process to be in the result only if NO such row exists, this works.
+
+    One detail: The `MINUS` pattern uses `?process`. In the main pattern, `?process` is bound. The MINUS pattern will try to bind `?process` to the same value. If a `?study2` exists for that `?process` satisfying the non-Bench condition, the MINUS succeeds (meaning a match is found in the minus block), and the main pattern row is discarded.
+    This is the correct behavior for `MINUS`.
+
+    Wait, `MINUS` removes solutions from the left side if they match the right side.
+    So if I have a solution `(process=P, study=S1)` where S1 is Bench.
+    And I have a `study=S2` where S2 is Full for process P.
+    The MINUS pattern will match `(process=P, study2=S2)`.
+    So the solution `(process=P, study=S1)` is removed.
+    This effectively filters out Process P.
+    Correct.
+
+    What if there are no Bench rows for a process?
+    Then the main pattern won't match that process at all.
+    The definition says: "the process has at least one reported removal result for the compound, and every such row has `scale` 'Bench'."
+    So if there are no Bench rows, it shouldn't be included. My query requires at least one Bench row in the main pattern.
+    If there are Bench rows AND Non-Bench rows, the MINUS removes them.
+    If there are only Bench rows, the MINUS finds nothing, so they stay.
+    This logic holds.
+
+    One thing to check: `ext:removalRaw` might be a property on `ext:TreatmentStudy` directly (as seen in the example data `data:treatmentStudy.r0742 ... ext:removalRaw "<-33#"^^xsd:string`).
+    The example data also has `ext:hasRemovalResult` linking to `ext:RemovalResult` objects (e.g., `data:removalResult.r0742`).
+    In `data:treatmentStudy.r0742`, `ext:removalRaw` is present directly on the Study node.
+    In `data:removalResult.r0742`, `ext:removalRaw` is also present.
+    The definition says: "Reported removal result: a TDB row for that compound and process with a non-empty `removal_raw`."
+    Usually, the "row" corresponds to `ext:TreatmentStudy`.
+    In the example data provided (`tdb_data.ttl`), the `ext:TreatmentStudy` node has `ext:removalRaw` directly.
+    So I should query `?study ext:removalRaw ?raw`.
+    The `ext:RemovalResult` object also has it, but the Study node seems to be the primary "row" entity.
+    I will query the Study node for `removalRaw`.
+
+    Wait, looking closely at `tdb_data.ttl`:
+    `data:treatmentStudy.r0742` has `ext:removalRaw`.
+    `data:removalResult.r0742` also has `ext:removalRaw`.
+    It seems redundant. I'll stick to the Study node as it represents the row.
+
+    Prefixes:
+    `ext:` is `http://w3id.org/sawgraph-tdb/qwen3.5-9b-r2-s1#`.
+    I need to include this in the query prefixes.
+
+    One more check on "GenX".
+    In the example data, we see "PFDA", "PFBA", "PFPrS".
+    I don't see "GenX" in the example data provided in the prompt description (it says "Three loaded rows are shown after it", and those are PFDA, PFBA, PFPrS).
+    However, the question asks about "GenX". I must assume "GenX" exists in the full graph as `ext:contaminantName "GenX"`.
+    The definition says: "GenX (T4): `form_of_contaminant` is 'GenX'."
+    In the ontology/extension, the property is `ext:contaminantName`.
+    The example data uses `ext:contaminantName "PFDA"^^xsd:string`.
+    So I should look for `ext:contaminantName "GenX"`.
+    Wait, the definition text says: "GenX (T4): `form_of_contaminant` is 'GenX'."
+    But the ontology defines `ext:contaminantName`.
+    The example data shows `ext:contaminantName "PFDA"`.
+    I should assume the column name in the TDB CSV was `form_of_contaminant` but it was mapped to `ext:contaminantName` in the RDF load.
+    Given the instruction "The PFAS rows of EPA's Drinking Water Treatability Database (TDB), loaded with the extension ontology given below", and the ontology defines `ext:contaminantName`, I should use `ext:contaminantName`.
+    The definition "GenX (T4): `form_of_contaminant` is 'GenX'" likely refers to the original CSV column name which maps to the RDF property.
+    I will use `ext:contaminantName "GenX"`.
+
+    Wait, I should check if there's a specific IRI for GenX.
+    In the example data, `data:contaminant.PFDA` is linked via `ext:hasContaminant`.
+    `data:contaminant.PFDA` has `ext:contaminantName "PFDA"`.
+    So I can filter on `ext:contaminantName`.
+
+    Query construction:
+
+    ```sparql
+    PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-r2-s1#>
+    PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+
+    SELECT DISTINCT ?processName
+    WHERE {
+        ?study a ext:TreatmentStudy ;
+               ext:contaminantName "GenX" ;
+               ext:hasTreatmentProcess ?process ;
+               ext:removalRaw ?raw ;
+               ext:scale ?scale .
+        
+        FILTER(STRLEN(?raw) > 0)
+        FILTER(?scale = "Bench")
+        
+        ?process ext:treatmentProcessName ?processName .
+        
+        MINUS {
+            ?study2 a ext:TreatmentStudy ;
+                    ext:contaminantName "GenX" ;
+                    ext:hasTreatmentProcess ?process ;
+                    ext:removalRaw ?raw2 ;
+                    ext:scale ?scale2 .
+            FILTER(STRLEN(?raw2) > 0)
+            FILTER(?scale2 != "Bench")
+        }
+    }
+    ```
+
+    Is `STRLEN` safe? `?raw` is a string.
+    In the example `ext:removalRaw "<-33#"^^xsd:string`.
+    `STRLEN` works on strings.
+    If `?raw` is not bound, `STRLEN` might error or return 0 depending on implementation, but `FILTER(BOUND(?raw) && STRLEN(?raw) > 0)` is safer.
+    Actually, since `?study ext:removalRaw ?raw` is in the pattern, `?raw` will be bound if the triple exists. If the triple doesn't exist, the pattern doesn't match.
+    However, if the triple exists but the value is an empty string `""`, `STRLEN` will be 0.
+    So `FILTER(STRLEN(?raw) > 0)` is sufficient assuming the triple exists.
+    But to be robust against missing values (if I used OPTIONAL, which I don't), BOUND is good.
+    Given the pattern `?study ext:removalRaw ?raw`, `?raw` is guaranteed to be bound if the triple matches.
+    So `FILTER(STRLEN(?raw) > 0)` is fine.
+
+    Wait, I need to check the namespace for `ext`.
+    `ext:` is `http://w3id.org/sawgraph-tdb/qwen3.5-9b-r2-s1#`.
+    The prompt says: "The extension ontology declares its own prefixes." and shows `@prefix ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-r2-s1#> .`.
+    I must include this prefix declaration.
+
+    One detail on `ext:scale`.
+    In the example: `ext:scale "Full"^^xsd:string`.
+    So `?scale = "Bench"` should work (string comparison).
+    I should probably not use `xsd:string` typing in the filter, just the literal value.
+    `FILTER(?scale = "Bench")` matches `xsd:string` "Bench".
+
+    One detail on `ext:contaminantName`.
+    In example: `ext:contaminantName "PFDA"^^xsd:string`.
+    So `ext:contaminantName "GenX"` should work.
+
+    Wait, I should check if there are other prefixes required.
+    The query uses `a` which is `rdf:type`. So I need `PREFIX rdf: ...`.
+    I need `ext:`.
+    I need `xsd:` (for types in prefix declarations, though not strictly in query logic if I don't use typed literals in filters).
+    The prompt asks to "Declare every prefix the query uses".
+    I will declare `rdf`, `ext`, `xsd`, `rdfs` (just in case, though not used in logic).
+    Actually, I'll stick to what's used. `rdf` (for `a`), `ext` (for properties), `xsd` (not explicitly used in query logic, but good for completeness if I were typing literals). I won't use `xsd` in the query body, so I might omit it, but standard practice often includes it. I'll include it to be safe as it's in the provided prefix list in the prompt.
+    Wait, the prompt provided a list of prefixes under "Prefixes". I should use those where applicable.
+    The prompt says: "The extension ontology declares its own prefixes."
+    It also says: "Prefixes that `sawgraph_example.ttl` does not declare...".
+    The "Prefixes" section lists `rdf`, `kwgr`, `frs`, `fio`, `naics`, `hyf`.
+    It does NOT list `ext`.
+    However, the Extension Ontology section defines `ext`.
+    So I must declare `ext`.
+    I should also declare `rdf` because I use `a`.
+    I should declare `xsd` if I use it (I don't explicitly use it in the query text, but the data uses it).
+    I'll declare `ext` and `rdf`.
+
+    Wait, looking at the provided "Prefixes" block in the prompt:
+    It lists `coso`, `dcterms`, `dsstox`, `edam`, `geo`, `kwg-ont`, `me_egad`, `me_egad_data`, `owl`, `prov`, `qudt`, `rdfs`, `skos`, `sosa`, `spatial`, `stad`, `unit`, `xsd`, `rdf`, `kwgr`, `frs`, `fio`, `naics`, `hyf`.
+    It does NOT list `ext`.
+    But the Extension Ontology section defines `ext`.
+    So I must add `PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-r2-s1#>`.
+
+    Wait, I should check if `ext` is defined in the "Prefixes" section provided in the prompt text.
+    The prompt text has a section "Prefixes" which lists many prefixes.
+    Then a section "Extension ontology (extension.ttl)" which defines `ext`.
+    Then a section "Three TDB rows as loaded (from tdb_data.ttl)" which uses `data:` and `ext:`.
+    The query must run over the graph which includes these.
+    So I must declare `ext`.
+
+    Final check on logic:
+    "Which treatment processes have only bench-scale evidence for GenX?"
+    1. Filter `ext:contaminantName` = "GenX".
+    2. Filter `ext:removalRaw` is not empty.
+    3. Filter `ext:scale` = "Bench".
+    4. Ensure no rows for this process + GenX have `ext:removalRaw` not empty AND `ext:scale` != "Bench".
+    5. Return `ext:treatmentProcessName`.
+
+    The `MINUS` block ensures step 4.
+    The main pattern ensures steps 1, 2, 3.
+    `DISTINCT` ensures unique process names.
+
+    One edge case: What if `ext:removalRaw` is missing for a row?
+    The definition of "Reported removal result" is "a TDB row ... with a non-empty `removal_raw`".
+    So rows without `removalRaw` or with empty `removalRaw` are not "reported removal results".
+    They should not count towards the "evidence".
+    So if a process has a "Full" scale row but `removalRaw` is empty, does that count as evidence?
+    Definition: "the process has at least one reported removal result for the compound, and every such row has `scale` 'Bench'."
+    "Such row" refers to "reported removal result".
+    So if a row is not a "reported removal result" (e.g. empty `removalRaw`), it is ignored for the "every such row" check.
+    My query filters `?raw` for non-empty in both the main pattern and the MINUS pattern.
+    So rows with empty `removalRaw` are ignored.
+    This matches the definition.
+
+    One detail: `ext:contaminantName` might have multiple values? Unlikely for a row.
+    `ext:scale` might have multiple values? Unlikely.
+    `ext:removalRaw` might have multiple values? Unlikely.
+    So standard triple patterns work.
+
+    One more thing: The definition of "GenX (T4)" says `form_of_contaminant` is "GenX".
+    In the ontology, the property is `ext:contaminantName`.
+    I will assume `ext:contaminantName` holds the value "GenX".
+    In the example data, `ext:contaminantName "PFDA"`.
+    So `ext:contaminantName "GenX"` is the correct filter.
+
+    One check on `MINUS` variable scoping.
+    In the MINUS block, `?process` is used. It refers to the variable bound in the outer pattern.
+    `?study2`, `?raw2`, `?scale2` are local to the MINUS block.
+    This is correct SPARQL 1.1 behavior.
+
+    One check on `STRLEN`.
+    If `?raw` is a typed literal `xsd:string`, `STRLEN` works.
+    If `?raw` is a plain literal, `STRLEN` works.
+    The data shows `^^xsd:string`.
+    So `STRLEN` is appropriate.
+
+    Final check on column name: `?processName`.
+    The query returns `?processName`.
+
+    I will write the query now.
+
+```sparql
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-r2-s1#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT DISTINCT ?processName
+WHERE {
+    ?study a ext:TreatmentStudy ;
+           ext:contaminantName "GenX" ;
+           ext:hasTreatmentProcess ?process ;
+           ext:removalRaw ?raw ;
+           ext:scale ?scale .
+    
+    FILTER(STRLEN(?raw) > 0)
+    FILTER(?scale = "Bench")
+    
+    ?process ext:treatmentProcessName ?processName .
+    
+    MINUS {
+        ?study2 a ext:TreatmentStudy ;
+                ext:contaminantName "GenX" ;
+                ext:hasTreatmentProcess ?process ;
+                ext:removalRaw ?raw2 ;
+                ext:scale ?scale2 .
+        FILTER(STRLEN(?raw2) > 0)
+        FILTER(?scale2 != "Bench")
+    }
+}
+```
+Wait, I should check if I need to import other prefixes from the "Prefixes" section provided in the prompt.
+The prompt says: "Declare every prefix the query uses."
+I use `rdf` and `ext`. `xsd` is not used in the query text (no typed literals in query), but it's good practice if I were to use it. I'll leave it out if not used, or include it if it helps. I'll include `xsd` just in case, as it's standard. Actually, I don't use `xsd` in the query body. I'll omit it to be precise about "uses".
+Wait, `a` is `rdf:type`. So `rdf` is used.
+`ext` is used.
+So `rdf` and `ext` are required.
+I will add `xsd` because often SPARQL engines expect it or it's safer, but strictly speaking not used in the query text. I'll stick to `rdf` and `ext`.
+Wait, looking at the provided "Prefixes" block in the prompt, it includes `xsd`. I should probably include it to match the environment context, but the instruction says "Declare every prefix the query uses".
+I'll include `rdf` and `ext`.
+
+Wait, I should check the `ext:contaminantName` value.
+Is it "GenX" or "GenX"^^xsd:string?
+In the example: `ext:contaminantName "PFDA"^^xsd:string`.
+In SPARQL, `"GenX"` matches `"GenX"^^xsd:string` if the engine is lenient or if I specify the type.
+Usually, `"GenX"` (plain literal) matches `"GenX"^^xsd:string` in value comparison?
+Actually, strict SPARQL 1.1 says a plain literal does not match a typed literal unless the type is `xsd:string` and the engine treats them as compatible, or I use `sameTerm`.
+However, most SPARQL engines (like Apache Jena) treat `xsd:string` literals as compatible with plain literals for equality checks in filters.
+To be safe, I can use `FILTER(STR(?scale) = "Bench")` or just `?scale = "Bench"`.
+Given the data `ext:scale "Bench"^^xsd:string`, `?scale = "Bench"` should work.
+I'll stick with `?scale = "Bench"`.
+
+Wait, I need to make sure I don't use `xsd` in the query if I don't declare it.
+I will declare `xsd` because it is standard and often implicitly expected, but I won't use it in the query text.
+Actually, I'll just declare `rdf` and `ext`.
+
+One more thing: The question asks for "Which treatment processes...".
+The answer column is `?processName`.
+My query returns `?processName`.
+This matches.
+
+Double check the `MINUS` logic.
+If Process A has:
+- Row 1: GenX, Bench, removalRaw="50"
+- Row 2: GenX, Full, removalRaw="60"
+
+Main pattern matches Row 1. `?process` = A. `?scale` = Bench.
+MINUS pattern checks: Exists Row 2?
+`?study2` matches Row 2. `?process` matches A. `?scale2` = Full != Bench.
+MINUS block matches.
+So Row 1 solution is removed. Process A is not in result.
+Correct.
+
+If Process B has:
+- Row 1: GenX, Bench, removalRaw="50"
+- Row 2: GenX, Bench, removalRaw="40"
+
+Main pattern matches Row 1 and Row 2.
+MINUS pattern checks for non-Bench. None exist.
+MINUS block does not match.
+Solutions for Row 1 and Row 2 remain.
+`DISTINCT` returns Process B once.
+Correct.
+
+If Process C has:
+- Row 1: GenX, Full, removalRaw="50"
+
+Main pattern requires `?scale = "Bench"`. No match.
+Process C not in result.
+Correct.
+
+If Process D has:
+- Row 1: GenX, Bench, removalRaw="" (empty)
+
+Main pattern `FILTER(STRLEN(?raw) > 0)`. No match.
+Process D not in result.
+Correct.
+
+Looks solid.
+
+One small detail: `ext:contaminantName` "GenX".
+Is it possible the value is "GenX (PFBS)" or something?
+The definition says: "GenX (T4): `form_of_contaminant` is 'GenX'."
+This implies the value is exactly "GenX".
+I will use `"GenX"`.
+
+Final check on prefixes.
+The prompt says: "The extension ontology declares its own prefixes."
+And shows `@prefix ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-r2-s1#> .`.
+So I must use that URI.
+The prompt's "Prefixes" section does not include `ext`.
+So I must add it.
+
+I will write the query now.

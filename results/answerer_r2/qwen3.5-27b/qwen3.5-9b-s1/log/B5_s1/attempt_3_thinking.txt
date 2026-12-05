@@ -1,0 +1,236 @@
+The error "expected ENCODE_FOR_URI" suggests there's a syntax issue in my SPARQL query. Looking at the error location (line 60, column 28), I need to identify what's wrong.
+
+The issue is likely with how I'm using subqueries and variable binding. In SPARQL, when you have nested subqueries with the same variable names, you need to be careful about variable scoping. Also, the way I'm trying to count and filter in multiple subqueries is problematic.
+
+Let me rewrite this more carefully. The main issues:
+
+1. I'm trying to use `?maxCnt` from an outer subquery in an inner subquery, which doesn't work directly
+2. I'm duplicating the same logic multiple times which creates scope issues
+3. The structure is too complex with too many nested subqueries
+
+Let me simplify this approach:
+
+1. First, find the private wells with the most distinct detected PFAS substances
+2. Get the set of all distinct substances detected at those wells
+3. Find treatment processes that have full-scale studies with ≥90% removal for ALL those substances
+
+Here's a cleaner approach:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s1#>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+
+
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+
+SELECT DISTINCT ?processName
+WHERE {
+  # Get the set of target substances from wells with most distinct PFAS
+  {
+    SELECT ?sub
+    WHERE {
+      # Find max count
+      {
+        SELECT (MAX(?cnt) AS ?maxCnt)
+        WHERE {
+          SELECT ?well (COUNT(DISTINCT ?s) AS ?cnt)
+          WHERE {
+            ?well coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs coso:observedAtSamplePoint ?well .
+            ?obs coso:hasResult ?res .
+            ?res coso:measurementValue ?val .
+            FILTER(isNumeric(?val))
+            ?obs coso:ofDSSToxSubstance ?s .
+          }
+          GROUP BY ?well
+        }
+      }
+      
+      # Get substances from wells with max count
+      {
+        SELECT ?well (COUNT(DISTINCT ?s) AS ?cnt)
+        WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?well .
+          ?obs coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+          ?obs coso:ofDSSToxSubstance ?s .
+        }
+        GROUP BY ?well
+        HAVING ?cnt = ?maxCnt
+      }
+      
+      ?obs coso:observedAtSamplePoint ?well .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?obs coso:ofDSSToxSubstance ?sub .
+    }
+  }
+  
+  # Find processes with ≥90% removal for this substance
+  ?proc a ext:TreatmentProcess .
+  ?proc ext:treatmentProcessName ?processName .
+  ?res a ext:RemovalResult .
+  ?res ext:hasTreatmentProcess ?proc .
+  ?res ext:forSubstance ?sub .
+  ?res ext:scale "Full" .
+  ?res ext:removalType "Percent Removal" .
+  ?res ext:removalValue ?remVal .
+  FILTER(?remVal >= 90)
+  ?res ext:removalRaw ?raw .
+  FILTER(STRLEN(?raw) > 0)
+  
+  # Ensure process covers ALL target substances
+  {
+    SELECT ?processName (COUNT(DISTINCT ?sub) AS ?covered)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?proc ext:treatmentProcessName ?processName .
+      ?res a ext:RemovalResult .
+      ?res ext:hasTreatmentProcess ?proc .
+      ?res ext:forSubstance ?sub .
+      ?res ext:scale "Full" .
+      ?res ext:removalType "Percent Removal" .
+      ?res ext:removalValue ?remVal .
+      FILTER(?remVal >= 90)
+      ?res ext:removalRaw ?raw .
+      FILTER(STRLEN(?raw) > 0)
+      
+      # Filter to target substances only
+      {
+        SELECT ?sub
+        WHERE {
+          {
+            SELECT (MAX(?cnt) AS ?maxCnt)
+            WHERE {
+              SELECT ?well (COUNT(DISTINCT ?s) AS ?cnt)
+              WHERE {
+                ?well coso:ofFeatureType me_egad:featureType.PWSW .
+                ?obs coso:observedAtSamplePoint ?well .
+                ?obs coso:hasResult ?res .
+                ?res coso:measurementValue ?val .
+                FILTER(isNumeric(?val))
+                ?obs coso:ofDSSToxSubstance ?s .
+              }
+              GROUP BY ?well
+            }
+          }
+          
+          {
+            SELECT ?well (COUNT(DISTINCT ?s) AS ?cnt)
+            WHERE {
+              ?well coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs coso:observedAtSamplePoint ?well .
+              ?obs coso:hasResult ?res .
+              ?res coso:measurementValue ?val .
+              FILTER(isNumeric(?val))
+              ?obs coso:ofDSSToxSubstance ?s .
+            }
+            GROUP BY ?well
+            HAVING ?cnt = ?maxCnt
+          }
+          
+          ?obs coso:observedAtSamplePoint ?well .
+          ?obs coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+          ?obs coso:ofDSSToxSubstance ?sub .
+        }
+      }
+    }
+    GROUP BY ?processName
+  }
+  
+  # Count total target substances
+  {
+    SELECT (COUNT(DISTINCT ?sub) AS ?totalTarget)
+    WHERE {
+      {
+        SELECT (MAX(?cnt) AS ?maxCnt)
+        WHERE {
+          SELECT ?well (COUNT(DISTINCT ?s) AS ?cnt)
+          WHERE {
+            ?well coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs coso:observedAtSamplePoint ?well .
+            ?obs coso:hasResult ?res .
+            ?res coso:measurementValue ?val .
+            FILTER(isNumeric(?val))
+            ?obs coso:ofDSSToxSubstance ?s .
+          }
+          GROUP BY ?well
+        }
+      }
+      
+      {
+        SELECT ?well (COUNT(DISTINCT ?s) AS ?cnt)
+        WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?well .
+          ?obs coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+          ?obs coso:ofDSSToxSubstance ?s .
+        }
+        GROUP BY ?well
+        HAVING ?cnt = ?maxCnt
+      }
+      
+      ?obs coso:observedAtSamplePoint ?well .
+      ?obs coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?obs coso:ofDSSToxSubstance ?sub .
+    }
+  }
+  
+  FILTER(?covered = ?totalTarget)
+}
+```
+
+I'm encountering a complex SPARQL query challenge with nested subqueries and variable scoping. The main issue is managing multiple levels of nested queries while ensuring proper variable binding and filtering. The error suggests a syntax problem with how I'm handling these nested subqueries, particularly around variable references and query structure.
+
+The key challenge is creating a query that can:
+1. Identify wells with maximum distinct PFAS substances
+2. Extract the specific substances from those wells
+3. Match treatment processes that remove all those substances
+4. Ensure the process covers every target substance
+
+I'll need to carefully restructure the query to avoid variable scope conflicts and ensure each subquery properly references the necessary variables.
+
+The nested subquery approach is creating complexity. I'll simplify by breaking down the query into more manageable steps, focusing on clear variable binding and avoiding redundant subquery nesting.
+
+The key challenge is tracking the maximum count of distinct substances across private wells while ensuring I can filter and compare results accurately. I'll need to carefully structure the subqueries to prevent variable scope issues and maintain clear logical flow.
+
+My strategy involves creating a clean, step-by-step approach that first identifies the maximum substance count, then extracts the relevant substances, and finally matches treatment processes that cover all those substances. I see a complex nested subquery structure that's creating variable scope challenges. The goal is to find treatment processes that effectively remove PFAS substances from private water wells, with specific constraints on detection and removal efficiency.
+
+The query needs to identify wells with the maximum number of detected PFAS substances, then match treatment processes that can remove at least 90% of those substances. This requires careful variable binding and filtering across multiple nested subqueries to ensure accurate substance tracking and process matching.
+
+Key considerations include ensuring numeric measurement values, tracking distinct substances, and verifying treatment process effectiveness across different well configurations. The nested structure allows for precise filtering of wells and substances while maintaining the relationship between detection and treatment capabilities. I see the complexity of nested subqueries is creating variable scoping challenges. The query needs to track distinct PFAS substances across private wells, ensuring each treatment process covers all detected substances.
+
+The key challenge is maintaining variable bindings across multiple nested SELECT statements while filtering for wells with maximum substance counts. Each subquery needs to carefully reference the correct variables without creating scope conflicts.
+
+The approach requires carefully constructing subqueries that can independently calculate maximum substance counts, identify target wells, and match treatment processes that comprehensively address all detected PFAS substances.

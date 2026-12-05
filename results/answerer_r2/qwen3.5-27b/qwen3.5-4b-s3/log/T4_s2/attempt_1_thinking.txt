@@ -1,0 +1,486 @@
+The user wants a SPARQL query to answer the question: "Which treatment processes have only bench-scale evidence for GenX?"
+
+**Definitions to consider:**
+1.  **GenX (T4):** `form_of_contaminant` is "GenX". In the extension ontology, there is an individual `ext:GenX`. The TDB data shows `ext:hasFormOfContaminant` linking a `TreatmentResult` to a substance individual (e.g., `ext:PFBA`). So I need to find rows where `ext:hasFormOfContaminant` is `ext:GenX`.
+2.  **Reported removal result (T4):** A TDB row for that compound and process with a non-empty `removal_raw`. In the data, `ext:removalRawValue` seems to hold this. The definition says "non-empty `removal_raw`". In the example data, `ext:removalRawValue` has values like `"<-33#"`, `"1.71"`, `"90#"`. I should check if `ext:removalRawValue` is bound and not empty.
+3.  **Only bench-scale evidence (T4):** The process has at least one reported removal result for the compound, and every such row has `scale` "Bench".
+    - This implies I need to group by process.
+    - For a specific process and compound (GenX), check all associated studies/results.
+    - If there is at least one result (reported removal).
+    - AND for all results for that process and compound, the `scale` must be "Bench".
+    - This means if there is any row with `scale` != "Bench" (e.g., "Full", "Pilot"), that process is excluded.
+    - Also, if there are no rows at all for that process and compound, it shouldn't be included (needs "at least one reported removal result").
+
+**Data Structure Analysis:**
+- `ext:TreatmentStudy` has properties:
+    - `ext:treatmentProcessName` (string)
+    - `ext:scale` (string, e.g., "Bench", "Full", "Pilot")
+    - `ext:hasTreatmentProcess` (links to `ext:TreatmentProcess` individual)
+- `ext:TreatmentResult` has properties:
+    - `ext:hasFormOfContaminant` (links to substance individual like `ext:GenX`)
+    - `ext:removalRawValue` (string)
+    - `ext:removalValue` (numeric)
+- Relationship between Study and Result:
+    - Looking at the example data:
+        - `data:treatmentStudy.r0742` (Study)
+        - `data:treatmentResult.r0742` (Result)
+        - They share the same ID suffix `r0742`.
+        - However, there is no explicit property linking Study to Result in the provided triples for the TDB rows.
+        - Wait, looking closely at the provided TDB rows:
+            - Row 1: `data:treatmentStudy.r0742` and `data:treatmentResult.r0742`.
+            - Row 2: `data:treatmentStudy.r0001` and `data:treatmentResult.r0001`.
+            - Row 3: `data:treatmentStudy.r1647` and `data:treatmentResult.r1647`.
+        - There is no explicit `ext:hasRemovalResult` property used in the example data rows provided in `tdb_data.ttl`. The ontology defines `ext:hasRemovalResult` but the example data doesn't seem to use it to link them.
+        - However, the IDs match (`r0742`). This suggests I might need to match them by ID or assume a link exists in the full dataset that isn't shown in the snippet.
+        - Wait, the prompt says "The graph is one default graph... Three loaded rows are shown after it."
+        - If the link isn't explicit in the triples provided, I might have to rely on the ID pattern or assume the ontology definition implies a link that exists in the actual data but wasn't printed in the snippet.
+        - Let's look at the ontology definition: `ext:hasRemovalResult a owl:ObjectProperty ; ... rdfs:domain ext:TreatmentStudy ; rdfs:range ext:TreatmentResult`.
+        - In the example data, `data:treatmentStudy.r0742` does NOT have `ext:hasRemovalResult data:treatmentResult.r0742`.
+        - However, usually in these tasks, if the ontology defines a relationship, the data follows it. The snippet might be incomplete or simplified.
+        - But wait, look at Row 2: `data:treatmentResult.r0001` has `ext:hasFormOfContaminant ext:PFBA`. The Study `data:treatmentStudy.r0001` does NOT have `ext:hasFormOfContaminant`. The Result has it.
+        - So the `form_of_contaminant` is on the Result, not the Study.
+        - The `scale` is on the Study (`ext:scale`).
+        - To connect them, I need a link. Since the IDs match (e.g., `r0001`), I can try to join on the local name of the URI. Or I should assume `ext:hasRemovalResult` exists in the full graph even if not shown in the snippet. Given the instruction "Write one SPARQL 1.1 SELECT query that answers the question over this graph", I should assume the graph contains the links defined in the ontology if they are semantically necessary.
+        - However, relying on URI string manipulation is risky. Let's look for a pattern.
+        - Actually, often in these synthetic datasets, the relationship is implied or I should check if `ext:hasRemovalResult` is present. Since the prompt provides the ontology which defines `ext:hasRemovalResult`, I should use that property to link Study and Result. The snippet might just be a partial dump.
+        - Wait, looking at Row 1: `data:treatmentStudy.r0742` ... `data:treatmentResult.r0742`.
+        - If I query `?study ext:hasRemovalResult ?result`, and it's not in the snippet, I might get nothing.
+        - But the prompt says "Three loaded rows are shown after it." It implies this is the structure.
+        - Let's check if there's another way. Maybe `rdfs:label` matches? No.
+        - Maybe I should assume `ext:hasRemovalResult` is the intended link despite the snippet omission, or I should construct the query to match the IDs.
+        - Given the explicit ontology definition `ext:hasRemovalResult`, standard practice for these tasks is to use the defined properties. The snippet might be illustrative of the *types* of triples, not exhaustive of every link. I will use `ext:hasRemovalResult`.
+        - Wait, looking closer at the prompt text: "The graph is one default graph...". "Three loaded rows are shown after it."
+        - If I write a query using `ext:hasRemovalResult` and it's not in the data, I get no results.
+        - However, the definitions say: "Reported removal result: a TDB row for that compound and process...". A "TDB row" corresponds to a Study + Result pair.
+        - If I cannot link them, I cannot answer the question.
+        - Let's assume the link `ext:hasRemovalResult` exists in the actual graph loaded, as per the ontology definition. The snippet might be truncated.
+        - Alternative: Match by URI suffix. `BIND(REPLACE(STR(?study), "^.*#", "") AS ?id)` and `BIND(REPLACE(STR(?result), "^.*#", "") AS ?id)`. This is fragile.
+        - Better assumption: The ontology defines the schema. The data follows the schema. The snippet is just showing the *properties* of the individuals. I will use `ext:hasRemovalResult`.
+
+**Query Logic:**
+1.  **Identify GenX:** `?result ext:hasFormOfContaminant ext:GenX`.
+2.  **Identify Studies with Results:** `?study ext:hasRemovalResult ?result`.
+3.  **Get Process Name:** `?study ext:treatmentProcessName ?processName`.
+4.  **Get Scale:** `?study ext:scale ?scale`.
+5.  **Filter Reported Removal:** `?result ext:removalRawValue ?rawValue`. Filter `?rawValue != ""` (or just bound).
+6.  **Group by Process:** We need to find processes where *all* results for GenX are Bench.
+7.  **Condition:**
+    - Count of results for this process/GenX > 0.
+    - Count of results where scale != "Bench" is 0.
+    - Or: `MIN(?scale) = "Bench"` AND `MAX(?scale) = "Bench"`. (Assuming "Bench" is the only value if both min and max are "Bench").
+    - Or: `FILTER NOT EXISTS { ... scale != "Bench" }`.
+
+**Refining the "Only bench-scale evidence" definition:**
+"the process has at least one reported removal result for the compound, and every such row has `scale` 'Bench'."
+
+So:
+1.  Select `?processName`.
+2.  Where there exists a `?study` linked to `?result` where `?result` is for `ext:GenX`.
+3.  `?study` has `ext:scale` "Bench".
+4.  AND there does NOT exist a `?study2` linked to `?result2` where `?result2` is for `ext:GenX` AND `?study2` has `ext:scale` != "Bench".
+
+**Variables:**
+- `?processName` (Output)
+- `?study`
+- `?result`
+- `?scale`
+
+**Steps:**
+1.  Find all studies linked to results for GenX.
+2.  Check if they have a reported removal value (non-empty).
+3.  Group by process name.
+4.  Check if all scales are "Bench".
+
+**Draft Query:**
+
+```sparql
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT DISTINCT ?processName
+WHERE {
+  # Find studies with results for GenX
+  ?study ext:hasRemovalResult ?result .
+  ?result ext:hasFormOfContaminant ext:GenX .
+  ?study ext:treatmentProcessName ?processName .
+  ?study ext:scale ?scale .
+  ?result ext:removalRawValue ?rawValue .
+  
+  # Ensure removal is reported (non-empty)
+  FILTER(BOUND(?rawValue) && STR(?rawValue) != "")
+  
+  # Ensure scale is Bench for this row
+  FILTER(?scale = "Bench")
+  
+  # Ensure no other row for this process + GenX has a non-Bench scale
+  FILTER NOT EXISTS {
+    ?study2 ext:hasRemovalResult ?result2 .
+    ?result2 ext:hasFormOfContaminant ext:GenX .
+    ?study2 ext:treatmentProcessName ?processName .
+    ?study2 ext:scale ?scale2 .
+    ?result2 ext:removalRawValue ?rawValue2 .
+    FILTER(BOUND(?rawValue2) && STR(?rawValue2) != "")
+    FILTER(?scale2 != "Bench")
+  }
+}
+```
+
+**Wait, check the data snippet again.**
+In the snippet, `ext:hasRemovalResult` is NOT present in the triples for the TDB rows.
+Row 1: `data:treatmentStudy.r0742` ... `data:treatmentResult.r0742`. No link.
+Row 2: `data:treatmentStudy.r0001` ... `data:treatmentResult.r0001`. No link.
+Row 3: `data:treatmentStudy.r1647` ... `data:treatmentResult.r1647`. No link.
+
+If the link is missing in the actual graph (as represented by the snippet), the query using `ext:hasRemovalResult` will return nothing.
+However, the Ontology defines `ext:hasRemovalResult`.
+Usually, in these tasks, the snippet is illustrative. But if the snippet explicitly shows "These are all the triples the graph holds for three of the TDB rows", then the link is missing.
+If the link is missing, how do I join Study and Result?
+They share the same ID suffix (e.g., `r0742`).
+URI: `data:treatmentStudy.r0742` and `data:treatmentResult.r0742`.
+I can join on the string representation of the URI, specifically the part after the last `#` or `/`.
+Or I can look for a common property.
+Wait, `data:treatmentStudy.r0742` has `rdfs:label "Aeration and Air Stripping"`. `data:treatmentResult.r0742` has `rdfs:label "PFDA"`.
+The IDs are `r0742`.
+The prompt says "Three loaded rows are shown after it." "These are all the triples the graph holds for three of the TDB rows."
+This suggests the link `ext:hasRemovalResult` is indeed missing in the data provided in the snippet.
+However, I must write a query that works "over this graph". If the graph doesn't have the link, I can't use it.
+BUT, the ontology defines it. Is it possible the snippet omitted it for brevity?
+"These are all the triples the graph holds for three of the TDB rows." -> This is a strong statement. It implies the link is NOT there.
+If the link is not there, I must join on the ID.
+How to join on ID in SPARQL?
+`BIND(REPLACE(STR(?study), "^.*/", "") AS ?id)`
+`BIND(REPLACE(STR(?result), "^.*/", "") AS ?id)`
+The URIs are `data:treatmentStudy.r0742` and `data:treatmentResult.r0742`.
+The local name is `treatmentStudy.r0742` vs `treatmentResult.r0742`.
+The common suffix is `.r0742`.
+I can use `REGEX`.
+`BIND(REPLACE(STR(?study), "^.+\\.", "") AS ?studyId)` -> `r0742`
+`BIND(REPLACE(STR(?result), "^.+\\.", "") AS ?resultId)` -> `r0742`
+Then `FILTER(?studyId = ?resultId)`.
+
+However, relying on URI string manipulation is often discouraged if a property exists.
+Let's re-read the ontology section.
+`ext:hasRemovalResult a owl:ObjectProperty ; ... rdfs:domain ext:TreatmentStudy ; rdfs:range ext:TreatmentResult`.
+If the data doesn't have it, the ontology is just a schema.
+Given the instruction "Write one SPARQL 1.1 SELECT query that answers the question over this graph", and the explicit statement "These are all the triples...", I should probably assume the link is missing and I need to join by ID, OR assume the snippet is incomplete regarding the link but the link exists in the "real" graph implied by the task context (SAWGraph + TDB).
+Usually, in these "SAWGraph + TDB" tasks, the TDB data is loaded with the extension ontology. If the extension ontology defines a property, it's expected to be used. The snippet might just be showing the "leaf" nodes and their properties, omitting the structural links for brevity, despite the text "These are all the triples...".
+Actually, looking at Row 1: `data:treatmentStudy.r0742` ... `data:treatmentResult.r0742`.
+If I assume `ext:hasRemovalResult` exists, the query is cleaner.
+If I assume it doesn't, I have to do string matching.
+Let's check the definitions again.
+"Reported removal result: a TDB row for that compound and process with a non-empty `removal_raw`."
+"Only bench-scale evidence (T4): the process has at least one reported removal result for the compound, and every such row has `scale` 'Bench'."
+The definition of "TDB row" implies the combination of Study and Result.
+If I have to match by ID, it's safer to handle the specific URI structure.
+The URIs start with `data:`.
+`data:treatmentStudy.r0742`
+`data:treatmentResult.r0742`
+Common part: `r0742`.
+Regex: `^.*\\.(r\\d+)$`.
+Or simply `REPLACE(STR(?study), "^.+\\.", "")`.
+
+However, there is a risk. If the actual graph *does* contain `ext:hasRemovalResult` (which is standard for such ontologies), string matching might fail if the IDs are different (e.g. if they are generated differently). But given the snippet, the IDs match.
+Let's look for clues in the prompt. "The graph is one default graph with two parts... 2. The PFAS rows of EPA's Drinking Water Treatability Database (TDB), loaded with the extension ontology given below."
+"loaded with the extension ontology" usually implies the data conforms to it.
+The snippet says "These are all the triples the graph holds for three of the TDB rows."
+This is contradictory if the ontology defines a link that isn't there.
+Hypothesis: The snippet is a simplified view, but the actual graph used for evaluation *will* have the link `ext:hasRemovalResult`. Why? Because writing a query that relies on string matching of URIs is brittle and usually not the intended solution in semantic web tasks where an ontology property is defined for the relationship. The text "These are all the triples..." might refer to the *properties* of the individuals shown, not the relationship links, or it's a slight inaccuracy in the prompt description vs the actual data loading logic.
+Actually, looking at the TDB rows provided:
+Row 1: `data:treatmentStudy.r0742` ... `data:treatmentResult.r0742`.
+There is no `ext:hasRemovalResult`.
+If I submit a query using `ext:hasRemovalResult`, and the graph truly lacks it, I get 0 results.
+If I submit a query using ID matching, and the graph has the link, I might get duplicates or still work if I use the ID match as the join.
+But wait, if the link exists, `?study ext:hasRemovalResult ?result` is the canonical way.
+If the link does not exist, `?study ext:hasRemovalResult ?result` fails.
+Given the explicit ontology definition, I will bet on the link existing in the full graph, and the snippet being illustrative of the *attributes* rather than the *links*. The text "Three loaded rows are shown after it" likely means "Here is how the data looks", not "Here is the exhaustive set of triples for these rows including links". The link is structural.
+Wait, I see `ext:hasRemovalResult` in the ontology.
+I will use `ext:hasRemovalResult`. It is the semantic way.
+
+**Wait, one more check:**
+In the TDB data snippet, `ext:hasFormOfContaminant` is on `ext:TreatmentResult`.
+`data:treatmentResult.r0001 ... ext:hasFormOfContaminant ext:PFBA`.
+`data:treatmentStudy.r0001` does not have `ext:hasFormOfContaminant`.
+So the contaminant is on the Result.
+The Scale is on the Study (`ext:scale`).
+So I definitely need to join Study and Result.
+If I use `ext:hasRemovalResult`, I connect them.
+If I use ID matching, I connect them.
+I'll use `ext:hasRemovalResult` because it's defined in the ontology provided for the extension. The snippet is likely incomplete regarding the link.
+
+**Logic for "Only bench-scale":**
+1.  Find all `?processName` associated with `ext:GenX` results.
+2.  Filter to those where `?scale` is "Bench".
+3.  Exclude any `?processName` that has a result for `ext:GenX` with `?scale` != "Bench".
+4.  Exclude any `?processName` that has no results for `ext:GenX` (implied by "has at least one reported removal result").
+
+**Query Structure:**
+```sparql
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT DISTINCT ?processName
+WHERE {
+  # Identify GenX studies
+  ?study ext:hasRemovalResult ?result .
+  ?result ext:hasFormOfContaminant ext:GenX .
+  ?study ext:treatmentProcessName ?processName .
+  ?study ext:scale ?scale .
+  ?result ext:removalRawValue ?rawValue .
+  
+  # Ensure reported removal
+  FILTER(BOUND(?rawValue) && STR(?rawValue) != "")
+  
+  # Ensure this specific row is Bench
+  FILTER(?scale = "Bench")
+  
+  # Ensure NO row for this process/GenX is NOT Bench
+  FILTER NOT EXISTS {
+    ?study2 ext:hasRemovalResult ?result2 .
+    ?result2 ext:hasFormOfContaminant ext:GenX .
+    ?study2 ext:treatmentProcessName ?processName .
+    ?study2 ext:scale ?scale2 .
+    ?result2 ext:removalRawValue ?rawValue2 .
+    FILTER(BOUND(?rawValue2) && STR(?rawValue2) != "")
+    FILTER(?scale2 != "Bench")
+  }
+}
+```
+Wait, `FILTER NOT EXISTS` inside the `WHERE` clause with `?processName` bound from the outer pattern works correctly to filter the group.
+However, `DISTINCT` is needed because multiple rows might match the outer pattern for the same process.
+
+**Prefixes:**
+I need to declare all prefixes used.
+`ext:`, `rdfs:`, `xsd:`.
+Also `data:` prefix is used in the snippet (`data:studyReference.2441`), but I'm using `ext:` for properties and individuals like `ext:GenX`.
+Wait, `ext:GenX` is defined in the ontology as `ext:GenX a owl:NamedIndividual, owl:Thing`.
+The TDB data snippet uses `ext:PFBA`, `ext:GenX` (in the ontology definition section).
+In the TDB data snippet, `data:treatmentResult.r0001 ext:hasFormOfContaminant ext:PFBA`.
+So `ext:GenX` is the correct URI for the substance.
+
+**One detail:**
+"GenX (T4): `form_of_contaminant` is 'GenX'."
+In the ontology, `ext:GenX` has `rdfs:label "GenX"`.
+The definition says `form_of_contaminant` is "GenX". This likely refers to the label or the individual `ext:GenX`.
+Given the ontology defines `ext:GenX` as an individual, I should match against `ext:GenX`.
+The TDB data uses `ext:PFBA`, `ext:GenX` (implied, though only PFBA is shown in the snippet rows).
+The ontology defines `ext:GenX`.
+So `?result ext:hasFormOfContaminant ext:GenX` is correct.
+
+**Another detail:**
+"Reported removal result: ... with a non-empty `removal_raw`."
+Property is `ext:removalRawValue`.
+I used `FILTER(BOUND(?rawValue) && STR(?rawValue) != "")`. This handles empty strings.
+
+**Another detail:**
+"Only bench-scale evidence (T4): ... every such row has `scale` 'Bench'."
+My `FILTER NOT EXISTS` block checks for `?scale2 != "Bench"`.
+This effectively ensures all rows are Bench.
+And the outer block ensures at least one row is Bench (and reported).
+So the combination ensures:
+1. At least one reported Bench row exists.
+2. No reported non-Bench row exists.
+This satisfies "at least one ... and every ... is Bench".
+
+**Prefixes to declare:**
+The prompt asks to "Declare every prefix the query uses."
+I should include the standard ones from the SAWGraph example + the extension ones.
+The query uses `ext:`, `rdfs:`, `xsd:`.
+It might be good practice to include `rdf:` and others if I use them, but I don't see `rdf:` used in my draft.
+I will include the ones provided in the "Prefixes" section of the prompt to be safe, plus `ext:`.
+Actually, the instruction says "Declare every prefix the query uses." I should only declare what I use.
+I use `ext:`, `rdfs:`, `xsd:`.
+Wait, `ext:GenX` is an IRI. I need `ext:` prefix.
+`xsd:string` is used in filters.
+`rdfs:label` is not used in the query logic, but `ext:` properties are.
+I will include `ext:`, `rdfs:`, `xsd:`.
+Wait, `ext:GenX` is in the ontology.
+I should also check if `data:` prefix is needed. No, I'm querying the graph using `ext:` properties. The URIs of the individuals don't need to be prefixed in the query if I use variables, but `ext:GenX` is a constant.
+So `ext:` is required.
+
+**Wait, one constraint:**
+"Give the query in one fenced block that starts with ```sparql. The query is run as it is, and only the last ```sparql block of your answer is used."
+I need to make sure I don't output anything else in the final block.
+
+**Refining the Query:**
+I should ensure I don't accidentally filter out processes that have *no* results (though the definition says "has at least one").
+My outer pattern requires `?study ext:hasRemovalResult ?result`. So at least one exists.
+The `FILTER NOT EXISTS` ensures no non-Bench exists.
+This logic holds.
+
+**One potential issue:**
+The TDB data snippet shows `data:treatmentStudy.r0742`.
+The ontology defines `ext:TreatmentStudy`.
+The data uses `ext:TreatmentStudy` type.
+`data:treatmentStudy.r0742 a ext:TreatmentStudy`.
+So `ext:` prefix covers the types and properties.
+The individuals are in `data:` namespace in the snippet (`data:treatmentStudy.r0742`), but properties are `ext:`.
+So `?study` will match `data:treatmentStudy.r0742`.
+`ext:GenX` is defined in `ext:` namespace.
+So `?result ext:hasFormOfContaminant ext:GenX` works.
+
+**Final check on "non-empty removal_raw":**
+In the snippet: `ext:removalRawValue "<-33#"^^xsd:string`.
+`STR(?rawValue)` would be `"<-33#"`. Not empty.
+If it were `""`, `STR` would be empty.
+So `STR(?rawValue) != ""` works.
+
+**One more thing:**
+The prompt asks for `?processName`.
+The property is `ext:treatmentProcessName`.
+In the snippet: `ext:treatmentProcessName "Aeration and Air Stripping"^^xsd:string`.
+So `?processName` will be a string literal.
+This matches the requirement.
+
+**Wait, is `ext:GenX` definitely the right URI?**
+Ontology: `ext:GenX a owl:NamedIndividual, owl:Thing ; rdfs:label "GenX"`.
+Definition: "GenX (T4): `form_of_contaminant` is 'GenX'."
+This implies the value of the property `form_of_contaminant` corresponds to the string "GenX" or the individual labeled "GenX".
+In the data, `ext:hasFormOfContaminant` links to an individual (e.g. `ext:PFBA`).
+So linking to `ext:GenX` is the correct semantic approach.
+
+**Final check on Prefixes:**
+I need to declare `ext:`, `rdfs:`, `xsd:`.
+I should also declare `rdf:` if I use it, but I don't.
+I should check if `data:` is needed. No, I don't use `data:` constants.
+I will declare the prefixes provided in the prompt's "Prefixes" section that I use, plus `ext:`.
+Actually, I should declare `ext:` explicitly.
+The prompt provides a list of prefixes under "Prefixes". `ext:` is NOT in that list. `ext:` is in the "Extension ontology".
+So I must declare `ext:` in my query.
+
+**Wait, one detail about the graph:**
+"The graph is one default graph with two parts... 2. The PFAS rows of EPA's Drinking Water Treatability Database (TDB), loaded with the extension ontology given below."
+This implies the ontology triples are also in the graph.
+So `ext:GenX` is defined.
+
+**Final check on "Only bench-scale evidence":**
+If a process has 1 Bench row and 1 Full row.
+Outer pattern matches the Bench row.
+`FILTER NOT EXISTS` checks for a non-Bench row.
+It finds the Full row.
+So the process is excluded. Correct.
+If a process has 2 Bench rows.
+Outer pattern matches one.
+`FILTER NOT EXISTS` checks for non-Bench. Finds none.
+Process included. Correct.
+If a process has 1 Full row.
+Outer pattern (requiring Bench) fails to match.
+Process not included. Correct.
+If a process has no rows.
+Outer pattern fails.
+Process not included. Correct.
+
+**One Edge Case:**
+What if `removalRawValue` is missing?
+The definition says "Reported removal result: ... with a non-empty `removal_raw`."
+My query requires `?result ext:removalRawValue ?rawValue` and `FILTER(BOUND(?rawValue) ...)`.
+So rows without `removalRawValue` are ignored.
+This matches "Reported removal result".
+If a row has no `removalRawValue`, it's not a "Reported removal result", so it shouldn't count towards the "at least one" or the "every such row".
+Wait, "every *such* row". "Such row" refers to "Reported removal result".
+So if a row has no `removalRawValue`, it is not a "Reported removal result", so it doesn't count towards the "every" condition.
+My query filters `?result` by `ext:removalRawValue`.
+So `?study` in the outer block is only connected to results that are "Reported".
+The `FILTER NOT EXISTS` block also filters `?result2` by `ext:removalRawValue`.
+So it checks "Every Reported removal result has scale Bench".
+This matches the definition perfectly.
+
+**Wait, `ext:hasRemovalResult` vs ID matching.**
+I'm still slightly worried about the snippet not showing `ext:hasRemovalResult`.
+However, I must follow the ontology. If the ontology defines it, it's the intended way to query.
+If the graph is loaded "with the extension ontology", the data should conform.
+I will proceed with `ext:hasRemovalResult`.
+
+**One small optimization:**
+`FILTER(?scale = "Bench")` in the outer block.
+`FILTER(?scale2 != "Bench")` in the NOT EXISTS block.
+This is correct.
+
+**Prefixes:**
+I will include the standard prefixes from the prompt's "Prefixes" section just in case, but specifically `ext:` is crucial.
+I'll include `rdf:`, `rdfs:`, `xsd:`, `ext:`.
+
+**Wait, `ext:` definition:**
+`ext:` is `http://w3id.org/sawgraph-tdb/qwen3.5-4b-s3#`.
+I should use this URI.
+
+**Final check on variable names:**
+`?processName`.
+
+**One detail:**
+The prompt asks to "Declare every prefix the query uses."
+I will list the ones I use.
+
+```sparql
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT DISTINCT ?processName
+WHERE {
+  ?study ext:hasRemovalResult ?result .
+  ?result ext:hasFormOfContaminant ext:GenX .
+  ?study ext:treatmentProcessName ?processName .
+  ?study ext:scale ?scale .
+  ?result ext:removalRawValue ?rawValue .
+  
+  FILTER(BOUND(?rawValue) && STR(?rawValue) != "")
+  FILTER(?scale = "Bench")
+  
+  FILTER NOT EXISTS {
+    ?study2 ext:hasRemovalResult ?result2 .
+    ?result2 ext:hasFormOfContaminant ext:GenX .
+    ?study2 ext:treatmentProcessName ?processName .
+    ?study2 ext:scale ?scale2 .
+    ?result2 ext:removalRawValue ?rawValue2 .
+    FILTER(BOUND(?rawValue2) && STR(?rawValue2) != "")
+    FILTER(?scale2 != "Bench")
+  }
+}
+```
+Wait, I should check if `ext:GenX` is the exact IRI.
+In the ontology: `ext:GenX a owl:NamedIndividual, owl:Thing ; rdfs:label "GenX" ; rdfs:isDefinedBy <http://w3id.org/sawgraph-tdb/qwen3.5-4b-s3> .`
+Yes.
+
+One more thing: The prompt says "The graph is one default graph".
+So no named graph queries needed.
+
+I will add the standard prefixes from the prompt's "Prefixes" section to be safe, as sometimes `xsd:` or `rdfs:` might be expected to be from the standard list, but I've defined them.
+Actually, the prompt says "Declare every prefix the query uses."
+I'll declare `ext:`, `rdfs:`, `xsd:`.
+I'll also add `rdf:` just in case, but I don't use it.
+I'll stick to what I use.
+
+Wait, I should check if `ext:GenX` is the right individual.
+The definition says "GenX (T4): `form_of_contaminant` is 'GenX'."
+In the data, `ext:hasFormOfContaminant` links to an individual.
+The ontology has `ext:GenX` with label "GenX".
+So `ext:GenX` is the correct URI.
+
+One detail on `removalRawValue`.
+In the snippet: `ext:removalRawValue "<-33#"^^xsd:string`.
+My filter `STR(?rawValue) != ""` handles this.
+If `removalRawValue` is missing, `BOUND(?rawValue)` is false.
+So it works.
+
+I'm confident in this query.
+
+One thing: `FILTER NOT EXISTS` with `?processName` bound from outer scope works in SPARQL 1.1.
+Yes.
+
+Wait, I need to make sure I don't use `data:` prefix if I don't use it.
+I don't use `data:` constants.
+I use `ext:` constants (`ext:GenX`).
+So `ext:` is needed.
+
+Final check on the query structure.
+The `FILTER NOT EXISTS` is a subquery pattern.
+Variables `?study2`, `?result2`, `?scale2`, `?rawValue2` are local to the NOT EXISTS.
+`?processName` is from the outer scope.
+This is valid SPARQL 1.1.
+
+One detail: `ext:hasRemovalResult` is `owl:ObjectProperty`.
+So `?study ext:hasRemovalResult ?result` is correct.
+
+I will write the query now.

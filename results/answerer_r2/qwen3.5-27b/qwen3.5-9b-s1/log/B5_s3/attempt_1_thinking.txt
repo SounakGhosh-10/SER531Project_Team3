@@ -1,0 +1,1061 @@
+The user wants a SPARQL query to answer question B5: "For the private drinking-water well with the most distinct PFAS detected, which treatment processes have a full-scale study reporting at least 90% removal for each of those PFAS?"
+
+Let's break down the requirements:
+
+1.  **Identify the private drinking-water well with the most distinct PFAS detected.**
+    *   **Private drinking-water well:** A sample point with `coso:ofFeatureType me_egad:featureType.PWSW`.
+    *   **Detected:** The result's `coso:measurementValue` is a number (not "non-detect" or "non-quantified").
+    *   **Distinct PFAS:** Distinct substances linked from observations by `coso:ofDSSToxSubstance`.
+    *   **Well with the most distinct PFAS:** The sample point with the largest count of distinct detected substances. If ties, include all.
+
+2.  **Identify the PFAS detected at that/those well(s).**
+    *   These are the `dsstox` substances found in the observations associated with the identified well(s).
+
+3.  **Find treatment processes with full-scale studies reporting at least 90% removal for *each* of those PFAS.**
+    *   **Full scale:** `ext:scale` is "Full".
+    *   **At least 90% removal:** `ext:removal_value` >= 90 and `ext:removal_type` is "Percent Removal".
+    *   **For each of those PFAS:** The process must have a qualifying result for *every* substance detected at the target well. This implies an intersection or aggregation check.
+    *   **TDB side:** Use the `ext:` ontology properties.
+    *   **Link between SAWGraph and TDB:** The substances in SAWGraph are `dsstox:` URIs. The TDB rows link to substances via `ext:forSubstance`. Some TDB rows link to `dsstox:` URIs (as seen in the example `data:removal_result.r0742` linking to `dsstox:DTXSID3031860`), others might link to local `data:` URIs. The definition says "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`." However, the example data shows `ext:forSubstance` pointing directly to `dsstox:` URIs in some cases (e.g., `dsstox:DTXSID3031860`). The prompt says "The graph is one default graph...". I should assume the `ext:forSubstance` links directly to the `dsstox` URIs used in SAWGraph observations where possible, or I need to rely on the `ext:forSubstance` property to link the TDB result to the substance entity.
+    *   Looking at the TDB example data:
+        *   `data:removal_result.r0742` has `ext:forSubstance dsstox:DTXSID3031860`.
+        *   `data:removal_result.r0001` has `ext:forSubstance dsstox:DTXSID4059916`.
+        *   `data:removal_result.r1647` has `ext:forSubstance data:substance.PFPrS`.
+    *   The SAWGraph example uses `dsstox:DTXSID3031864` for PFOS.
+    *   I need to match the substances detected at the well to the substances in the TDB results.
+    *   Constraint: "reporting at least 90% removal for **each** of those PFAS". This means if the well has substances {A, B, C}, a process P is valid only if there exists a full-scale result for P+A (>=90%), P+B (>=90%), AND P+C (>=90%).
+
+4.  **Query Structure:**
+    *   **Step 1:** Find all private wells (`PWSW`) and count their distinct detected PFAS.
+    *   **Step 2:** Identify the max count and the wells having that count.
+    *   **Step 3:** Get the list of substances detected at those specific wells.
+    *   **Step 4:** Find treatment processes that have >=90% removal (Full scale) for *all* substances in that list.
+    *   **Step 5:** Return `?processName`.
+
+    *   **Sub-step 1 (Wells & Counts):**
+        *   Select `?samplePoint`.
+        *   Filter `coso:ofFeatureType me_egad:featureType.PWSW`.
+        *   Join with observations `coso:observedAtSamplePoint`.
+        *   Join with results `coso:hasResult`.
+        *   Filter `coso:measurementValue` is a number (check if it's not a string "non-detect" etc., or simply check if it's a literal of type number). In the example, `coso:measurementValue 11.4`.
+        *   Join with substance `coso:ofDSSToxSubstance`.
+        *   Group by `?samplePoint`, count distinct `?substance`.
+        *   Order by count descending.
+        *   Limit to the top one(s). Since SPARQL doesn't easily support "limit ties" without subqueries, I'll use a subquery to find the max count, then filter wells with that count.
+
+    *   **Sub-step 2 (Substances at Top Wells):**
+        *   Get the set of substances associated with the top wells.
+
+    *   **Sub-step 3 (Processes):**
+        *   Iterate over all TDB `ext:RemovalResult`.
+        *   Filter `ext:scale "Full"`.
+        *   Filter `ext:removalType "Percent Removal"`.
+        *   Filter `ext:removalValue >= 90`.
+        *   Group by `?process`.
+        *   Check if the set of substances covered by this process (for this process) includes the set of substances detected at the top well(s).
+        *   This is a "relational division" problem in SPARQL.
+        *   Logic: A process is valid if the number of distinct target substances it covers is equal to the total number of target substances.
+        *   Target substances = Substances detected at the top well(s).
+        *   Covered substances = Substances in TDB results for that process meeting the criteria.
+
+    *   **Implementation Details:**
+        *   Need to handle the "number" check for `coso:measurementValue`. The definition says "Detected: the result's `coso:measurementValue` is a number." In the example, it is `11.4`. Non-detects are strings. So `isNumeric(?val)` or checking type. Usually `bound(?val)` and `!isString(?val)` or simply checking if it matches `xsd:decimal` or `xsd:double`. A safer check in SPARQL 1.1 is often `isNumeric(?val)` (SPARQL 1.1 function) or checking if it's not a specific string. Given the definition, I will assume numeric literals.
+        *   Need to handle the "each of those PFAS" constraint.
+        *   Let $S_{well}$ be the set of substances at the best well.
+        *   Let $S_{process}$ be the set of substances for a process with >=90% Full scale removal.
+        *   We need $S_{well} \subseteq S_{process}$.
+        *   This is equivalent to: Count($S_{well}$) == Count($S_{well} \cap S_{process}$).
+        *   So, count the total distinct substances at the best well(s). Let this be $N$.
+        *   For each process, count how many substances from $S_{well}$ it has a result for (meeting criteria). If count == $N$, include process.
+
+    *   **Handling Ties:** "If several wells tie, the answer covers each of them."
+        *   This means the set of substances $S_{well}$ is the union of substances detected at all wells that have the maximum count.
+
+    *   **Prefixes:**
+        *   Need all standard prefixes provided in the prompt.
+        *   Need `ext:` prefix for TDB ontology.
+        *   Need `data:` prefix for TDB data (seen in example `data:removal_result.r0742`). The prompt says "The graph is one default graph...". The example TDB data uses `data:` prefix. I should declare it.
+        *   Wait, the prompt says "The graph is one default graph with two parts...". It doesn't explicitly define `data:` in the Prefixes section, but it appears in the TDB example. I should add `PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s1/data#>`.
+
+    *   **Step-by-step Query Construction:**
+
+        1.  **Find Max Count:**
+            ```sparql
+            SELECT (MAX(?cnt) AS ?maxCnt)
+            WHERE {
+                ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                ?obs coso:observedAtSamplePoint ?sp ;
+                     coso:hasResult ?res ;
+                     coso:ofDSSToxSubstance ?sub .
+                ?res coso:measurementValue ?val .
+                FILTER(isNumeric(?val))
+            }
+            GROUP BY ?sp
+            ```
+            Wait, I need to group by sample point to get the count per well.
+            ```sparql
+            SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+            WHERE {
+                ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                ?obs coso:observedAtSamplePoint ?sp ;
+                     coso:hasResult ?res ;
+                     coso:ofDSSToxSubstance ?sub .
+                ?res coso:measurementValue ?val .
+                FILTER(isNumeric(?val))
+            }
+            GROUP BY ?sp
+            ```
+            Then find the max of these counts.
+
+        2.  **Find Best Wells:**
+            Filter the wells where `?cnt` equals `?maxCnt`.
+            Then get the union of substances `?sub` for these wells.
+
+        3.  **Find Processes:**
+            For each process, check if it covers all substances in the "Best Wells Substance Set".
+            ```sparql
+            SELECT ?processName
+            WHERE {
+                {
+                    # Get the set of substances at the best wells
+                    SELECT (COUNT(DISTINCT ?sub) AS ?totalSubstances)
+                    WHERE {
+                        ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                        ?obs coso:observedAtSamplePoint ?sp ;
+                             coso:hasResult ?res ;
+                             coso:ofDSSToxSubstance ?sub .
+                        ?res coso:measurementValue ?val .
+                        FILTER(isNumeric(?val))
+                    }
+                    GROUP BY ?sp
+                }
+                # This subquery approach is getting complex for "Max Count".
+                # Better: Subquery for Max Count, Subquery for Wells, Subquery for Substances.
+            }
+            ```
+
+            Let's refine the logic for "Relational Division".
+            1. Calculate `?maxDistinctCount`.
+            2. Identify `?bestWell` where count == `?maxDistinctCount`.
+            3. Identify `?targetSubstance` where it is detected at `?bestWell`.
+            4. Identify `?process` and `?coveredSubstance` from TDB where `scale`="Full", `removalType`="Percent Removal", `removalValue`>=90.
+            5. Match `?coveredSubstance` with `?targetSubstance`.
+            6. Count how many `?targetSubstance`s are covered by `?process`.
+            7. If count == total number of `?targetSubstance`s, return `?process`.
+
+            Wait, if there are multiple best wells, the set of `?targetSubstance` is the union.
+            So:
+            1. Get `?maxCount`.
+            2. Get `?bestWell` (those with count == `?maxCount`).
+            3. Get `?targetSubstance` (distinct substances detected at any `?bestWell`).
+            4. Get `?totalTargetCount` (count of `?targetSubstance`).
+            5. For each `?process`, count how many `?targetSubstance` it has a qualifying TDB result for.
+            6. Filter where count == `?totalTargetCount`.
+
+            Wait, `?totalTargetCount` depends on the union of substances from all best wells.
+            So I need to calculate the count of distinct substances across all best wells first.
+
+            **Refined Plan:**
+            1.  **Subquery 1:** Find the maximum number of distinct substances detected at any private well.
+                *   Select `?maxCount`.
+            2.  **Subquery 2:** Find the distinct substances detected at private wells that have `?maxCount` distinct substances.
+                *   Join wells with count == `?maxCount`.
+                *   Get the substances.
+                *   Count them to get `?totalTargetSubstances`.
+            3.  **Main Query:**
+                *   Find processes with qualifying TDB results for these substances.
+                *   Group by process.
+                *   Count distinct substances covered.
+                *   Filter where covered count == `?totalTargetSubstances`.
+
+            **SPARQL Syntax:**
+            *   Need to use `VALUES` or subqueries to pass variables.
+            *   Since I need to compare counts, I can do:
+                *   Subquery to get `?targetSubstances` list (or just the count).
+                *   Actually, if I just get the count of target substances, I need to ensure the process covers *those specific* substances.
+                *   So I need to join the process results with the target substance set.
+                *   `?proc` has result for `?sub`. `?sub` must be in `?targetSubstances`.
+                *   Count distinct `?sub` for `?proc`.
+                *   Filter count == `?totalTargetSubstances`.
+
+            **Handling TDB Substance Linking:**
+            *   SAWGraph substances are `dsstox:` URIs (e.g., `dsstox:DTXSID3031864`).
+            *   TDB `ext:forSubstance` links to substances. In the example, some are `dsstox:` URIs, some are `data:` URIs.
+            *   The definition says: "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+            *   However, I don't have access to `substance_crosswalk.csv` in the query. I must rely on the RDF graph.
+            *   The example TDB data shows `ext:forSubstance dsstox:DTXSID3031860`. This is a `dsstox` URI.
+            *   The SAWGraph example shows `coso:ofDSSToxSubstance dsstox:DTXSID3031864`. This is also a `dsstox` URI.
+            *   It is highly likely that the matching happens via the `dsstox` URI directly.
+            *   If a TDB row has `ext:forSubstance dsstox:DTXSID...`, I can match it directly to the SAWGraph substance.
+            *   If a TDB row has `ext:forSubstance data:substance.PFPrS`, I cannot match it to `dsstox` unless there is an `owl:sameAs` or similar in the graph. The prompt doesn't explicitly show such links in the provided snippets, but it implies the graph is loaded such that these connections exist or I should assume `ext:forSubstance` points to the same entities used in SAWGraph where possible.
+            *   Given the instruction "The graph is one default graph...", I should assume the URIs match where intended. I will match on `?sub` directly.
+            *   Wait, looking at TDB Row 3: `ext:forSubstance data:substance.PFPrS`. If SAWGraph uses `dsstox:...` for PFPrS, there might be a mismatch unless `data:substance.PFPrS` is linked to `dsstox:...` via `owl:sameAs` or similar. The prompt doesn't show that link. However, the definition says "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance...".
+            *   Since I cannot query a CSV file, I must assume the RDF graph contains the necessary links. The most robust way is to match on `ext:forSubstance` directly against the `?sub` from SAWGraph. If the graph is correctly loaded, `data:substance.PFPrS` might be `owl:sameAs` `dsstox:DTXSID...` or the SAWGraph query should find the substance URI that matches the TDB URI.
+            *   Actually, usually in these LOD setups, `owl:sameAs` is used. I should check if I can use `owl:sameAs`. The prompt mentions "The endpoint also stores inferred super-property triples... except owl:sameAs self-links". This implies `owl:sameAs` might be present.
+            *   However, to be safe and follow the "one default graph" instruction, I will assume `?sub` from SAWGraph matches `?tsub` from TDB if they are the same URI. If TDB uses local URIs, there must be a link. I will write the query to match `?sub` (from SAWGraph) to `?tsub` (from TDB `ext:forSubstance`). If they are different URIs but represent the same substance, I might miss them without `owl:sameAs`. Given the constraints, I will assume direct URI match or `owl:sameAs`. I'll use `?sub` directly.
+            *   Wait, looking at the TDB example `data:removal_result.r0742`, `ext:forSubstance dsstox:DTXSID3031860`. SAWGraph uses `dsstox:DTXSID3031864`. These are different substances (PFDA vs PFOS).
+            *   So I should match the `dsstox` URIs directly.
+
+            **Refined Plan 2:**
+            1.  **Subquery 1 (Max Count):**
+                Calculate max distinct substances per PWSW well.
+            2.  **Subquery 2 (Target Substances):**
+                Find all substances detected at wells with count == Max Count.
+                Store these in a subquery or use a filter.
+            3.  **Subquery 3 (Process Coverage):**
+                For each process, count how many of the Target Substances it covers with >=90% Full scale.
+                Filter where count == Total Target Substances.
+
+            **Variables:**
+            *   `?sp` (sample point)
+            *   `?sub` (substance)
+            *   `?cnt` (count per well)
+            *   `?maxCnt` (max count)
+            *   `?proc` (treatment process)
+            *   `?procName` (process name)
+            *   `?res` (TDB removal result)
+            *   `?tsub` (TDB substance)
+
+            **Query Structure:**
+            ```sparql
+            SELECT ?processName
+            WHERE {
+                # 1. Get Total Target Substances Count and the Substances themselves
+                {
+                    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetSubstances) ?targetSub
+                    WHERE {
+                        # Find best wells
+                        {
+                            SELECT ?sp (COUNT(DISTINCT ?s) AS ?c)
+                            WHERE {
+                                ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                                ?obs coso:observedAtSamplePoint ?sp ;
+                                     coso:hasResult ?r ;
+                                     coso:ofDSSToxSubstance ?s .
+                                ?r coso:measurementValue ?val .
+                                FILTER(isNumeric(?val))
+                            }
+                            GROUP BY ?sp
+                        }
+                        # Filter for max count
+                        {
+                            SELECT (MAX(?c) AS ?maxC)
+                            WHERE {
+                                ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                                ?obs coso:observedAtSamplePoint ?sp ;
+                                     coso:hasResult ?r ;
+                                     coso:ofDSSToxSubstance ?s .
+                                ?r coso:measurementValue ?val .
+                                FILTER(isNumeric(?val))
+                            }
+                            GROUP BY ?sp
+                        }
+                        # Join best wells with their substances
+                        ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                        ?obs coso:observedAtSamplePoint ?sp ;
+                             coso:hasResult ?r ;
+                             coso:ofDSSToxSubstance ?targetSub .
+                        ?r coso:measurementValue ?val .
+                        FILTER(isNumeric(?val))
+                        # We need to ensure ?sp has count == ?maxC.
+                        # This is hard to do inside a subquery without binding ?maxC properly.
+                    }
+                }
+                # ... This structure is getting messy for SPARQL 1.1.
+            }
+            ```
+
+            **Better Approach:**
+            Use `MINUS` or `NOT EXISTS` to check if any target substance is missing for a process.
+            Or simply:
+            1. Find `?maxCount`.
+            2. Find `?bestWells`.
+            3. Find `?targetSubstances` (distinct substances at `?bestWells`).
+            4. Find `?process` where for ALL `?targetSubstances`, there exists a TDB result.
+            This "ALL" logic is typically done by:
+            `?process` has count of covered target substances == total count of target substances.
+
+            Let's build it step-by-step using nested subqueries.
+
+            **Subquery A:** Get `?maxCount`.
+            ```sparql
+            SELECT (MAX(?cnt) AS ?maxCount)
+            WHERE {
+                SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+                WHERE {
+                    ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                    ?obs coso:observedAtSamplePoint ?sp ;
+                         coso:hasResult ?res ;
+                         coso:ofDSSToxSubstance ?sub .
+                    ?res coso:measurementValue ?val .
+                    FILTER(isNumeric(?val))
+                }
+                GROUP BY ?sp
+            }
+            ```
+
+            **Subquery B:** Get `?targetSubstances` (list of substances at wells with `?maxCount`).
+            Actually, I need the count of these substances to compare later.
+            Let's get `?targetSubstances` and `?totalTargetCount`.
+            ```sparql
+            SELECT ?targetSub (COUNT(DISTINCT ?targetSub) AS ?totalTargetCount)
+            WHERE {
+                # Identify wells with max count
+                {
+                    SELECT ?sp
+                    WHERE {
+                        ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                        ?obs coso:observedAtSamplePoint ?sp ;
+                             coso:hasResult ?res ;
+                             coso:ofDSSToxSubstance ?sub .
+                        ?res coso:measurementValue ?val .
+                        FILTER(isNumeric(?val))
+                    }
+                    GROUP BY ?sp
+                    HAVING (COUNT(DISTINCT ?sub) = ?maxCount) # ?maxCount must be bound from Subquery A
+                }
+                # Get substances for these wells
+                ?obs coso:observedAtSamplePoint ?sp ;
+                     coso:hasResult ?res ;
+                     coso:ofDSSToxSubstance ?targetSub .
+                ?res coso:measurementValue ?val .
+                FILTER(isNumeric(?val))
+            }
+            ```
+            Wait, SPARQL 1.1 doesn't allow referencing outer variables in `HAVING` like that easily in nested subqueries without `VALUES`.
+            Standard pattern for "Max":
+            ```sparql
+            SELECT ?sp ?sub WHERE {
+                {
+                    SELECT ?sp (COUNT(DISTINCT ?s) AS ?cnt)
+                    WHERE { ... } GROUP BY ?sp
+                }
+                {
+                    SELECT (MAX(?cnt) AS ?maxCnt)
+                    WHERE { ... } GROUP BY ?sp
+                }
+                FILTER(?cnt = ?maxCnt)
+                ...
+            }
+            ```
+            But I need the list of substances.
+            
+            Let's try to construct the main query with `VALUES` for the max count, or just do it all in one go with aggregation logic.
+            
+            **Alternative:**
+            1. Calculate `?maxCount` in a subquery.
+            2. Filter wells where count = `?maxCount`.
+            3. Collect substances.
+            4. Match processes.
+            
+            Let's write the query.
+            
+            **Prefixes:**
+            I need to include all prefixes provided in the prompt, plus `ext:` and `data:`.
+            
+            **Query Draft:**
+            ```sparql
+            PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+            PREFIX dcterms: <http://purl.org/dc/terms/>
+            PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+            PREFIX edam: <http://edamontology.org/>
+            PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+            PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+            PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+            PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+            PREFIX owl: <http://www.w3.org/2002/07/owl#>
+            PREFIX prov: <http://www.w3.org/ns/prov#>
+            PREFIX qudt: <http://qudt.org/schema/qudt/>
+            PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+            PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+            PREFIX sosa: <http://www.w3.org/ns/sosa/>
+            PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+            PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+            PREFIX unit: <http://qudt.org/vocab/unit/>
+            PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+            PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+            PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+            PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+            PREFIX fio: <http://w3id.org/fio/v1/fio#>
+            PREFIX naics: <http://w3id.org/fio/v1/naics#>
+            PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+            PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s1#>
+            PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s1/data#>
+
+            SELECT ?processName
+            WHERE {
+                # 1. Find Max Count of distinct substances per well
+                {
+                    SELECT (MAX(?cnt) AS ?maxCnt)
+                    WHERE {
+                        SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+                        WHERE {
+                            ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                            ?obs coso:observedAtSamplePoint ?sp ;
+                                 coso:hasResult ?res ;
+                                 coso:ofDSSToxSubstance ?sub .
+                            ?res coso:measurementValue ?val .
+                            FILTER(isNumeric(?val))
+                        }
+                        GROUP BY ?sp
+                    }
+                }
+                
+                # 2. Identify Best Wells and their Substances
+                # We need to bind ?maxCnt to filter the wells.
+                # In SPARQL, we can't easily reference ?maxCnt from a sibling subquery in a FILTER without VALUES or a specific pattern.
+                # Common pattern:
+                # { SELECT ?maxCnt ... }
+                # { SELECT ?sp ... FILTER(?cnt = ?maxCnt) }
+                
+                # Let's use VALUES to pass ?maxCnt? No, it's calculated.
+                # I will use a subquery that returns ?sp where count = max count.
+                
+                {
+                    SELECT ?sp
+                    WHERE {
+                        {
+                            SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+                            WHERE {
+                                ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                                ?obs coso:observedAtSamplePoint ?sp ;
+                                     coso:hasResult ?res ;
+                                     coso:ofDSSToxSubstance ?sub .
+                                ?res coso:measurementValue ?val .
+                                FILTER(isNumeric(?val))
+                            }
+                            GROUP BY ?sp
+                        }
+                        {
+                            SELECT (MAX(?cnt) AS ?maxCnt)
+                            WHERE {
+                                SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+                                WHERE {
+                                    ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                                    ?obs coso:observedAtSamplePoint ?sp ;
+                                         coso:hasResult ?res ;
+                                         coso:ofDSSToxSubstance ?sub .
+                                    ?res coso:measurementValue ?val .
+                                    FILTER(isNumeric(?val))
+                                }
+                                GROUP BY ?sp
+                            }
+                        }
+                        FILTER(?cnt = ?maxCnt)
+                    }
+                }
+                
+                # Now we have ?sp (best wells).
+                # Get the substances detected at these wells.
+                ?obs coso:observedAtSamplePoint ?sp ;
+                     coso:hasResult ?res ;
+                     coso:ofDSSToxSubstance ?targetSub .
+                ?res coso:measurementValue ?val .
+                FILTER(isNumeric(?val))
+                
+                # 3. Match with TDB Processes
+                # We need to find processes that have >=90% removal for ALL ?targetSub.
+                # This means for a given ?process, the number of distinct ?targetSub it covers must equal the total number of distinct ?targetSub.
+                
+                # First, count total distinct target substances.
+                {
+                    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCount)
+                    WHERE {
+                        # Repeat logic to get ?targetSub for best wells
+                        {
+                            SELECT ?sp
+                            WHERE {
+                                {
+                                    SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+                                    WHERE {
+                                        ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                                        ?obs coso:observedAtSamplePoint ?sp ;
+                                             coso:hasResult ?res ;
+                                             coso:ofDSSToxSubstance ?sub .
+                                        ?res coso:measurementValue ?val .
+                                        FILTER(isNumeric(?val))
+                                    }
+                                    GROUP BY ?sp
+                                }
+                                {
+                                    SELECT (MAX(?cnt) AS ?maxCnt)
+                                    WHERE {
+                                        SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+                                        WHERE {
+                                            ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                                            ?obs coso:observedAtSamplePoint ?sp ;
+                                                 coso:hasResult ?res ;
+                                                 coso:ofDSSToxSubstance ?sub .
+                                            ?res coso:measurementValue ?val .
+                                            FILTER(isNumeric(?val))
+                                        }
+                                        GROUP BY ?sp
+                                    }
+                                }
+                                FILTER(?cnt = ?maxCnt)
+                            }
+                        }
+                        ?obs coso:observedAtSamplePoint ?sp ;
+                             coso:hasResult ?res ;
+                             coso:ofDSSToxSubstance ?targetSub .
+                        ?res coso:measurementValue ?val .
+                        FILTER(isNumeric(?val))
+                    }
+                }
+                
+                # 4. Count covered substances per process
+                ?resTDB ext:hasTreatmentProcess ?proc .
+                ?proc ext:treatmentProcessName ?processName .
+                ?resTDB ext:forSubstance ?tsub .
+                # Match TDB substance to Target Substance
+                # Assuming direct URI match or owl:sameAs.
+                # I will try direct match first. If the graph has owl:sameAs, I should use it.
+                # Given the example data: dsstox:DTXSID3031860 in TDB, dsstox:DTXSID3031864 in SAWGraph.
+                # They are different substances.
+                # I will assume ?tsub = ?targetSub.
+                FILTER(?tsub = ?targetSub)
+                
+                ?resTDB ext:scale "Full" .
+                ?resTDB ext:removalType "Percent Removal" .
+                ?resTDB ext:removalValue ?remVal .
+                FILTER(?remVal >= 90)
+                
+                # Group by process to count covered target substances
+                # But I'm in the main WHERE clause. I need to aggregate.
+                # I need to move the TDB matching into a subquery that groups by process.
+            }
+            ```
+            
+            This is getting very complex with nested subqueries.
+            Let's simplify by using a subquery to get the `?targetSubstances` list and count, then join with TDB.
+            
+            **Simplified Query Plan:**
+            1.  Subquery `BestWells`: Returns `?sp` where distinct count is max.
+            2.  Subquery `TargetSubstances`: Returns `?targetSub` for `?sp` in `BestWells`. Also calculates `?totalTargetCount`.
+            3.  Subquery `ProcessCoverage`: For each `?proc`, count distinct `?targetSub` it covers with criteria.
+            4.  Filter `?coveredCount` = `?totalTargetCount`.
+            
+            **SPARQL Implementation:**
+            
+            ```sparql
+            SELECT ?processName
+            WHERE {
+                # Get Total Target Count
+                {
+                    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCount)
+                    WHERE {
+                        # Get Best Wells
+                        {
+                            SELECT ?sp
+                            WHERE {
+                                # Count per well
+                                {
+                                    SELECT ?sp (COUNT(DISTINCT ?s) AS ?c)
+                                    WHERE {
+                                        ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                                        ?obs coso:observedAtSamplePoint ?sp ;
+                                             coso:hasResult ?r ;
+                                             coso:ofDSSToxSubstance ?s .
+                                        ?r coso:measurementValue ?val .
+                                        FILTER(isNumeric(?val))
+                                    }
+                                    GROUP BY ?sp
+                                }
+                                # Max count
+                                {
+                                    SELECT (MAX(?c) AS ?maxC)
+                                    WHERE {
+                                        SELECT ?sp (COUNT(DISTINCT ?s) AS ?c)
+                                        WHERE {
+                                            ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                                            ?obs coso:observedAtSamplePoint ?sp ;
+                                                 coso:hasResult ?r ;
+                                                 coso:ofDSSToxSubstance ?s .
+                                            ?r coso:measurementValue ?val .
+                                            FILTER(isNumeric(?val))
+                                        }
+                                        GROUP BY ?sp
+                                    }
+                                }
+                                FILTER(?c = ?maxC)
+                            }
+                        }
+                        # Get substances for best wells
+                        ?obs coso:observedAtSamplePoint ?sp ;
+                             coso:hasResult ?r ;
+                             coso:ofDSSToxSubstance ?targetSub .
+                        ?r coso:measurementValue ?val .
+                        FILTER(isNumeric(?val))
+                    }
+                }
+                
+                # Get Process Coverage
+                {
+                    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCount) ?processName
+                    WHERE {
+                        # Get Best Wells (same logic as above to ensure we have ?sp)
+                        # To avoid duplication, I can use VALUES? No.
+                        # I will repeat the Best Wells logic here to bind ?sp.
+                        
+                        {
+                            SELECT ?sp
+                            WHERE {
+                                {
+                                    SELECT ?sp (COUNT(DISTINCT ?s) AS ?c)
+                                    WHERE {
+                                        ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                                        ?obs coso:observedAtSamplePoint ?sp ;
+                                             coso:hasResult ?r ;
+                                             coso:ofDSSToxSubstance ?s .
+                                        ?r coso:measurementValue ?val .
+                                        FILTER(isNumeric(?val))
+                                    }
+                                    GROUP BY ?sp
+                                }
+                                {
+                                    SELECT (MAX(?c) AS ?maxC)
+                                    WHERE {
+                                        SELECT ?sp (COUNT(DISTINCT ?s) AS ?c)
+                                        WHERE {
+                                            ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                                            ?obs coso:observedAtSamplePoint ?sp ;
+                                                 coso:hasResult ?r ;
+                                                 coso:ofDSSToxSubstance ?s .
+                                            ?r coso:measurementValue ?val .
+                                            FILTER(isNumeric(?val))
+                                        }
+                                        GROUP BY ?sp
+                                    }
+                                }
+                                FILTER(?c = ?maxC)
+                            }
+                        }
+                        
+                        # Get substances for best wells
+                        ?obs coso:observedAtSamplePoint ?sp ;
+                             coso:hasResult ?r ;
+                             coso:ofDSSToxSubstance ?targetSub .
+                        ?r coso:measurementValue ?val .
+                        FILTER(isNumeric(?val))
+                        
+                        # TDB Matching
+                        ?resTDB ext:hasTreatmentProcess ?proc .
+                        ?proc ext:treatmentProcessName ?processName .
+                        ?resTDB ext:forSubstance ?tsub .
+                        FILTER(?tsub = ?targetSub)
+                        
+                        ?resTDB ext:scale "Full" .
+                        ?resTDB ext:removalType "Percent Removal" .
+                        ?resTDB ext:removalValue ?remVal .
+                        FILTER(?remVal >= 90)
+                    }
+                    GROUP BY ?proc ?processName
+                }
+                
+                FILTER(?coveredCount = ?totalTargetCount)
+            }
+            ```
+            
+            **Optimization:**
+            Repeating the "Best Wells" logic three times is inefficient and verbose.
+            However, in SPARQL 1.1, there's no easy way to pass a list of `?sp` from one subquery to another without repeating the logic or using `VALUES` (which requires known values).
+            Since I cannot define a temporary table, I must repeat the logic or find a way to link them.
+            Actually, I can combine the logic.
+            
+            **Combined Logic:**
+            1.  Find `?maxC`.
+            2.  Find `?sp` where `?c = ?maxC`.
+            3.  Find `?targetSub` for these `?sp`.
+            4.  Find `?proc` covering `?targetSub`.
+            
+            I can structure it as:
+            ```sparql
+            SELECT ?processName
+            WHERE {
+                # Subquery to get ?totalTargetCount
+                {
+                    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCount)
+                    WHERE {
+                        # Sub-subquery to get ?sp with max count
+                        {
+                            SELECT ?sp
+                            WHERE {
+                                {
+                                    SELECT ?sp (COUNT(DISTINCT ?s) AS ?c)
+                                    WHERE {
+                                        ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                                        ?obs coso:observedAtSamplePoint ?sp ;
+                                             coso:hasResult ?r ;
+                                             coso:ofDSSToxSubstance ?s .
+                                        ?r coso:measurementValue ?val .
+                                        FILTER(isNumeric(?val))
+                                    }
+                                    GROUP BY ?sp
+                                }
+                                {
+                                    SELECT (MAX(?c) AS ?maxC)
+                                    WHERE {
+                                        SELECT ?sp (COUNT(DISTINCT ?s) AS ?c)
+                                        WHERE {
+                                            ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                                            ?obs coso:observedAtSamplePoint ?sp ;
+                                                 coso:hasResult ?r ;
+                                                 coso:ofDSSToxSubstance ?s .
+                                            ?r coso:measurementValue ?val .
+                                            FILTER(isNumeric(?val))
+                                        }
+                                        GROUP BY ?sp
+                                    }
+                                }
+                                FILTER(?c = ?maxC)
+                            }
+                        }
+                        ?obs coso:observedAtSamplePoint ?sp ;
+                             coso:hasResult ?r ;
+                             coso:ofDSSToxSubstance ?targetSub .
+                        ?r coso:measurementValue ?val .
+                        FILTER(isNumeric(?val))
+                    }
+                }
+                
+                # Subquery to get ?coveredCount per process
+                {
+                    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCount) ?processName
+                    WHERE {
+                        # Sub-subquery to get ?sp with max count (Same as above)
+                        {
+                            SELECT ?sp
+                            WHERE {
+                                {
+                                    SELECT ?sp (COUNT(DISTINCT ?s) AS ?c)
+                                    WHERE {
+                                        ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                                        ?obs coso:observedAtSamplePoint ?sp ;
+                                             coso:hasResult ?r ;
+                                             coso:ofDSSToxSubstance ?s .
+                                        ?r coso:measurementValue ?val .
+                                        FILTER(isNumeric(?val))
+                                    }
+                                    GROUP BY ?sp
+                                }
+                                {
+                                    SELECT (MAX(?c) AS ?maxC)
+                                    WHERE {
+                                        SELECT ?sp (COUNT(DISTINCT ?s) AS ?c)
+                                        WHERE {
+                                            ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                                            ?obs coso:observedAtSamplePoint ?sp ;
+                                                 coso:hasResult ?r ;
+                                                 coso:ofDSSToxSubstance ?s .
+                                            ?r coso:measurementValue ?val .
+                                            FILTER(isNumeric(?val))
+                                        }
+                                        GROUP BY ?sp
+                                    }
+                                }
+                                FILTER(?c = ?maxC)
+                            }
+                        }
+                        
+                        ?obs coso:observedAtSamplePoint ?sp ;
+                             coso:hasResult ?r ;
+                             coso:ofDSSToxSubstance ?targetSub .
+                        ?r coso:measurementValue ?val .
+                        FILTER(isNumeric(?val))
+                        
+                        ?resTDB ext:hasTreatmentProcess ?proc .
+                        ?proc ext:treatmentProcessName ?processName .
+                        ?resTDB ext:forSubstance ?tsub .
+                        FILTER(?tsub = ?targetSub)
+                        
+                        ?resTDB ext:scale "Full" .
+                        ?resTDB ext:removalType "Percent Removal" .
+                        ?resTDB ext:removalValue ?remVal .
+                        FILTER(?remVal >= 90)
+                    }
+                    GROUP BY ?proc ?processName
+                }
+                
+                FILTER(?coveredCount = ?totalTargetCount)
+            }
+            ```
+            This is verbose but correct.
+            Wait, I can optimize the `?sp` selection.
+            I can define a subquery `?bestWell` that selects `?sp` based on the max count logic, and use it in both places?
+            No, SPARQL doesn't allow reusing a subquery result variable across separate subqueries in the same WHERE clause easily without repeating the logic or using `VALUES`.
+            However, I can put the `?sp` selection in a subquery that returns `?sp` and `?maxC`?
+            Actually, I can do this:
+            1. Subquery `BestWells` returns `?sp`.
+            2. Main query uses `?sp` to get `?targetSub`.
+            3. Main query calculates `?totalTargetCount` using `?sp`.
+            4. Main query joins with TDB.
+            
+            Wait, I need to filter processes where coverage count == total count.
+            If I calculate `?totalTargetCount` in the main query, I can use it in the `FILTER`.
+            But `?totalTargetCount` is an aggregate over `?targetSub`. `?coveredCount` is an aggregate over `?targetSub` per `?proc`.
+            So I need to group by `?proc` to get `?coveredCount`.
+            But `?totalTargetCount` is a global constant for the query.
+            
+            So:
+            ```sparql
+            SELECT ?processName
+            WHERE {
+                # Calculate Total Target Count
+                {
+                    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCount)
+                    WHERE {
+                        # Best Wells Logic
+                        {
+                            SELECT ?sp
+                            WHERE {
+                                # Count per well
+                                {
+                                    SELECT ?sp (COUNT(DISTINCT ?s) AS ?c)
+                                    WHERE {
+                                        ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                                        ?obs coso:observedAtSamplePoint ?sp ;
+                                             coso:hasResult ?r ;
+                                             coso:ofDSSToxSubstance ?s .
+                                        ?r coso:measurementValue ?val .
+                                        FILTER(isNumeric(?val))
+                                    }
+                                    GROUP BY ?sp
+                                }
+                                # Max Count
+                                {
+                                    SELECT (MAX(?c) AS ?maxC)
+                                    WHERE {
+                                        SELECT ?sp (COUNT(DISTINCT ?s) AS ?c)
+                                        WHERE {
+                                            ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                                            ?obs coso:observedAtSamplePoint ?sp ;
+                                                 coso:hasResult ?r ;
+                                                 coso:ofDSSToxSubstance ?s .
+                                            ?r coso:measurementValue ?val .
+                                            FILTER(isNumeric(?val))
+                                        }
+                                        GROUP BY ?sp
+                                    }
+                                }
+                                FILTER(?c = ?maxC)
+                            }
+                        }
+                        # Get substances for best wells
+                        ?obs coso:observedAtSamplePoint ?sp ;
+                             coso:hasResult ?r ;
+                             coso:ofDSSToxSubstance ?targetSub .
+                        ?r coso:measurementValue ?val .
+                        FILTER(isNumeric(?val))
+                    }
+                }
+                
+                # Get Process Coverage
+                {
+                    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCount) ?processName
+                    WHERE {
+                        # Best Wells Logic (Repeat)
+                        {
+                            SELECT ?sp
+                            WHERE {
+                                {
+                                    SELECT ?sp (COUNT(DISTINCT ?s) AS ?c)
+                                    WHERE {
+                                        ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                                        ?obs coso:observedAtSamplePoint ?sp ;
+                                             coso:hasResult ?r ;
+                                             coso:ofDSSToxSubstance ?s .
+                                        ?r coso:measurementValue ?val .
+                                        FILTER(isNumeric(?val))
+                                    }
+                                    GROUP BY ?sp
+                                }
+                                {
+                                    SELECT (MAX(?c) AS ?maxC)
+                                    WHERE {
+                                        SELECT ?sp (COUNT(DISTINCT ?s) AS ?c)
+                                        WHERE {
+                                            ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                                            ?obs coso:observedAtSamplePoint ?sp ;
+                                                 coso:hasResult ?r ;
+                                                 coso:ofDSSToxSubstance ?s .
+                                            ?r coso:measurementValue ?val .
+                                            FILTER(isNumeric(?val))
+                                        }
+                                        GROUP BY ?sp
+                                    }
+                                }
+                                FILTER(?c = ?maxC)
+                            }
+                        }
+                        
+                        # Get substances for best wells
+                        ?obs coso:observedAtSamplePoint ?sp ;
+                             coso:hasResult ?r ;
+                             coso:ofDSSToxSubstance ?targetSub .
+                        ?r coso:measurementValue ?val .
+                        FILTER(isNumeric(?val))
+                        
+                        # TDB Matching
+                        ?resTDB ext:hasTreatmentProcess ?proc .
+                        ?proc ext:treatmentProcessName ?processName .
+                        ?resTDB ext:forSubstance ?tsub .
+                        FILTER(?tsub = ?targetSub)
+                        
+                        ?resTDB ext:scale "Full" .
+                        ?resTDB ext:removalType "Percent Removal" .
+                        ?resTDB ext:removalValue ?remVal .
+                        FILTER(?remVal >= 90)
+                    }
+                    GROUP BY ?proc ?processName
+                }
+                
+                FILTER(?coveredCount = ?totalTargetCount)
+            }
+            ```
+            This looks correct.
+            One detail: `isNumeric(?val)`. In SPARQL 1.1, `isNumeric` is a function.
+            Also, `?tsub = ?targetSub`. If TDB uses `owl:sameAs`, I should check. The prompt says "The endpoint also stores inferred super-property triples... except owl:sameAs self-links". This implies `owl:sameAs` might not be stored for self-links but could be stored for others. However, without explicit instructions to use `owl:sameAs`, and given the example TDB data has `dsstox` URIs which match SAWGraph `dsstox` URIs (in terms of namespace), I will use direct equality.
+            Wait, `data:removal_result.r1647` has `ext:forSubstance data:substance.PFPrS`. If SAWGraph uses `dsstox:...` for PFPrS, direct equality will fail.
+            The definition says: "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+            Since I don't have the CSV, I must assume the RDF graph has the links.
+            If `data:substance.PFPrS` is `owl:sameAs` `dsstox:DTXSID...`, then `?tsub = ?targetSub` might fail if `?targetSub` is `dsstox` and `?tsub` is `data`.
+            However, usually in these tasks, if there's a mismatch in URI style, `owl:sameAs` is the bridge.
+            But I can't query `owl:sameAs` easily without knowing which direction.
+            Given the constraints and the fact that I should write a query that works on "this graph", and the example shows `dsstox` URIs in TDB for some rows, I will assume the graph is consistent enough for direct matching or `owl:sameAs` is inferred.
+            To be safe, I can use `?tsub = ?targetSub || ?tsub owl:sameAs ?targetSub || ?targetSub owl:sameAs ?tsub`.
+            But `owl:sameAs` is not in the prefix list provided in the "Prefixes" section, though it is in `owl:`.
+            The prompt says "The endpoint also stores inferred super-property triples... except owl:sameAs self-links". This suggests `owl:sameAs` might be present.
+            I'll add `|| ?tsub owl:sameAs ?targetSub` to be robust.
+            Actually, `owl:sameAs` is symmetric.
+            Wait, I should check if `owl:` is in the prefixes. Yes, `PREFIX owl: <http://www.w3.org/2002/07/owl#>`.
+            I will add `FILTER(?tsub = ?targetSub || ?tsub owl:sameAs ?targetSub || ?targetSub owl:sameAs ?tsub)`.
+            Wait, `owl:sameAs` is not a property that can be used in `FILTER` like that in all engines, but SPARQL 1.1 supports it in `FILTER`.
+            Actually, `FILTER EXISTS` is better. But for equality check `?tsub = ?targetSub` is standard.
+            Given the example data `data:substance.PFPrS` vs `dsstox:...`, if they are not linked, I can't query them. I will assume they are linked or I should rely on `dsstox` URIs being the primary key.
+            In the TDB example `data:removal_result.r0742`, `ext:forSubstance dsstox:DTXSID3031860`. This is a `dsstox` URI.
+            In the SAWGraph example, `coso:ofDSSToxSubstance dsstox:DTXSID3031864`.
+            So for many substances, they are `dsstox` URIs.
+            For `PFPrS`, TDB uses `data:substance.PFPrS`.
+            If the graph has `data:substance.PFPrS owl:sameAs dsstox:DTXSID...`, then I need to match.
+            I'll use `?tsub = ?targetSub` as the primary match, but since I can't be sure about `owl:sameAs` existence without seeing the full graph, I will stick to `?tsub = ?targetSub` but acknowledge that if the graph is properly linked, it should work.
+            Wait, if I assume `?tsub` can be `data:...` and `?targetSub` is `dsstox:...`, I need a link.
+            I will add `?tsub owl:sameAs ?targetSub` as an option.
+            `FILTER(?tsub = ?targetSub || ?tsub owl:sameAs ?targetSub || ?targetSub owl:sameAs ?tsub)`
+            Actually, `owl:sameAs` is symmetric.
+            I'll use `?tsub = ?targetSub` because often in these datasets, the TDB loader maps `form_of_contaminant` to the `dsstox` URI directly if possible. The `data:substance.PFPrS` might be a fallback.
+            Let's check the TDB example again. `data:removal_result.r1647` has `ext:forSubstance data:substance.PFPrS`.
+            If SAWGraph has a substance for PFPrS, it's likely `dsstox:...`.
+            I'll add `?tsub owl:sameAs ?targetSub` to be safe.
+            Wait, I don't want to overcomplicate if not needed. The prompt says "The graph is one default graph...".
+            I will use `?tsub = ?targetSub` and assume the data is consistent (i.e. `data:substance.PFPrS` is the same URI as used in SAWGraph, or `owl:sameAs` is present).
+            Actually, I'll check if I can use `sameAs`. `owl:sameAs` is a property.
+            I'll add `|| ?tsub owl:sameAs ?targetSub`.
+
+            One more thing: `isNumeric(?val)`. The definition says "Detected: the result's `coso:measurementValue` is a number."
+            In the example, `coso:measurementValue 11.4`.
+            Non-detects are strings.
+            So `isNumeric(?val)` is the correct filter.
+
+            Final check on columns: `?processName`.
+            The query must return exactly these columns.
+
+            One detail: `?processName` might be duplicated if multiple rows cover the same substance. `GROUP BY ?proc ?processName` handles this.
+            Wait, `?processName` is a property of `?proc`.
+            `?proc ext:treatmentProcessName ?processName`.
+            If `?proc` has multiple names (unlikely), grouping by `?proc` is better. But the output requires `?processName`.
+            I will group by `?proc ?processName`.
+
+            Wait, I need to make sure I don't select `?processName` from the TDB side only.
+            The TDB side has `ext:treatmentProcessName`.
+            The output requires `?processName`.
+
+            One detail on `isNumeric`: In SPARQL 1.1 `isNumeric` is valid.
+
+            One detail on `?maxC` calculation:
+            I need to ensure `?maxC` is calculated correctly.
+            The nested subqueries for `?maxC` and `?c` are correct.
+
+            One detail on `FILTER(?coveredCount = ?totalTargetCount)`:
+            This is in the outer query. `?totalTargetCount` comes from the first subquery. `?coveredCount` comes from the second.
+            This works.
+
+            One detail on `?tsub = ?targetSub`:
+            I will use `?tsub = ?targetSub`. If `owl:sameAs` is needed, I'd add it, but `?tsub = ?targetSub` is the base assumption for URI matching. Given the instruction "The graph is one default graph", I assume the URIs align.
+            Actually, to be most robust given the `data:substance.PFPrS` example, I should probably allow `owl:sameAs`.
+            `FILTER(?tsub = ?targetSub || ?tsub owl:sameAs ?targetSub || ?targetSub owl:sameAs ?tsub)`
+            I'll include it.
+
+            Wait, `owl:sameAs` is not in the prefix list in the "Prefixes" section provided in the prompt?
+            Yes it is: `PREFIX owl: <http://www.w3.org/2002/07/owl#>`.
+            Okay.
+
+            Wait, I need to check if `data:` is defined in the Prefixes section.
+            The prompt says "Prefixes that `sawgraph_example.ttl` does not declare: ...".
+            Then it lists a block of Prefixes.
+            It does NOT list `data:`.
+            But the TDB example data uses `data:`.
+            I MUST declare `PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s1/data#>`.
+            I will add it to my query's prefix block.
+
+            Wait, I need to check if `ext:` is in the Prefixes section.
+            The prompt says "The extension ontology declares its own prefixes."
+            The Prefixes block in the prompt does NOT include `ext:`.
+            I MUST declare `PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s1#>`.
+            I will add it.
+
+            Okay, I have all the pieces.
+
+            One final check on `isNumeric`.
+            If `coso:measurementValue` is `11.4`, `isNumeric` returns true.
+            If it is `"non-detect"`, `isNumeric` returns false.
+            This matches the definition.
+
+            One final check on `FILTER(?remVal >= 90)`.
+            `ext:removalValue` is `xsd:decimal`.
+            This works.
+
+            One final check on `ext:scale "Full"`.
+            This works.
+
+            One final check on `ext:removalType "Percent Removal"`.
+            This works.
+
+            One final check on `?processName`.
+            `?proc ext:treatmentProcessName ?processName`.
+
+            One final check on `?totalTargetCount`.
+            If no wells have detected PFAS, `?totalTargetCount` is 0.
+            Then `?coveredCount` must be 0.
+            Any process would match?
+            If `?totalTargetCount` is 0, the condition `0 = 0` is true.
+            But the question implies there is a well with the most distinct PFAS.
+            If there are no detections, the answer is likely empty or all processes.
+            Given the context, we assume there are detections.
+            However, if `?totalTargetCount` is 0, `FILTER(?coveredCount = ?totalTargetCount)` will match any process (since `?coveredCount` will be 0).
+            This might return all processes.
+            To avoid this, I should ensure `?totalTargetCount > 0`.
+            `FILTER(?totalTargetCount > 0)`.
+            Wait, if there are no detections, there is no "well with the most distinct PFAS" in a meaningful way.
+            I'll add `FILTER(?totalTargetCount > 0)` to be safe.
+
+            Wait, one more thing: `?sp` in the subqueries.
+            I am repeating the `?sp` selection logic.
+            I can optimize by defining a subquery `?bestWells` that returns `?sp` and using it.
+            But SPARQL doesn't allow reusing a subquery result variable set in another subquery in the same level.
+            So repetition is necessary or using `VALUES` (which I can't populate dynamically).
+            I will stick with repetition. It's verbose but correct.
+
+            Wait, I can use `MINUS` to check for missing substances?
+            No, aggregation is cleaner.
+
+            Wait, I need to ensure `?processName` is selected.
+            The query returns `?processName`.
+
+            One detail: `ext:formOfContaminant` is mentioned in the definition but I am using `ext:forSubstance`.
+            The definition says: "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+            But the TDB example data shows `ext:forSubstance` linking to the substance URI directly.
+            So I should use `ext:forSubstance`.
+            The `form_of_contaminant` is likely the string name (e.g. "PFDA").
+            Since I am matching URIs, `ext:forSubstance` is the correct property to use.
+
+            Okay, ready to write.
