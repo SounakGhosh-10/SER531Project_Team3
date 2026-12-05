@@ -18,7 +18,7 @@ Prefixes used below:
 
 | # | Our term | Axiom | Schema.org term | Reasoning |
 |---|----------|-------|-----------------|-----------|
-| 1 | `ext:Study` | `rdfs:subClassOf` | `schema:ScholarlyArticle` | Each Study is one TDB reference (a published paper with authors and a year), which is what ScholarlyArticle describes. *Check: if some TDB references are reports or theses, use `schema:CreativeWork` instead.* |
+| 1 | `ext:Study` | `rdfs:subClassOf` | `schema:CreativeWork` | Each Study is one TDB reference with authors and a year. TDB references include journal papers, reports and conference papers, so we use CreativeWork, Schema.org's general type for any written work, rather than the narrower ScholarlyArticle. |
 | 2 | `ext:RemovalResult` | `rdfs:subClassOf` | `schema:Observation` | Each result is one measured value (percent removal) of one substance under one process, which is a Schema.org Observation: a value measured about something. |
 | 3 | `ext:removalValue` | `rdfs:subPropertyOf` | `schema:value` | It holds the numeric value of the observation; `schema:value` is the value property Observation already carries (via QuantitativeValue). |
 | 4 | `ext:author` | `rdfs:subPropertyOf` | `schema:author` | Same meaning: who wrote the study. *Caveat: Schema.org expects a Person or Organization, ours is a plain string. Acceptable since we do not import Schema.org, and the reasoner will not see a conflict.* |
@@ -29,7 +29,7 @@ Prefixes used below:
 Turtle to paste (or enter the same axioms in Protégé):
 
 ```turtle
-ext:Study         rdfs:subClassOf    schema:ScholarlyArticle .
+ext:Study         rdfs:subClassOf    schema:CreativeWork .
 ext:RemovalResult rdfs:subClassOf    schema:Observation .
 ext:removalValue  rdfs:subPropertyOf schema:value .
 ext:author        rdfs:subPropertyOf schema:author .
