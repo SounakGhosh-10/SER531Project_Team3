@@ -288,7 +288,7 @@ Prompt: `prompts/sol_round2_vs_human.md` (pasted by the user on 5 Dec 2026, abou
 
 ## Part 2: next session, start here
 
-Updated 5 Dec 2026, 05:35 MST. The VS Code job of the session that wrote this (3191881, `sc001`) ends at about 06:03 MST, so the session stopped early in the plan.
+Updated 5 Dec 2026, 05:38 MST. The VS Code job of the session that wrote this (3191881, `sc001`) ends at about 06:03 MST, so the session stopped early in the plan.
 
 **First commands:**
 
@@ -310,9 +310,9 @@ git -C /scratch/sghos104/human-build-v2 log --oneline -1            # ground tru
 
 - [x] Plan saved: `prompts/sol_round2_vs_human.md`. Deliverable 3 text saved unchanged: `docs/deliverable3_requirements.md` (Step 8, done early so it cannot be lost).
 - [ ] **Step 0, answerer model.** `slm/answerers.json` written (Gemma 31B primary, Qwen3.5-27B second, Gemma 26B-A4B fallback, all with pinned commits). Download job **3193935** submitted 05:27 (`slm/jobs/download_answerer.sbatch gemma-4-31b`, CPU, plain HTTPS). Serving check job **3193971** queued behind it (`slm/jobs/gemma-4-31b-check.sbatch` calls `slm/jobs/serve_check.sh gemma-4-31b 2`: two A100 80 GB, tensor parallel 2, `--dtype bfloat16 --language-model-only --reasoning-parser gemma4`, 131072 context, thinking on). **To do:** read its log. If it says `SERVE CHECK OK`, Step 0 is done. If it fails, fix and try once more (two attempts in all); after two failures download and use `gemma-4-26b-a4b` on one A100 (`sbatch slm/jobs/download_answerer.sbatch gemma-4-26b-a4b`) and say so.
-- [ ] **OOPS! correction of round 1** (the one-off go-ahead above). Not started.
+- [x] **OOPS! correction of round 1** (the one-off go-ahead above). Done and pushed (`08879aa`): the three builds read `n/a` in `results/RESULTS.md` and in the table of `prompts/paper_writing.md`; medians are now 9B `0 [n=1]` / `2 [n=1]` / `4 [n=1]` and 27B `0 [n=2]` / `1.5 (1–2) [n=2]` / `2 (1–3) [n=2]`; one note line under each table. `results/metrics/` is unchanged, so **do not regenerate `results/RESULTS.md` with `slm/make_results.py`**: it would put the zeros back. The line in `results/RESULTS_r2.md` that says round 1 still shows the zeros (`round1_zero_line` in `slm/make_results_r2.py`) must be reworded in Step 1.
 - [ ] **Step 1.** `results/RESULTS_r2.md`: take the `human` row out of the ranking and summary tables, add a section "Reference build (ground truth)" with the checks that show it is fit to be one (edit `slm/make_results_r2.py` and `results/results_header_r2.md`, regenerate). Keep `results/metrics_r2/human.json`. Not started.
-- [ ] **Step 2.** Run the twelve gold queries of `/scratch/sghos104/human-build-v2/builds/human/queries/*.rq` unchanged on the human combined graph in pyoxigraph (not rdflib), write `results/gold_r2/<ID>.csv` and `results/gold_r2/README.md` (agreement with the `expected` block of `results/metrics_r2/human.json`), corrected queries if needed in `results/gold_r2/proposed/<ID>.rq`, then `slm/answer_keys.json` (written once, before anything is scored). Known points: T2 returns the same row twice; `B3.rq` has a comment about the IRI of NAICS 322; B5 should return nothing. Not started.
+- [ ] **Step 2.** Run the twelve gold queries of `/scratch/sghos104/human-build-v2/builds/human/queries/*.rq` unchanged on the human combined graph in pyoxigraph (not rdflib), write `results/gold_r2/<ID>.csv` and `results/gold_r2/README.md` (agreement with the `expected` block of `results/metrics_r2/human.json`), corrected queries if needed in `results/gold_r2/proposed/<ID>.rq`, then `slm/answer_keys.json` (written once, before anything is scored). Known points: T2 returns the same row twice; `B3.rq` has a comment about the IRI of NAICS 322; B5 should return nothing. **Started:** job 3194057 runs the queries (`slm/jobs/gold_r2.sbatch`); `slm/gold_compare.py` is written. **To do:** when the job is done, check `results/gold_r2/run.json` for timeouts (if a query timed out, rerun it with a longer `--timeout`), run `python slm/gold_compare.py`, write the README, `proposed/B5.rq` and the answer keys (see the design notes below), commit and push.
 - [ ] **Step 3.** Method C, answerer jobs (Gemma and Qwen3.5-27B, seeds 1 to 3, twelve questions, the human graph and every loading Qwen build; at most three attempts, parser errors only as feedback; CPU job executes the final queries with one timeout; scores into `results/answerer_r2/<answerer>/<graph>/<ID>_s<seed>.json`). Not started.
 - [ ] **Step 4.** Method B, `slm/port_query.py`, ported gold queries in `results/sparql_r2/<builder>/<ID>.rq`, numbers in `results/vs_human_r2/<builder>.json`, hand-written ones listed in `results/sparql_r2/REVIEW.md`. Not started.
 - [ ] **Step 5.** Method A, alignment. Not started.
@@ -321,6 +321,28 @@ git -C /scratch/sghos104/human-build-v2 log --oneline -1            # ground tru
 - [ ] **Step 8.** Round 2 ontologies into `submission/owl/` (nothing removed), `results/AI_USE_r2.md`, `docs/deliverable3_checklist.md`. Not started (the requirements text is saved).
 
 If time runs short: Steps 2, 3 and 4 first, the 27B round 2 builds before 9B, 4B and the round 1 builds.
+
+## Part 2 design notes (decided on 5 Dec, not yet all in code)
+
+- **Query execution (Steps 2, 3, 4):** `slm/run_queries.py`. One on-disk pyoxigraph store per graph under `/tmp/$USER_kg/<graph>` (base graph and ContaminOSO are loaded once per job into `_base_r2` and copied), four named graphs as in `slm/evaluate.py`, queries see their union. Each query runs in its own process, so one timeout applies to every query; a timeout or an error is recorded and counts as no answer. The human store has 10,586,467 quads, the number `results/metrics_r2/human.json` reports.
+- **Gold comparison (Step 2):** `python slm/gold_compare.py` prints the table for `results/gold_r2/README.md` (gold CSVs against the `expected` block of `human.json`). It needs no graph and runs in seconds.
+- **`B3.rq` comment "CHECK the exact IRI of code 322":** checked. The base graph and the evaluator use `http://w3id.org/fio/v1/naics#NAICS-322`, which is what the query's `naics:NAICS-322` expands to.
+- **B5:** `B5.rq` reads the question as "one row per PFAS of the well, with the processes for that PFAS", so it returns rows (one per well and substance). The evaluator and the user's plan read it as "processes that qualify for every PFAS of the well", which is empty. Plan: keep `B5.rq` untouched, write `results/gold_r2/proposed/B5.rq` with the second reading and a one-line reason for its owner, use the proposed file as ground truth for B5 and say so in the README.
+- **Answer keys (`slm/answer_keys.json`, to be written once, after the gold results are in and before anything is scored).** Planned columns and kinds:
+
+  | Question | Answer columns | Compared as |
+  |---|---|---|
+  | S1 | `well` | SAWGraph IRI |
+  | S2 | `distinctPFAS` | number |
+  | S3 | `facility`, `industry` (may be empty) | SAWGraph IRIs, as pairs |
+  | T1, T4, B1, B5 | `processName` | label string |
+  | T2 | `maxRemoval`, `referenceNumber` | number, TDB reference number |
+  | T3 | `substance`, `substanceName` | TDB compound name: a DSSTox IRI is replaced by the one TDB form the crosswalk gives for it (no IRI maps to two forms), otherwise the name is used |
+  | B2, B3 | `substance` | DSSTox IRI |
+  | B4 | `substance`, `medianPercentRemoval` | DSSTox IRI, number |
+
+  Rules: an answer is the set of distinct tuples over the key columns; duplicates collapse (T2 returns its row twice); numbers compare by value, never by datatype; a build's own IRIs are never compared; result columns are matched to key columns by name ignoring case, and by position when the names differ but the count is the same. Scores: exact match of the set, precision, recall, F1; both empty scores 1; exactly one empty scores 0.
+- **Method C prompt (Step 3):** shared part = question, definitions from `build_pack/competency_questions.md`, `build_pack/sawgraph_example.ttl`, prefix list, answer columns from the key. Build part = the build's `extension.ttl` and the triples of the same three TDB rows from its `tdb_data.ttl` (pick the rows through `row_nodes.json` in `results/work_r2/<graph>/<graph>/`). Syntax check inside the GPU job with pyoxigraph on an empty store (no graph). Thinking on for both models through `chat_template_kwargs: {"enable_thinking": true}`.
 
 ## Part 2 facts found so far
 
@@ -333,5 +355,6 @@ If time runs short: Steps 2, 3 and 4 first, the 27B round 2 builds before 9B, 4B
 
 | Job | What | Submitted (MST) | Result |
 |---|---|---|---|
-| 3193935 | download `google/gemma-4-31B-it` (CPU, `sc028`) | 5 Dec 05:27 | running at 05:35 |
+| 3193935 | download `google/gemma-4-31B-it` (CPU, `sc028`) | 5 Dec 05:27 | running at 05:38 (26 of 62.6 GB after 8 minutes) |
 | 3193971 | Gemma serving check, two A100s, after 3193935 | 5 Dec 05:29 | pending (dependency) |
+| 3194057 | gold queries on the human graph (`slm/jobs/gold_r2.sbatch`, CPU, `sc076`, 15 min per query) | 5 Dec 05:32 | running at 05:38; B1 done (3 rows), B2 slow |
