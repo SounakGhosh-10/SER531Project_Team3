@@ -11,7 +11,7 @@ This file reports numbers only and draws no conclusions about the research quest
 - **Ground truth.** The answers of the human team's twelve gold queries on the human combined graph, in pyoxigraph (`results/gold_r2/`, with the comparison against the evaluator's own expected answers in `results/gold_r2/README.md`: 12 of 12 agree). Three of the twelve needed care: `S3.rq` does not parse in pyoxigraph and `B5.rq` answers a different reading of the question, so their ground truth comes from the corrected files in `results/gold_r2/proposed/`; `B3.rq` is used unchanged but needs 80 minutes.
 - **Scoring.** One answer key for B and C, written before anything was scored (`slm/answer_keys.json`, `slm/score_answers.py`). An answer is a set of rows. SAWGraph and DSSTox IRIs are compared as they are, TDB-side things by label or reference number, numbers by value. Exact match is 1 when the two sets are equal. Precision, recall and F1 are over rows. Two empty sets score 1; one empty set against a non-empty one scores 0.
 - **Graphs.** The human graph and each build's graph are loaded the same way: `base/maine_base_r2.nt.gz`, the ContaminOSO files, the build's `extension.ttl` and the TDB rows as the shared loader wrote them from the build's `mapping.json`. 15 of the 24 Qwen builds load. The human graph is run through B and C as the control.
-- **Time limit.** 900 seconds per query in B and C, the limit the gold queries were first run with (`slm/exec_answers.py`).
+- **Time limit.** 900 seconds per query in B and C, the limit the gold queries were first run with (`slm/exec_answers.py`). The time a query takes depends on the node the job lands on, so a query that hit the limit was run once more, with the same text; the second run counts if it finished within the same 900 seconds, and such cells are marked `§`. A query that needed more than 900 seconds twice counts as no answer.
 - **Builders.** `27b-r2-s1` stands for `qwen3.5-27b-r2-s1` (round 2); `27b-s1` for `qwen3.5-27b-s1` (round 1).
 - **Regenerate this file:** `python slm/make_comparison.py`. How the runs were made, with job numbers: `PROGRESS.md`, "Round 2, part 2".
 
@@ -22,7 +22,7 @@ This file reports numbers only and draws no conclusions about the research quest
 - **B5 has an empty answer.** Any run without a usable answer therefore matches it. B5 is kept out of every total and shown with its execution status.
 - **A never-loaded build has no graph**, so none of the three methods can be applied to it.
 
-_Generated 2026-12-05 09:06 MST by `slm/make_comparison.py`. Method A: 15 of 15 builds. Method B: 15 of 15 builds run. Method C: Gemma 4 31B 576 of 576 runs scored (576 made); Qwen3.5-27B 266 of 576 runs scored (305 made)._
+_Generated 2026-12-05 09:18 MST by `slm/make_comparison.py`. Method A: 15 of 15 builds. Method B: 15 of 15 builds run. Method C: Gemma 4 31B 576 of 576 runs scored (576 made); Qwen3.5-27B 266 of 576 runs scored (321 made). Second runs of queries that hit the time limit still to be made: 8 in B, 42 in C._
 
 > **Not complete yet.** Some runs were still being made or scored when this file was generated; the line above says how many. Cells show what is there: `pending` and `–` mean not run yet, and a count like 1/2 has two seeds scored so far. Regenerate with `python slm/make_comparison.py` once the jobs listed in `PROGRESS.md` have finished.
 
@@ -82,12 +82,12 @@ Detail per build:
 
 The gold query of each question that touches the TDB data (T1 to T4, B1 to B5) is rewritten for the build by `slm/port_query.py`: every human term is replaced by the build's term that carries the same TDB column or the same link, as read from the two `mapping.json` files, and nothing else changes. The rewritten query runs on the build's graph (pyoxigraph, 900 s limit) and its answer is scored against the human build's answer with `slm/answer_keys.json`. Queries: `results/sparql_r2/<builder>/<ID>.rq`; numbers: `results/vs_human_r2/<builder>.json` (`B_rewritten_gold_queries`). No query was written by hand (`results/sparql_r2/REVIEW.md`).
 
-Cells give the F1 of the answer (1 = the same answer set as the human build). `X` = not expressible: the build has no term for a column or link the question needs, so there is no query and the score is 0. `*` = one property short: the query runs without one condition that the build cannot express. `t/o` = the query hit the time limit, `err` = it failed; both count as no answer (0). `‡` = the build gives its substance nodes no name, so the condition "the compound is X" is written as a test on the SAWGraph IRIs that the crosswalk lists for X (`results/sparql_r2/REVIEW.md`, point 3). `(m)` = written by hand (none). B5 is reported apart, below.
+Cells give the F1 of the answer (1 = the same answer set as the human build). `X` = not expressible: the build has no term for a column or link the question needs, so there is no query and the score is 0. `*` = one property short: the query runs without one condition that the build cannot express. `t/o` = the query hit the time limit, `err` = it failed; both count as no answer (0). `§` = the query hit the limit in the first run and finished within the limit in its second run (table "Second run" below). `‡` = the build gives its substance nodes no name, so the condition "the compound is X" is written as a test on the SAWGraph IRIs that the crosswalk lists for X (`results/sparql_r2/REVIEW.md`, point 3). `(m)` = written by hand (none). B5 is reported apart, below.
 
 | Builder | T1 | T2 | T3 | T4 | B1 | B2 | B3 | B4 | Expressible (of 8) | One property short | Not expressible | Exact match (of 8) | Mean F1 (8 questions) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | human (positive control) | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 | 8 | 0 | 0 | 8/8 | 1 |
-| 27b-r2-s1 | 1 | 1 | 1 | 1 | 1 | 1 | t/o | 1 | 8 | 0 | 0 | 7/8 | 0.88 |
+| 27b-r2-s1 | 1 | 1 | 1 | 1 | 1 | 1 | 1 § | 1 | 8 | 0 | 0 | 8/8 | 1 |
 | 27b-r2-s2 | 0.93 * ‡ | 1 ‡ | 0.81 | 1 * ‡ | 1 | 1 | 1 | 1 | 6 | 2 | 0 | 6/8 | 0.97 |
 | 27b-r2-s3 | 0.93 * ‡ | 1 ‡ | 0.81 | 1 * ‡ | 1 | 1 | 1 | 1 | 6 | 2 | 0 | 6/8 | 0.97 |
 | 9b-r2-s1 | 1 | 1 | 1 | 1 | X | X | X | X | 4 | 0 | 4 | 4/8 | 0.50 |
@@ -134,6 +134,20 @@ S1, S2 and S3 ask about SAWGraph only. Their gold queries use no TDB term, so th
 | 9b-s3 | expressible | timeout | 900 | – | 1 |
 | 4b-s1 | expressible | ok | 519.39 | 0 | 1 |
 | 4b-s3 | not expressible | no_query | – | – | 0 |
+
+**Second run of the queries that hit the time limit.** How long a query takes depends on the node the job lands on: B3 of `27b-r2-s1` hit the 900 s limit on one node and finished in 223 s on another. Every rewritten query that hit the limit was therefore run once more, with the same query text, in a job with a 7,200 s limit. The rule is the same for every build: the second run counts if it finished within the same 900 s; then its answer is scored and the cell above is marked `§`. If it needed more than 900 s again, the cell stays `t/o` and scores 0, and the row below only shows what the longer limit gave. The first run is kept in `results/vs_human_r2/<builder>.json` (`B_rewritten_gold_queries`), the second next to it (`B_second_run_of_timeouts`, written by `slm/second_run.py`).
+
+| Builder | Question | Node: first run → second run | Second run | Seconds | Rows returned | Exact match in the second run | F1 in the second run | Counts (within 900 s) |
+|---|---|---|---|---:|---:|---:|---:|---:|
+| 27b-r2-s1 | B3 | sc100 → scc003 | ok | 222.64 | 11 | 1 | 1 | yes § |
+| 27b-s1 | T4 | – | not finished yet | – | – | – | – | – |
+| 27b-s1 | B2 | – | not finished yet | – | – | – | – | – |
+| 27b-s2 | T4 | – | not finished yet | – | – | – | – | – |
+| 27b-s2 | B2 | – | not finished yet | – | – | – | – | – |
+| 27b-s3 | B2 | – | not finished yet | – | – | – | – | – |
+| 27b-s3 | B5 | – | not finished yet | – | – | – | – | – |
+| 9b-s3 | B2 | – | not finished yet | – | – | – | – | – |
+| 9b-s3 | B5 | – | not finished yet | – | – | – | – | – |
 
 What each build is missing, as reported by the rewriting script:
 
@@ -189,6 +203,8 @@ What each build is missing, as reported by the rewriting script:
 An LLM that has never seen the gold queries writes its own SPARQL query for each question and each graph, three times (seeds 1 to 3). Its prompt holds the question with its definitions, the SAWGraph example, the prefix list and the names of the answer columns (the same text for every graph), then the build's `extension.ttl` and the triples of the same three TDB rows as the build loaded them. It gets no `mapping.json`, no gold query, no gold answer and no result. It may try up to three times; the only feedback is the parser's error message. The final query runs on the graph (900 s limit; a timeout, an error or no query counts as no answer) and is scored against the human build's answer. Primary answerer: `google/gemma-4-31B-it`; second answerer: `Qwen/Qwen3.5-27B` (`slm/answerers.json`, `slm/answerer_config.json`). The human graph is the control: it shows what the answerer can do on the ground-truth graph itself. Runs: `results/answerer_r2/<answerer>/<graph>/`.
 
 Cells are the number of seeds with exactly the human build's answer, out of the seeds scored so far. † marks a question that the answerer gets wrong on the human graph in all three seeds: too hard for this answerer, whatever the graph. B5 is reported apart.
+
+§ marks a cell with at least one seed whose query hit the 900 s limit in its first run and finished within the limit in its second run. As in method B, a query that hit the limit was run once more with the same text and the same limit, because the time a query takes depends on the node; the second run is the one scored, and the first is kept in the run file (`first_execution`, `first_score`). The counts are under "Run facts".
 
 ### Gemma 4 31B: seeds with an exact match
 
@@ -321,10 +337,12 @@ The human build's answer to B5 is empty, so a run scores 1 when its query return
 
 ### Run facts
 
-| Answerer | Runs made (of expected) | Final query parses | Used 1 attempt | 2 attempts | 3 attempts | Runs executed and scored | Executed ok | Timeout (900 s) | Error | No query | Columns not usable | Median output tokens per run |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Gemma 4 31B | 576/576 | 490 | 462 | 23 | 91 | 576 | 460 | 30 | 0 | 86 | 0 | 3574 |
-| Qwen3.5-27B | 305/576 | 272 | 227 | 31 | 47 | 266 | 224 | 12 | 0 | 30 | 0 | 8612 |
+| Answerer | Runs made (of expected) | Final query parses | Used 1 attempt | 2 attempts | 3 attempts | Runs executed and scored | Executed ok | Hit the 900 s limit in the first run | of these: finished in the second run § | of these: hit the limit again | of these: second run not made yet | Error | No query | Columns not usable | Median output tokens per run |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Gemma 4 31B | 576/576 | 490 | 462 | 23 | 91 | 576 | 460 | 30 | 0 | 0 | 30 | 0 | 86 | 0 | 3574 |
+| Qwen3.5-27B | 321/576 | 280 | 232 | 33 | 56 | 266 | 224 | 12 | 0 | 0 | 12 | 0 | 30 | 0 | 8678 |
+
+"Executed ok" includes the runs that finished in their second run. A run that hit the limit twice counts as no answer.
 
 ## B and C side by side
 
@@ -333,7 +351,7 @@ The eight questions that both methods score per build (T1 to T4, B1 to B4). B is
 | Graph | B: exact (of 8) | B: mean F1 | C, Gemma: exact runs | C, Gemma: mean F1 | C, Qwen answerer: exact runs | C, Qwen answerer: mean F1 |
 |---|---:|---:|---:|---:|---:|---:|
 | human (control) | 8/8 | 1 | 15/24 | 0.65 | 14/24 | 0.62 |
-| 27b-r2-s1 | 7/8 | 0.88 | 17/24 | 0.76 | 16/24 | 0.67 |
+| 27b-r2-s1 | 8/8 | 1 | 17/24 | 0.76 | 16/24 | 0.67 |
 | 27b-r2-s2 | 6/8 | 0.97 | 7/24 | 0.57 | 6/24 | 0.47 |
 | 27b-r2-s3 | 6/8 | 0.97 | 7/24 | 0.54 | 7/23 | 0.54 |
 | 9b-r2-s1 | 4/8 | 0.50 | 9/24 | 0.38 | – | – |
@@ -349,12 +367,12 @@ The eight questions that both methods score per build (T1 to T4, B1 to B4). B is
 | 4b-s1 | 8/8 | 1 | 12/24 | 0.57 | – | – |
 | 4b-s3 | 0/8 | 0 | 0/24 | 0.03 | – | – |
 
-Per question: B exact match (1, 0, or X for not expressible) · Gemma seeds exact · Qwen answerer seeds exact.
+Per question: B exact match (1, 0, or X for not expressible) · Gemma seeds exact · Qwen answerer seeds exact. § = scored from the second run of a query that hit the time limit in its first run.
 
 | Graph | T1 | T2 | T3 | T4 | B1 | B2 | B3 | B4 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | human (control) | 1 · 3/3 · 3/3 | 1 · 3/3 · 3/3 | 1 · 3/3 · 3/3 | 1 · 3/3 · 3/3 | 1 · 1/3 · 0/3 | 1 · 2/3 · 2/3 | 1 · 0/3 · 0/3 | 1 · 0/3 · 0/3 |
-| 27b-r2-s1 | 1 · 3/3 · 3/3 | 1 · 3/3 · 3/3 | 1 · 3/3 · 3/3 | 1 · 3/3 · 3/3 | 1 · 2/3 · 1/3 | 1 · 3/3 · 3/3 | 0 · 0/3 · 0/3 | 1 · 0/3 · 0/3 |
+| 27b-r2-s1 | 1 · 3/3 · 3/3 | 1 · 3/3 · 3/3 | 1 · 3/3 · 3/3 | 1 · 3/3 · 3/3 | 1 · 2/3 · 1/3 | 1 · 3/3 · 3/3 | 1 § · 0/3 · 0/3 | 1 · 0/3 · 0/3 |
 | 27b-r2-s2 | 0 · 0/3 · 0/3 | 1 · 3/3 · 3/3 | 0 · 0/3 · 0/3 | 1 · 0/3 · 0/3 | 1 · 2/3 · 0/3 | 1 · 2/3 · 3/3 | 1 · 0/3 · 0/3 | 1 · 0/3 · 0/3 |
 | 27b-r2-s3 | 0 · 0/3 · 0/3 | 1 · 3/3 · 3/3 | 0 · 0/3 · 0/3 | 1 · 0/3 · 0/3 | 1 · 2/3 · 1/3 | 1 · 2/3 · 3/3 | 1 · 0/3 · 0/2 | 1 · 0/3 · 0/3 |
 | 9b-r2-s1 | 1 · 0/3 · – | 1 · 3/3 · – | 1 · 3/3 · – | 1 · 3/3 · – | X · 0/3 · – | X · 0/3 · – | X · 0/3 · – | X · 0/3 · – |

@@ -22,6 +22,10 @@ echo "== $(date) host=$(hostname) job=$SLURM_JOB_ID after: $WHAT"
 BRANCH=$(git rev-parse --abbrev-ref HEAD)
 if [ "$BRANCH" != "slm-builds-r2" ]; then echo "== on branch $BRANCH, not slm-builds-r2: nothing committed"; exit 1; fi
 RC=0
+# Method B: record the second runs of the rewritten queries that hit the time limit (slm/second_run.py;
+# it copies finished second runs into the result files and runs no query).
+SECOND_JOBS="${SECOND_JOBS:-3198820 3198821 3198822 3198823 3198824}"
+[ -d results/work_r2/exec_trials/limit2h ] && { $PY slm/second_run.py --tag limit2h --jobs $SECOND_JOBS || RC=1; }
 $PY slm/make_comparison.py || RC=1
 $PY slm/make_results_r2.py || RC=1
 for i in $(seq 1 60); do [ -e .git/index.lock ] || break; sleep 10; done

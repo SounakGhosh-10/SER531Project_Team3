@@ -288,7 +288,13 @@ Prompt: `prompts/sol_round2_vs_human.md` (pasted by the user on 5 Dec 2026, abou
 
 ## Part 2: next session, start here
 
-Updated 5 Dec 2026, 08:46 MST (VS Code job 3194689 on `sc001`, ends about 09:04 MST). Earlier sessions of the day: 3191881 (ended about 06:03).
+Updated 5 Dec 2026, 09:22 MST (VS Code job 3199057 on `sc001`, started 09:09, eight hours). Earlier sessions of the day: 3191881 (ended about 06:03), 3194689 (ended about 09:04).
+
+**State at 09:22: second runs of queries that hit the time limit (decided with the user at 09:15).** The first supplementary job (3198820) finished B3 of `qwen3.5-27b-r2-s1` in 223 s on node `scc003`; the first run had hit the 900 s limit on node `sc100`. Timing depends on the node. Rule now applied to B and C alike: a query that hit the limit is run once more with the same text; the second run counts if it finishes within the same 900 s, the cell is marked `§`, and the first run is kept in the result file. A query over 900 s twice stays a timeout (0).
+
+- Method B: `slm/second_run.py --tag limit2h --jobs 3198820 3198821 3198822 3198823 3198824` copies the finished second runs into `results/vs_human_r2/<builder>.json` (`B_second_run_of_timeouts`) and `results/sparql_r2/<builder>/<ID>.second_run.result.csv`. Done for 27b-r2-s1 (B3 counts: 8/8). Jobs 3198821 to 3198824 (27b-s1, 27b-s2, 27b-s3, 9b-s3) were still running at 09:22; finisher `3199186` records them, regenerates and pushes when they end (`slm/jobs/finish_r2.sbatch` now calls `second_run.py`).
+- Method C: `slm/exec_answers.py answerer` now runs the timed-out queries of the graph a second time by itself, after scoring (first run kept as `first_execution`, `first_score` in the run file). Jobs `3199182` to `3199185` do this for the four graphs whose runs are all made (human, 27b-r2-s1, s2, s3). For the other twelve graphs the stage 2 jobs (`3198416` to `3198431`) do it, because they run the same script.
+- `python slm/make_comparison.py | tail -1` says `complete: True` only when no second run is pending (it prints the two counts).
 
 **State at 08:50 (last entry of session 3194689; at 08:56 the five supplementary jobs were running, stage 1 had scored two of its twelve graphs, Qwen was at 286 of 576).** Gemma answerer finished: 576 of 576 runs, no infrastructure error (job 3195649, pushed in `b27e37c`). Qwen answerer: 269 of 576 runs at 08:49, about two runs a minute with both jobs (3194354 and 3196667, 9 and 11 hours of their limits left), so about 11:15 MST. Scoring stage 1 (`3198403` to `3198414`) started at 08:48 when the Gemma job ended; finisher 1 (`3198415`) pushes after it. Stage 2 (`3198416` to `3198431`) and finisher 2 (`3198432`) wait for the Qwen jobs (`afterany`), so the final commit is expected around noon MST with no session attached. **Check after that:** `tail -3 slm/jobs/logs/finish_r2_3198432.log` must end with `== pushed` and `exit 0`, and `python slm/make_comparison.py | tail -1` must say `complete: True`; if it says `PUSH FAILED`, run `git push origin slm-builds-r2` from a session.
 
@@ -430,6 +436,8 @@ If time runs short: Steps 2, 3 and 4 first, the 27B round 2 builds before 9B, 4B
 | 3197421 | finisher 2 | 5 Dec 08:03 | pending |
 | 3197424 to 3197427 | answerer scoring: human, 27B round 2 graphs; eight queries at a time | 5 Dec 08:04 | done by 08:39 (the Qwen runs made later are scored in stage 2) |
 | 3197364 to 3197379, 3197387 to 3197421 | (update) chain on `public` | | 3197364 and 3197365 ran; the rest was cancelled at 08:25 while pending (start times 09:02 to 10:34) and resubmitted on `htc` |
+| 3199182 to 3199185 | method C: second run of the answerer queries that hit the limit, on human and the three 27B round 2 graphs, `htc` | 5 Dec 09:18 | submitted |
+| 3199186 | finisher after 3198821 to 3198824: records the method B second runs, regenerates, commits, pushes | 5 Dec 09:18 | waiting |
 | 3198820 to 3198824 | supplementary: rewritten queries of 27b-r2-s1, 27b-s1, 27b-s2, 27b-s3, 9b-s3 with a 7,200 s limit (`TAG=limit2h`), `htc`, three hours each | 5 Dec 08:50 | submitted |
 | 3198389 to 3198402 | per-build method B jobs (13 builds) and S1 to S3 once, `htc`, one hour each | 5 Dec 08:26 | all done by 08:43 |
 | 3198403 to 3198414 | answerer scoring stage 1 (12 graphs), `htc`, after the Gemma job | 5 Dec 08:26 | pending |

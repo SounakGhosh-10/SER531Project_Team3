@@ -31,6 +31,13 @@ The job runs eight queries at a time (one per CPU) with 96 GB. The first two hum
 same three timeouts, so the run conditions were not the cause. The cause was the form of the
 rewritten queries (a variable with a FILTER where the gold query has a constant in the triple
 pattern, and missing OPTIONAL lines); slm/port_query.py was corrected.
+
+Second run of a timeout. How long a query takes also depends on the node the job lands on (B3 of
+qwen3.5-27b-r2-s1: over 900 s on sc100, 223 s on scc003). A query that hit the limit is therefore
+run once more, with the same text, and the second run counts if it finishes within the same 900 s.
+Method C: the answerer mode does this by itself after scoring (the first run is kept in the run
+file as "first_execution" and "first_score"; --no-second-run switches it off). Method B: a tagged
+run with a longer limit, recorded by slm/second_run.py (the first run stays in the result file).
 """
 import argparse
 import glob
@@ -83,7 +90,7 @@ def cmd_answerer(args, store_dir, scorer):
     print(f"== {len(todo)} runs to execute for {args.graph} ({answerers})", flush=True)
     golds = {q: scorer.gold(q) for q in QUESTIONS}
 
-    def one(item):
+    def one(item, second=False):
         path, run = item
         rq_path = path[:-5] + ".rq"
         text = None
@@ -92,14 +99,33 @@ def cmd_answerer(args, store_dir, scorer):
                 text = f.read()
         ex, score = execute_and_score(store_dir, run["question"], text, scorer, golds[run["question"]], args.timeout,
                                       path[:-5] + ".result.csv")
+        if second:                                           # keep the first run next to the second
+            run["first_execution"], run["first_score"] = run["execution"], run["score"]
         run["execution"], run["score"] = ex, score
         with open(path, "w", encoding="utf-8") as f:
             json.dump(run, f, indent=1)
         return f"{run['answerer']} {os.path.basename(path)[:-5]}: {ex['status']} {ex.get('seconds')}s rows={ex.get('rows')} " \
-               f"exact={score['exact']} f1={score['f1']}"
+               f"exact={score['exact']} f1={score['f1']}" + (" (second run)" if second else "")
 
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         for line in pool.map(one, todo):
+            print(line, flush=True)
+
+    # A query that hit the time limit is run once more, with the same text and the same limit: how long
+    # a query takes depends on the node (method B showed it: B3 of qwen3.5-27b-r2-s1, over 900 s on one
+    # node, 223 s on another). The second run is the one that is scored; the first stays in the file.
+    if args.no_second_run:
+        return
+    again = []
+    for a in answerers:
+        for path in sorted(glob.glob(os.path.join(ANSWERER_OUT, a, args.graph, "*_s[0-9].json"))):
+            with open(path, encoding="utf-8") as f:
+                run = json.load(f)
+            if (run.get("execution") or {}).get("status") == "timeout" and "first_execution" not in run:
+                again.append((path, run))
+    print(f"== {len(again)} runs of {args.graph} hit the time limit: second run", flush=True)
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        for line in pool.map(lambda item: one(item, second=True), again):
             print(line, flush=True)
 
 
@@ -152,6 +178,8 @@ def main():
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--timeout", type=int, default=TIMEOUT_S)
     ap.add_argument("--redo", action="store_true", help="answerer mode: score again runs that have a score")
+    ap.add_argument("--no-second-run", action="store_true",
+                    help="answerer mode: do not run the queries that hit the time limit a second time")
     ap.add_argument("--require-exact", action="store_true",
                     help="ported mode: exit with code 3 unless every question is answered exactly (the human-to-human control)")
     ap.add_argument("--tag", help="ported mode: a trial run; write to results/work_r2/exec_trials/<tag>/ instead of the result files")

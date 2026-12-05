@@ -80,6 +80,30 @@ def cell_counts(runs):
     return sum(r["score"]["exact"] for r in scored), len(scored)
 
 
+def from_second(r):
+    """Method C: the run hit the time limit, and its second run finished and is the one scored."""
+    return "first_execution" in r and (r.get("execution") or {}).get("status") == "ok"
+
+
+def c_cell(runs):
+    k, n = cell_counts(runs)
+    return (f"{k}/{n}" + (" §" if any(from_second(r) for r in runs) else "")) if n else "–"
+
+
+def b_results(g):
+    """Method B results of one graph: the first run, with the second run in place of a first run that
+    hit the time limit when the second run finished within the limit (slm/second_run.py)."""
+    doc = jload(os.path.join(VS, g + ".json")) or {}
+    res = (doc.get("B_rewritten_gold_queries") or {}).get("questions")
+    if not res:
+        return None, doc
+    res = {q: dict(r) for q, r in res.items()}
+    for q, s in ((doc.get("B_second_run_of_timeouts") or {}).get("questions") or {}).items():
+        if s.get("counts") and (res[q].get("execution") or {}).get("status") == "timeout":
+            res[q].update(execution=s["execution"], score=s["score"], second_run=True)
+    return res, doc
+
+
 def mean_f1(runs):
     scored = [r for r in runs if "score" in r]
     return statistics.mean(r["score"]["f1"] for r in scored) if scored else None
@@ -162,6 +186,8 @@ def b_cell(r):
     if any(k == "form_of_contaminant" and v.get("how") == "node" for k, v in (r.get("found") or {}).items()):
         mark += " ‡"
     hand = " (m)" if r.get("method") == "manual" else ""
+    if r.get("second_run"):
+        mark += " §"
     if ex.get("status") == "timeout":
         return "t/o" + mark + hand
     if ex.get("status") != "ok":
@@ -170,11 +196,10 @@ def b_cell(r):
 
 
 def section_b(graphs, never):
-    rows, missing, b5 = [], [], []
+    rows, missing, b5, again = [], [], [], []
     done = 0
     for g in ["human"] + graphs:
-        doc = jload(os.path.join(VS, g + ".json")) or {}
-        res = (doc.get("B_rewritten_gold_queries") or {}).get("questions")
+        res, doc = b_results(g)
         port = jload(os.path.join(PORTED, g, "port.json")) or {}
         name = "human (positive control)" if g == "human" else short(g)
         if not res:
@@ -191,8 +216,22 @@ def section_b(graphs, never):
                            f"{sum(res[q]['score']['exact'] for q in QB)}/{len(QB)}", f2(statistics.mean(res[q]["score"]["f1"] for q in QB))])
             r5 = res.get("B5") or {}
             ex5 = r5.get("execution") or {}
-            b5.append([name, r5.get("label"), ex5.get("status"), ex5.get("seconds") if ex5.get("seconds") is not None else "–",
+            b5.append([name, r5.get("label"), str(ex5.get("status")) + (" §" if r5.get("second_run") else ""),
+                       ex5.get("seconds") if ex5.get("seconds") is not None else "–",
                        ex5.get("rows") if ex5.get("rows") is not None else "–", (r5.get("score") or {}).get("exact")])
+            first = doc["B_rewritten_gold_queries"]["questions"]
+            sec = doc.get("B_second_run_of_timeouts") or {}
+            for q in QB + ["B5"]:
+                if (first[q].get("execution") or {}).get("status") != "timeout":
+                    continue
+                s = (sec.get("questions") or {}).get(q)
+                if not s:
+                    again.append([name, q, "–", "not finished yet", "–", "–", "–", "–", "–"])
+                    continue
+                again.append([name, q, f"{sec.get('first_run_host')} → {sec.get('host')}", s["execution"].get("status"),
+                              s["execution"].get("seconds") if s["execution"].get("seconds") is not None else "–",
+                              s["execution"].get("rows") if s["execution"].get("rows") is not None else "–",
+                              s["score"]["exact"], f2(s["score"]["f1"]), "yes §" if s.get("counts") else "no, stays `t/o`"])
         for q in QB + ["B5"]:
             m = port.get(q, {})
             if m.get("missing"):
@@ -224,7 +263,8 @@ def section_b(graphs, never):
          "Cells give the F1 of the answer (1 = the same answer set as the human build). `X` = not expressible: the build has no term "
          "for a column or link the question needs, so there is no query and the score is 0. `*` = one property short: the query runs "
          "without one condition that the build cannot express. `t/o` = the query hit the time limit, `err` = it failed; both count as "
-         "no answer (0). `‡` = the build gives its substance nodes no name, so the condition \"the compound is X\" is written as a test "
+         "no answer (0). `§` = the query hit the limit in the first run and finished within the limit in its second run (table "
+         "\"Second run\" below). `‡` = the build gives its substance nodes no name, so the condition \"the compound is X\" is written as a test "
          "on the SAWGraph IRIs that the crosswalk lists for X (`results/sparql_r2/REVIEW.md`, point 3). `(m)` = written by hand (none). "
          "B5 is reported apart, below.", "",
          table(["Builder"] + QB + ["Expressible (of 8)", "One property short", "Not expressible", "Exact match (of 8)", "Mean F1 (8 questions)"], rows), "",
@@ -234,10 +274,20 @@ def section_b(graphs, never):
               "returns no rows scores 1, and so would a query that fails or times out. The status is therefore shown next to the score. "
               "A build that cannot express B5 scores 0.", "",
               table(["Builder", "Label", "Status", "Seconds", "Rows returned", "Exact match"], b5, left=3), ""]
+    if again:
+        P += ["**Second run of the queries that hit the time limit.** How long a query takes depends on the node the job lands on: "
+              "B3 of `27b-r2-s1` hit the 900 s limit on one node and finished in 223 s on another. Every rewritten query that hit the "
+              "limit was therefore run once more, with the same query text, in a job with a 7,200 s limit. The rule is the same for "
+              "every build: the second run counts if it finished within the same 900 s; then its answer is scored and the cell above is "
+              "marked `§`. If it needed more than 900 s again, the cell stays `t/o` and scores 0, and the row below only shows what the "
+              "longer limit gave. The first run is kept in `results/vs_human_r2/<builder>.json` (`B_rewritten_gold_queries`), the "
+              "second next to it (`B_second_run_of_timeouts`, written by `slm/second_run.py`).", "",
+              table(["Builder", "Question", "Node: first run → second run", "Second run", "Seconds", "Rows returned",
+                     "Exact match in the second run", "F1 in the second run", "Counts (within 900 s)"], again, left=4), ""]
     if missing:
         P += ["What each build is missing, as reported by the rewriting script:", "",
               table(["Builder", "Question", "Label", "Missing column or link"], missing, left=4), ""]
-    return P, done
+    return P, done, sum(1 for r in again if r[3] == "not finished yet")
 
 
 def c_table(answerer, graphs, never, runs, hard, undecided):
@@ -246,8 +296,7 @@ def c_table(answerer, graphs, never, runs, hard, undecided):
     for g in ["human"] + graphs:
         cells, all_runs, easy = [], [], []
         for q in QC:
-            k, n = cell_counts(runs[g][q])
-            cells.append(f"{k}/{n}" if n else "–")
+            cells.append(c_cell(runs[g][q]))
             all_runs += [r for r in runs[g][q] if "score" in r]
             if q not in hard:
                 easy += [r for r in runs[g][q] if "score" in r]
@@ -266,8 +315,12 @@ def facts(answerer, graphs, runs):
     st = lambda s: sum(1 for r in scored if r["execution"]["status"] == s)  # noqa: E731
     used = [r.get("attempts_used") or len(r.get("attempts", [])) for r in every]
     out_tok = [sum(a.get("output_tokens") or 0 for a in r.get("attempts", [])) for r in every]
+    hit = sum(1 for r in scored if "first_execution" in r or r["execution"]["status"] == "timeout")
     return [len(every), sum(1 for r in every if r.get("final_query_parses")), sum(1 for u in used if u == 1), sum(1 for u in used if u == 2),
-            sum(1 for u in used if u == 3), len(scored), st("ok"), st("timeout"), st("error"), st("no_query"),
+            sum(1 for u in used if u == 3), len(scored), st("ok"), hit, sum(1 for r in scored if from_second(r)),
+            sum(1 for r in scored if "first_execution" in r and r["execution"]["status"] == "timeout"),
+            sum(1 for r in scored if "first_execution" not in r and r["execution"]["status"] == "timeout"),
+            st("error"), st("no_query"),
             sum(1 for r in scored if r["execution"].get("columns_usable") is False),
             round(statistics.median(out_tok)) if out_tok else "–"]
 
@@ -285,7 +338,11 @@ def section_c(graphs, never, runs):
          "what the answerer can do on the ground-truth graph itself. Runs: `results/answerer_r2/<answerer>/<graph>/`.", "",
          "Cells are the number of seeds with exactly the human build's answer, out of the seeds scored so far. † marks a question that "
          "the answerer gets wrong on the human graph in all three seeds: too hard for this answerer, whatever the graph. B5 is "
-         "reported apart.", ""]
+         "reported apart.", "",
+         "§ marks a cell with at least one seed whose query hit the 900 s limit in its first run and finished within the limit in its "
+         "second run. As in method B, a query that hit the limit was run once more with the same text and the same limit, because the "
+         "time a query takes depends on the node; the second run is the one scored, and the first is kept in the run file "
+         "(`first_execution`, `first_score`). The counts are under \"Run facts\".", ""]
     marks = {}
     fact_rows = []
     for key, name in ANSWERERS:
@@ -314,14 +371,17 @@ def section_c(graphs, never, runs):
           table(["Graph"] + [f"{n}: {c}" for _, n in ANSWERERS for c in ("exact", "query ran, no rows", "no usable answer", "returned rows")], rows), "",
           "### Run facts", "",
           table(["Answerer", "Runs made (of expected)", "Final query parses", "Used 1 attempt", "2 attempts", "3 attempts", "Runs executed and scored",
-                 "Executed ok", "Timeout (900 s)", "Error", "No query", "Columns not usable", "Median output tokens per run"], fact_rows), ""]
+                 "Executed ok", "Hit the 900 s limit in the first run", "of these: finished in the second run §",
+                 "of these: hit the limit again", "of these: second run not made yet",
+                 "Error", "No query", "Columns not usable", "Median output tokens per run"], fact_rows), "",
+          "\"Executed ok\" includes the runs that finished in their second run. A run that hit the limit twice counts as no answer.", ""]
     return P, marks
 
 
 def section_side(graphs, runs):
     rows, per_q = [], []
     for g in ["human"] + graphs:
-        res = ((jload(os.path.join(VS, g + ".json")) or {}).get("B_rewritten_gold_queries") or {}).get("questions")
+        res, _ = b_results(g)
         row = ["human (control)" if g == "human" else short(g)]
         row += [f"{sum(res[q]['score']['exact'] for q in QB)}/{len(QB)}", f2(statistics.mean(res[q]["score"]["f1"] for q in QB))] if res else ["pending", "pending"]
         cells = []
@@ -329,10 +389,9 @@ def section_side(graphs, runs):
             sc = [r for q in QB for r in runs[key][g][q] if "score" in r]
             row += [f"{sum(r['score']['exact'] for r in sc)}/{len(sc)}", f2(statistics.mean(r["score"]["f1"] for r in sc))] if sc else ["–", "–"]
         for q in QB:
-            parts = [("X" if res[q].get("label") == "not expressible" else str(res[q]["score"]["exact"])) if res else "…"]
+            parts = [("X" if res[q].get("label") == "not expressible" else str(res[q]["score"]["exact"]) + (" §" if res[q].get("second_run") else "")) if res else "…"]
             for key, _ in ANSWERERS:
-                k, n = cell_counts(runs[key][g][q])
-                parts.append(f"{k}/{n}" if n else "–")
+                parts.append(c_cell(runs[key][g][q]))
             cells.append(" · ".join(parts))
         rows.append(row)
         per_q.append([row[0]] + cells)
@@ -340,7 +399,8 @@ def section_side(graphs, runs):
             "The eight questions that both methods score per build (T1 to T4, B1 to B4). B is one query per question; C is three seeds "
             "per question, so up to 24 runs per graph and answerer.", "",
             table(["Graph", "B: exact (of 8)", "B: mean F1", "C, Gemma: exact runs", "C, Gemma: mean F1", "C, Qwen answerer: exact runs", "C, Qwen answerer: mean F1"], rows), "",
-            "Per question: B exact match (1, 0, or X for not expressible) · Gemma seeds exact · Qwen answerer seeds exact.", "",
+            "Per question: B exact match (1, 0, or X for not expressible) · Gemma seeds exact · Qwen answerer seeds exact. "
+            "§ = scored from the second run of a query that hit the time limit in its first run.", "",
             table(["Graph"] + QB, per_q), ""]
 
 
@@ -354,8 +414,7 @@ def section_27b(graphs, runs, marks):
         for q in QC:
             parts = []
             for key, _ in ANSWERERS:
-                k, n = cell_counts(runs[key][g][q])
-                parts.append(f"{k}/{n}" if n else "–")
+                parts.append(c_cell(runs[key][g][q]))
             row.append(" · ".join(parts))
         rows.append(row)
     return ["## The two answerers on the 27B builds", "",
@@ -370,17 +429,21 @@ def main():
     never = order([b for b in R2 + R1 if b not in loading])
     runs = {key: {g: answer_runs(key, g) for g in ["human"] + graphs} for key, _ in ANSWERERS}
     A = section_a(graphs, never)
-    B, b_done = section_b(graphs, never)
+    B, b_done, b_second_pending = section_b(graphs, never)
     C, marks = section_c(graphs, never, runs)
     expected = (len(graphs) + 1) * len(ALL_Q) * len(SEEDS)
     made = {key: sum(len(runs[key][g][q]) for g in runs[key] for q in ALL_Q) for key, _ in ANSWERERS}
     scored = {key: sum(1 for g in runs[key] for q in ALL_Q for r in runs[key][g][q] if "score" in r) for key, _ in ANSWERERS}
-    complete = b_done == len(graphs) and all(scored[k] == expected for k, _ in ANSWERERS)
+    c_second_pending = sum(1 for key, _ in ANSWERERS for g in runs[key] for q in ALL_Q for r in runs[key][g][q]
+                           if "score" in r and r["execution"]["status"] == "timeout" and "first_execution" not in r)
+    complete = (b_done == len(graphs) and all(scored[k] == expected for k, _ in ANSWERERS)
+                and b_second_pending == 0 and c_second_pending == 0)
     with open(os.path.join(RESULTS, "comparison_header_r2.md"), encoding="utf-8") as f:
         header = f.read().rstrip("\n")
     status = (f"_Generated {time.strftime('%Y-%m-%d %H:%M %Z')} by `slm/make_comparison.py`. Method A: {len(graphs)} of {len(graphs)} builds. "
               f"Method B: {b_done} of {len(graphs)} builds run. Method C: "
-              + "; ".join(f"{name} {scored[key]} of {expected} runs scored ({made[key]} made)" for key, name in ANSWERERS) + "._")
+              + "; ".join(f"{name} {scored[key]} of {expected} runs scored ({made[key]} made)" for key, name in ANSWERERS)
+              + f". Second runs of queries that hit the time limit still to be made: {b_second_pending} in B, {c_second_pending} in C._")
     P = [header, "", status, ""]
     if not complete:
         P += ["> **Not complete yet.** Some runs were still being made or scored when this file was generated; the line above says how "
@@ -393,7 +456,8 @@ def main():
     out = os.path.join(RESULTS, "COMPARISON_r2.md")
     with open(out, "w", encoding="utf-8") as f:
         f.write("\n".join(P) + "\n")
-    print("wrote", out, "| complete:", complete, "| B:", b_done, "| C scored:", scored, "made:", made)
+    print("wrote", out, "| complete:", complete, "| B:", b_done, "| C scored:", scored, "made:", made,
+          "| second runs pending: B", b_second_pending, "C", c_second_pending)
 
 
 if __name__ == "__main__":
