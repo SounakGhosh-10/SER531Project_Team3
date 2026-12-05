@@ -26,15 +26,11 @@ first run with. A query that hits it, fails, or does not parse counts as no answ
 answer set). Scoring follows slm/answer_keys.json (slm/score_answers.py). Queries run several at
 a time; each has its own process and opens the graph read-only.
 
-Run conditions matter for the time limit. The first human-to-human control (job 3196001: 32 GB,
-nine queries at once) read 168 GB from disk and ran every query about five times slower than the
-gold runs, so three queries hit the limit: the graph store did not stay in memory. The job script
-therefore asks for 96 GB and runs at most four queries at a time (a 128 GB request was given a start time two hours away, so it was withdrawn).
-
-Two consequences of the rules, both shown in results/COMPARISON_r2.md: the gold answer of B5 is
-empty, so a B5 query that fails or times out (no answer) scores 1, which is why B5 is reported
-separately with its execution status; and in method B a question labelled "not expressible" has no
-query and scores 0 on every question, B5 included.
+The job runs four queries at a time with 96 GB. The first two human-to-human controls of method B
+(jobs 3196001: 32 GB, nine at a time; 3196558: 96 GB, four at a time) had the same timings and the
+same three timeouts, so the run conditions were not the cause. The cause was the form of the
+rewritten queries (a variable with a FILTER where the gold query has a constant in the triple
+pattern, and missing OPTIONAL lines); slm/port_query.py was corrected.
 """
 import argparse
 import glob

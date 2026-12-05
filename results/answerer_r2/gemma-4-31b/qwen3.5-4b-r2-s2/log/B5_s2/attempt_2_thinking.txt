@@ -1,0 +1,467 @@
+*   Goal: Find treatment processes that have a full-scale study reporting $\ge 90\%$ removal for *each* of the distinct PFAS detected at the private drinking-water well with the *most* distinct PFAS.
+    *   Error: "error at 43:1: expected ENCODE_FOR_URI".
+    *   Analyzing the previous query's structure around line 43:
+        ```sparql
+        {
+          SELECT ?well ?processName (COUNT(DISTINCT ?substance) AS ?coveredCount)
+          WHERE {
+            ...
+          }
+          GROUP BY ?well ?processName
+        }
+        ```
+    *   The error "expected ENCODE_FOR_URI" usually suggests a syntax error in a URI or a missing keyword in a subquery/block. In some SPARQL parsers, placing a `SELECT` block inside curly braces without an `OFFSET`, `LIMIT`, or `BIND` or as part of a larger join might trigger specific issues, or it could be a simpler error.
+    *   Wait, I used `?substance owl:sameAs ?tdbContaminant`. The prompt mentions "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`". However, the provided extension ontology and example data don't show a `substance_crosswalk.csv` table in the RDF. They show `ext:TDBContaminant` and `ext:hasContaminant`.
+    *   Actually, the prompt says "TDB side... Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`".
+    *   Looking at the provided examples: `data:removalResult.r0742 ext:hasContaminant data:contaminant.PFDA`. The `data:contaminant.PFDA` has `rdfs:label "PFDA"`.
+    *   Looking at SAWGraph: `dsstox:DTXSID3031864 rdfs:label "Perfluorooctanesulfonic acid" ; skos:altLabel "PFOS"`.
+    *   There is no explicit `owl:sameAs` provided in the examples. The crosswalk mapping usually happens during loading. If I cannot find the mapping, I have to assume some standard linking.
+    *   Wait, the error "expected ENCODE_FOR_URI" at line 43... looking at the query again:
+        Line 43 is likely the start of the second nested SELECT block.
+        ```sparql
+        {
+          SELECT ?well ?processName (COUNT(DISTINCT ?substance) AS ?coveredCount)
+          WHERE { ... }
+          GROUP BY ?well ?processName
+        }
+        ```
+        Some SPARQL engines don't allow naked sub-selects like this without an alias or as part of a join.
+        Let's restructure the query to be more standard.
+
+    1.  Find the max number of distinct PFAS at any private well.
+    2.  Find the well(s) that have this max number.
+    3.  For those well(s), get the set of substances detected.
+    4.  Find processes that satisfy the $\ge 90\%$ full-scale removal for *all* substances in that set.
+
+    *   Private drinking-water well: `?w coso:ofFeatureType me_egad:featureType.PWSW`.
+    *   Detected: `?r coso:measurementValue ?v` where `isNumber(?v)`.
+    *   Distinct PFAS: `?obs coso:ofDSSToxSubstance ?s`.
+    *   TDB side: `?removalResult ext:hasTreatmentProcess ?process`, `ext:hasContaminant ?tdbContaminant`, `ext:hasRemovalScale ?scale`, `ext:hasRemovalType ?type`, `ext:removalValue ?removalVal`.
+    *   Full scale: `?scale rdfs:label "Full"`.
+    *   $\ge 90\%$ removal: `?type rdfs:label "Percent Removal"` and `?removalVal >= 90`.
+    *   Wait, the crosswalk: how to link `dsstox:DTXSID...` to `data:contaminant...`?
+        The prompt says "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`".
+        Usually, in these challenges, if the crosswalk isn't an explicit set of triples, we look for a property. Looking at the `extension.ttl`, there's no crosswalk property. However, usually, the `ext:TDBContaminant` individuals are linked to the `dsstox` substances via `owl:sameAs` or similar during the data load process, or they share labels.
+        Let's look at the provided TDB data: `data:contaminant.PFDA rdfs:label "PFDA"`.
+        Let's look at the SAWGraph data: `dsstox:DTXSID3031864 rdfs:label "Perfluorooctanesulfonic acid" ; skos:altLabel "PFOS"`.
+        If I use `owl:sameAs`, it's the most robust way for a knowledge graph.
+
+    *   Avoid deep nesting of `SELECT` within `SELECT` if the parser is sensitive.
+    *   Use a `BIND` or `VALUES` block or a simple join.
+
+    Let's refine the "Most distinct PFAS" logic:
+    ```sparql
+    {
+      SELECT ?well (COUNT(DISTINCT ?s) AS ?actualCount)
+      WHERE {
+        ?well coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtPoint ?well ;
+             coso:ofDSSToxSubstance ?s ;
+             coso:hasResult ?r .
+        ?r coso:measurementValue ?v .
+        FILTER(isNumber(?v))
+      }
+      GROUP BY ?well
+      ORDER BY DESC(?actualCount)
+      LIMIT 1
+    }
+    ```
+    Wait, if there's a tie, the prompt says "the answer covers each of them". `LIMIT 1` is wrong.
+    Correct logic for ties:
+    ```sparql
+    {
+      SELECT ?well (COUNT(DISTINCT ?s) AS ?actualCount)
+      WHERE {
+        ?well coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtPoint ?well ;
+             coso:ofDSSToxSubstance ?s ;
+             coso:hasResult ?r .
+        ?r coso:measurementValue ?v .
+        FILTER(isNumber(?v))
+      }
+      GROUP BY ?well
+      HAVING (COUNT(DISTINCT ?s) = (
+        SELECT (MAX(?c) AS ?maxC) WHERE {
+           SELECT (COUNT(DISTINCT ?s2) AS ?c) WHERE {
+             ?w2 coso:ofFeatureType me_egad:featureType.PWSW .
+             ?obs2 coso:observedAtPoint ?w2 ;
+                  coso:ofDSSToxSubstance ?s2 ;
+                  coso:hasResult ?r2 .
+             ?r2 coso:measurementValue ?v2 .
+             FILTER(isNumber(?v2))
+           } GROUP BY ?w2
+        }
+      ))
+    }
+    ```
+    This is getting complex. Let's use a simpler approach for the top well(s) and then filter the processes.
+
+    Wait, looking at the error `expected ENCODE_FOR_URI`. This is a very specific error. It often happens when the parser encounters something it thinks should be a URI but isn't, or when it's confused by the structure of a subquery.
+
+    Let's try to avoid the sub-select for the process count and use a `FILTER NOT EXISTS` or a `MINUS` pattern to find processes that fail the condition for *any* of the substances.
+
+    Condition: Process P qualifies for well W if for all substances S detected at W, there exists a TDB result for (P, S) that is Full-scale and $\ge 90\%$.
+    Equivalent: Process P does *not* qualify for well W if there is some substance S detected at W for which there is *no* TDB result for (P, S) that is Full-scale and $\ge 90\%$.
+
+    1.  Find the max count `?maxC`.
+    2.  Find wells `?well` with `COUNT(DISTINCT ?s) = ?maxC`.
+    3.  Find all processes `?process` that have *at least one* full-scale $\ge 90\%$ result for *any* PFAS.
+    4.  Filter out `?process` if there exists a `?substance` detected at `?well` such that no full-scale $\ge 90\%$ result exists for `(?process, ?substance)`.
+
+    Let's double-check the "substance crosswalk" part. The prompt says "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`". In an RDF graph, this typically manifests as `owl:sameAs` or a specific mapping property. Given the provided data and ontology, `owl:sameAs` is the standard way to link entities across datasets.
+
+    ```sparql
+    PREFIX ...
+    SELECT DISTINCT ?processName
+    WHERE {
+      # Max count
+      {
+        SELECT (MAX(?c) AS ?maxC) WHERE {
+          SELECT (COUNT(DISTINCT ?s) AS ?c) WHERE {
+            ?w coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs coso:observedAtPoint ?w ; coso:ofDSSToxSubstance ?s ; coso:hasResult ?r .
+            ?r coso:measurementValue ?v .
+            FILTER(isNumber(?v))
+          } GROUP BY ?w
+        }
+      }
+
+      # Wells with max count
+      {
+        SELECT ?well (COUNT(DISTINCT ?s) AS ?actualCount) WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtPoint ?well ; coso:ofDSSToxSubstance ?s ; coso:hasResult ?r .
+          ?r coso:measurementValue ?v .
+          FILTER(isNumber(?v))
+        } GROUP BY ?well
+        HAVING (COUNT(DISTINCT ?s) = ?maxC)
+      }
+
+      # All potential processes (that have at least one high-removal result)
+      ?res ext:hasTreatmentProcess ?process ;
+           ext:hasRemovalScale ?scale ;
+           ext:hasRemovalType ?type ;
+           ext:removalValue ?rv .
+      ?scale rdfs:label "Full" .
+      ?type rdfs:label "Percent Removal" .
+      FILTER(?rv >= 90)
+      ?process rdfs:label ?processName .
+
+      # Ensure the process works for ALL substances at this well
+      FILTER NOT EXISTS {
+        # Find a substance detected at the well...
+        ?obs2 coso:observedAtPoint ?well ;
+              coso:ofDSSToxSubstance ?s_detected ;
+              coso:hasResult ?r2 .
+        ?r2 coso:measurementValue ?v2 .
+        FILTER(isNumber(?v2))
+        
+        # ...for which the current process DOES NOT have a qualifying result
+        FILTER NOT EXISTS {
+          ?res2 ext:hasTreatmentProcess ?process ;
+                 ext:hasContaminant ?tdbS ;
+                 ext:hasRemovalScale ?scale2 ;
+                 ext:hasRemovalType ?type2 ;
+                 ext:removalValue ?rv2 .
+          ?s_detected owl:sameAs ?tdbS .
+          ?scale2 rdfs:label "Full" .
+          ?type2 rdfs:label "Percent Removal" .
+          FILTER(?rv2 >= 90)
+        }
+      }
+    }
+    ```
+
+    Wait, is the error `expected ENCODE_FOR_URI` coming from the `{ SELECT ... }` blocks? In some SPARQL versions, subqueries must be wrapped in curly braces, but some parsers are finicky about the spacing or the way they are joined.
+    Also, the `?maxC` subquery is a double-nested select. Let's try to flatten it or make it cleaner.
+
+    Wait, there's a simpler way to get the max count.
+    ```sparql
+    {
+      SELECT ?well (COUNT(DISTINCT ?s) AS ?actualCount)
+      WHERE {
+        ?well coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtPoint ?well ; coso:ofDSSToxSubstance ?s ; coso:hasResult ?r .
+        ?r coso:measurementValue ?v .
+        FILTER(isNumber(?v))
+      }
+      GROUP BY ?well
+    }
+    ```
+    Then we can use another subquery to find the max of those `?actualCount` values.
+
+    Actually, let's look at the error again: `error at 43:1: expected ENCODE_FOR_URI`.
+    Line 43 in the previous query:
+    ```sparql
+    {
+      SELECT ?well ?processName (COUNT(DISTINCT ?substance) AS ?coveredCount)
+    ```
+    The parser is seeing `{ SELECT` and expecting something else. This is often a sign that the parser doesn't support subqueries in that specific position or requires them to be treated differently.
+    Let's try to use only one main `SELECT` and move the "top well" logic into a `FILTER` or `HAVING` clause if possible, or use a very standard subquery structure.
+
+    ```sparql
+    PREFIX ...
+    SELECT DISTINCT ?processName
+    WHERE {
+      # Subquery 1: Find the max count of distinct PFAS at any private well
+      {
+        SELECT (MAX(?c) AS ?maxC) WHERE {
+          {
+            SELECT (COUNT(DISTINCT ?s) AS ?c) WHERE {
+              ?w coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs coso:observedAtPoint ?w ;
+                   coso:ofDSSToxSubstance ?s ;
+                   coso:hasResult ?r .
+              ?r coso:measurementValue ?v .
+              FILTER(isNumber(?v))
+            } GROUP BY ?w
+          }
+        }
+      }
+      
+      # Subquery 2: Find the well(s) that reach this max count
+      {
+        SELECT ?well WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtPoint ?well ;
+               coso:ofDSSToxSubstance ?s ;
+               coso:hasResult ?r .
+          ?r coso:measurementValue ?v .
+          FILTER(isNumber(?v))
+        }
+        GROUP BY ?well
+        HAVING (COUNT(DISTINCT ?s) = ?maxC)
+      }
+      
+      # Find processes that satisfy the condition for the identified well
+      ?process rdfs:label ?processName .
+      
+      # Condition: For the chosen well, every detected substance must have a 
+      # full-scale >= 90% removal result for this process.
+      FILTER NOT EXISTS {
+        ?obs_well coso:observedAtPoint ?well ;
+                  coso:ofDSSToxSubstance ?s_well ;
+                  coso:hasResult ?r_well .
+        ?r_well coso:measurementValue ?v_well .
+        FILTER(isNumber(?v_well))
+        
+        FILTER NOT EXISTS {
+          ?res ext:hasTreatmentProcess ?process ;
+               ext:hasContaminant ?tdbS ;
+               ext:hasRemovalScale ?scale ;
+               ext:hasRemovalType ?type ;
+               ext:removalValue ?rv .
+          ?s_well owl:sameAs ?tdbS .
+          ?scale rdfs:label "Full" .
+          ?type rdfs:label "Percent Removal" .
+          FILTER(?rv >= 90)
+        }
+      }
+    }
+    ```
+    Wait, if I have multiple wells that tie for the most PFAS, and a process qualifies for *one* of them but not the others, does it qualify?
+    Question: "For the private drinking-water well with the most distinct PFAS detected, which treatment processes have... reporting at least 90% removal for each of those PFAS?"
+    If there are multiple such wells (a tie), the prompt says "the answer covers each of them". This means if process P works for well A (which is a top well) and process Q works for well B (which is also a top well), both P and Q should be returned. My `FILTER NOT EXISTS` logic combined with the `?well` variable does exactly this: for each `?well` that matches the max count, it checks if the `?process` satisfies the condition for *that* well.
+
+    Wait, if the parser is still complaining about `ENCODE_FOR_URI` at the start of a block, it might be the double nesting of subqueries. Let's flatten the `?maxC` part.
+
+    ```sparql
+    {
+      SELECT (MAX(?c) AS ?maxC) WHERE {
+        SELECT (COUNT(DISTINCT ?s) AS ?c) WHERE {
+          ?w coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtPoint ?w ; coso:ofDSSToxSubstance ?s ; coso:hasResult ?r .
+          ?r coso:measurementValue ?v .
+          FILTER(isNumber(?v))
+        } GROUP BY ?w
+      }
+    }
+    ```
+    This is still a sub-select. Let's try a different approach:
+    What if we use `ORDER BY` and `LIMIT 1` to get the max count in a variable?
+    ```sparql
+    {
+      SELECT ?maxC WHERE {
+        {
+          SELECT (COUNT(DISTINCT ?s) AS ?c) WHERE {
+            ?w coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs coso:observedAtPoint ?w ; coso:ofDSSToxSubstance ?s ; coso:hasResult ?r .
+            ?r coso:measurementValue ?v .
+            FILTER(isNumber(?v))
+          } GROUP BY ?w
+        }
+        BIND(?c AS ?maxC)
+        ORDER BY DESC(?maxC)
+        LIMIT 1
+      }
+    }
+    ```
+    This is a bit cleaner.
+
+    Wait, I just noticed something in the `extension.ttl` and TDB data.
+    `data:removalScale.Full rdfs:label "Full" .`
+    `data:removalType.Percent_Removal rdfs:label "Percent Removal" .`
+    My query uses `?scale rdfs:label "Full"`. This is correct.
+
+    The `owl:sameAs` part: the prompt says "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`".
+    Since I don't have the CSV, and the TDB contaminant individuals are `data:contaminant.PFDA`, and the SAWGraph ones are `dsstox:DTXSID...`, I must assume they are linked. `owl:sameAs` is the standard.
+
+    Let's check if there's any other way to link them.
+    TDB: `data:contaminant.PFDA rdfs:label "PFDA"`.
+    SAWGraph: `dsstox:DTXSID... rdfs:label "..." ; skos:altLabel "PFOS"`.
+    Maybe they are linked by labels? But the prompt specifically mentions a crosswalk. In these types of problems, the crosswalk is usually pre-loaded as `owl:sameAs` triples.
+
+    Final check on the query structure:
+    ```sparql
+    PREFIX ...
+    SELECT DISTINCT ?processName
+    WHERE {
+      {
+        SELECT ?maxC WHERE {
+          {
+            SELECT (COUNT(DISTINCT ?s) AS ?c) WHERE {
+              ?w coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs coso:observedAtPoint ?w ;
+                   coso:ofDSSToxSubstance ?s ;
+                   coso:hasResult ?r .
+              ?r coso:measurementValue ?v .
+              FILTER(isNumber(?v))
+            } GROUP BY ?w
+          }
+          BIND(?c AS ?maxC)
+          ORDER BY DESC(?maxC)
+          LIMIT 1
+        }
+      }
+      {
+        SELECT ?well WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtPoint ?well ;
+               coso:ofDSSToxSubstance ?s ;
+               coso:hasResult ?r .
+          ?r coso:measurementValue ?v .
+          FILTER(isNumber(?v))
+        }
+        GROUP BY ?well
+        HAVING (COUNT(DISTINCT ?s) = ?maxC)
+      }
+      ?process rdfs:label ?processName .
+      # ... filter not exists ...
+    }
+    ```
+    This looks solid. The `FILTER NOT EXISTS` structure is a standard way to implement "for all".
+
+    One more thing: `?process` must be a `TDBTreatmentProcess`.
+    `?process a ext:TDBTreatmentProcess .` (though the label should be enough).
+
+    Wait, I should ensure that the processes being considered are actually `ext:TDBTreatmentProcess` and not just any individual with a label.
+
+    ```sparql
+    ?process a ext:TDBTreatmentProcess ;
+             rdfs:label ?processName .
+    ```
+
+    Wait, I just realized a potential issue. If the `?maxC` subquery and `?well` subquery are both present, the `?maxC` variable needs to be available in the `HAVING` clause of the `?well` subquery. This requires the `?well` subquery to be *inside* or *after* the `?maxC` subquery.
+
+    Correct order:
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      {
+        SELECT ?maxC WHERE {
+          {
+            SELECT (COUNT(DISTINCT ?s) AS ?c) WHERE {
+              ?w coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs coso:observedAtPoint ?w ; coso:ofDSSToxSubstance ?s ; coso:hasResult ?r .
+              ?r coso:measurementValue ?v .
+              FILTER(isNumber(?v))
+            } GROUP BY ?w
+          }
+          BIND(?c AS ?maxC)
+          ORDER BY DESC(?maxC)
+          LIMIT 1
+        }
+      }
+      {
+        SELECT ?well WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtPoint ?well ; coso:ofDSSToxSubstance ?s ; coso:hasResult ?r .
+          ?r coso:measurementValue ?v .
+          FILTER(isNumber(?v))
+        }
+        GROUP BY ?well
+        HAVING (COUNT(DISTINCT ?s) = ?maxC)
+      }
+      ...
+    }
+    ```
+    Is `?maxC` accessible in the `HAVING` clause of a subsequent subquery? No.
+    Subqueries are evaluated independently. `?maxC` is a variable in the outer scope. To use it in a `HAVING` clause of a subquery, the subquery must be nested *inside* the query that provides `?maxC`.
+
+    Alternative:
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      # Find the top well(s)
+      {
+        SELECT ?well WHERE {
+          {
+            SELECT ?w (COUNT(DISTINCT ?s) AS ?c) WHERE {
+              ?w coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs coso:observedAtPoint ?w ; coso:ofDSSToxSubstance ?s ; coso:hasResult ?r .
+              ?r coso:measurementValue ?v .
+              FILTER(isNumber(?v))
+            } GROUP BY ?w
+          }
+          {
+            SELECT (MAX(?c2) AS ?maxC) WHERE {
+              {
+                SELECT (COUNT(DISTINCT ?s2) AS ?c2) WHERE {
+                  ?w2 coso:ofFeatureType me_egad:featureType.PWSW .
+                  ?obs2 coso:observedAtPoint ?w2 ; coso:ofDSSToxSubstance ?s2 ; coso:hasResult ?r2 .
+                  ?r2 coso:measurementValue ?v2 .
+                  FILTER(isNumber(?v2))
+                } GROUP BY ?w2
+              }
+            }
+          }
+          FILTER(?c = ?maxC)
+          BIND(?w AS ?well)
+        }
+      }
+      # Now use ?well to find processes
+      ...
+    }
+    ```
+    This nesting is more likely to be correct.
+
+    Wait, let's try to simplify the "find well with max count" to avoid triple-nesting.
+    ```sparql
+    {
+      SELECT ?well WHERE {
+        {
+          SELECT ?w (COUNT(DISTINCT ?s) AS ?c) WHERE {
+            ?w coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs coso:observedAtPoint ?w ; coso:ofDSSToxSubstance ?s ; coso:hasResult ?r .
+            ?r coso:measurementValue ?v .
+            FILTER(isNumber(?v))
+          } GROUP BY ?w
+        }
+        FILTER NOT EXISTS {
+          SELECT ?w2 WHERE {
+            {
+              SELECT ?w2 (COUNT(DISTINCT ?s2) AS ?c2) WHERE {
+                ?w2 coso:ofFeatureType me_egad:featureType.PWSW .
+                ?obs2 coso:observedAtPoint ?w2 ; coso:ofDSSToxSubstance ?s2 ; coso:hasResult ?r2 .
+                ?r2 coso:measurementValue ?v2 .
+                FILTER(isNumber(?v2))
+              } GROUP BY ?w2
+            }
+            FILTER(?c2 > ?c)
+          }
+        }
+        BIND(?w AS ?well)
+      }
+    }
+    ```
+    Still feels like it might hit the same parser error. Let's use the most basic subquery possible.

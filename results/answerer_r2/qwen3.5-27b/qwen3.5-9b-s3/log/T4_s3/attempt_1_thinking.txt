@@ -1,0 +1,402 @@
+The user wants a SPARQL query to find treatment processes that have only bench-scale evidence for GenX.
+
+**Definitions from the prompt:**
+- **GenX (T4):** `form_of_contaminant` is "GenX".
+- **Reported removal result:** a TDB row for that compound and process with a non-empty `removal_raw`.
+- **Only bench-scale evidence (T4):** the process has at least one reported removal result for the compound, and every such row has `scale` "Bench".
+
+**Data Model:**
+- TDB data is loaded using the `ext:` prefix (`http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#`).
+- `ext:RemovalResult` represents a row.
+- `ext:hasFormOfContaminant` links to `ext:FormOfContaminant`.
+- `ext:hasTreatmentProcess` links to `ext:TreatmentProcess`.
+- `ext:scale` holds the scale value (e.g., "Bench", "Full").
+- `ext:removalRaw` holds the removal raw string.
+- `ext:FormOfContaminant` has `rdfs:label` which should match "GenX".
+- `ext:TreatmentProcess` has `rdfs:label` which is the process name.
+
+**Query Logic:**
+1. Find all `ext:RemovalResult` instances where the `ext:hasFormOfContaminant` links to a form whose `rdfs:label` is "GenX".
+2. Filter these results to only include those with a non-empty `ext:removalRaw`.
+3. Group by `ext:TreatmentProcess`.
+4. Ensure that for each process, all associated results for GenX have `ext:scale` = "Bench".
+5. Ensure there is at least one such result (implied by "has at least one reported removal result").
+6. Return the `rdfs:label` of the `ext:TreatmentProcess`.
+
+**Step-by-step construction:**
+
+1. **Identify GenX:**
+   Find `?form` where `?form a ext:FormOfContaminant` and `?form rdfs:label "GenX"`.
+   Note: The example data shows `rdfs:label` can have both plain literal and typed literal. Usually matching the plain literal is safer, or using `?label = "GenX"`. The prompt says `form_of_contaminant` is "GenX".
+   Looking at the example TDB rows: `data:formOfContaminant.PFDA` has `rdfs:label "PFDA", "PFDA"^^xsd:string`.
+   So I should look for `rdfs:label "GenX"`.
+
+2. **Identify Results for GenX:**
+   `?result a ext:RemovalResult ; ext:hasFormOfContaminant ?form ; ext:removalRaw ?raw ; ext:scale ?scale ; ext:hasTreatmentProcess ?process .`
+   Filter `?raw != ""` (non-empty).
+   Filter `?form rdfs:label "GenX"`.
+
+3. **Group and Filter:**
+   We need processes where *all* results for GenX are Bench scale.
+   This is a classic "division" or "not exists" pattern in SPARQL.
+   Approach:
+   - Select distinct processes that have at least one Bench result for GenX.
+   - Exclude processes that have any result for GenX that is NOT Bench.
+   
+   Alternatively:
+   - Group by process.
+   - Check if count of results > 0.
+   - Check if count of non-Bench results = 0.
+   
+   Let's use the `GROUP BY` approach with `HAVING`.
+   
+   Variables:
+   `?process` (ext:TreatmentProcess)
+   `?processName` (rdfs:label of ?process)
+   
+   Pattern:
+   ```sparql
+   SELECT ?processName
+   WHERE {
+     ?result a ext:RemovalResult ;
+             ext:hasFormOfContaminant ?form ;
+             ext:hasTreatmentProcess ?process ;
+             ext:removalRaw ?raw ;
+             ext:scale ?scale .
+     ?form rdfs:label "GenX" .
+     ?process rdfs:label ?processName .
+     FILTER(?raw != "")
+   }
+   GROUP BY ?process ?processName
+   HAVING (COUNT(?result) > 0 && COUNT(?nonBench) = 0)
+   ```
+   Wait, `COUNT(?nonBench)` isn't valid inside the `HAVING` directly unless defined.
+   Better:
+   ```sparql
+   HAVING (COUNT(?result) > 0 && SUM(IF(?scale != "Bench", 1, 0)) = 0)
+   ```
+   Or simply check if any scale is not "Bench".
+   Since we need "Only bench-scale evidence", if there is a result, it must be "Bench".
+   So, `MIN(?scale) = "Bench"` and `MAX(?scale) = "Bench"` assuming "Bench" is the only value.
+   Or `SUM(IF(?scale = "Bench", 1, 0)) = COUNT(?result)`.
+   
+   Wait, the definition says: "the process has at least one reported removal result for the compound, and every such row has `scale` "Bench"."
+   
+   So:
+   1. At least one row exists where `scale` is "Bench".
+   2. No rows exist where `scale` is NOT "Bench".
+   
+   Using `GROUP BY`:
+   ```sparql
+   SELECT ?processName
+   WHERE {
+     ?result a ext:RemovalResult ;
+             ext:hasFormOfContaminant ?form ;
+             ext:hasTreatmentProcess ?process ;
+             ext:removalRaw ?raw ;
+             ext:scale ?scale .
+     ?form rdfs:label "GenX" .
+     ?process rdfs:label ?processName .
+     FILTER(?raw != "")
+   }
+   GROUP BY ?process ?processName
+   HAVING (COUNT(?result) > 0 && SUM(IF(?scale = "Bench", 1, 0)) = COUNT(?result))
+   ```
+   This ensures all results are Bench and there is at least one.
+   
+   However, SPARQL 1.1 `SUM` with `IF` might be tricky depending on the engine, but standard SPARQL 1.1 supports it.
+   Alternatively, `MIN(?scale) = "Bench"` and `MAX(?scale) = "Bench"` works if "Bench" is the only value allowed in the group. If there are no results, `MIN` is null, so `COUNT > 0` handles that.
+   
+   Let's check the data types. `ext:scale` is `xsd:string`.
+   
+   One nuance: `rdfs:label` might have multiple values or language tags. The example shows `"GenX"` (plain). I will match `"GenX"`.
+   
+   Also, need to ensure I use the correct prefixes provided in the prompt.
+   `ext:` is `http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#`.
+   `rdfs:` is `http://www.w3.org/2000/01/rdf-schema#`.
+   
+   Wait, looking at the provided prefixes list in the prompt:
+   `PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>` is NOT in the "Prefixes" block at the top of the prompt instructions, but it IS in the "Extension ontology" section and "Three TDB rows" section.
+   The instruction says: "Declare every prefix the query uses."
+   The "Prefixes" block in the prompt text lists: `coso`, `dcterms`, `dsstox`, `edam`, `geo`, `kwg-ont`, `me_egad`, `me_egad_data`, `owl`, `prov`, `qudt`, `rdfs`, `skos`, `sosa`, `spatial`, `stad`, `unit`, `xsd`, `rdf`, `kwgr`, `frs`, `fio`, `naics`, `hyf`.
+   It does NOT list `ext:` or `data:`.
+   However, the TDB data uses `ext:` and `data:`.
+   The instruction says "The graph is one default graph with two parts... 2. The PFAS rows of EPA's Drinking Water Treatability Database (TDB), loaded with the extension ontology given below."
+   So I must use `ext:`. I should declare it in my query.
+   
+   Also, `data:` is used for the instances in the example TDB rows (`data:removalResult.r0742`).
+   I should check if I need `data:`.
+   The query structure I drafted uses `?result a ext:RemovalResult`. This relies on the type declaration.
+   In the example TDB rows: `data:removalResult.r0742 a ext:RemovalResult`.
+   So `?result` can be bound to `data:removalResult.r0742`.
+   I don't necessarily need `data:` prefix in the query unless I reference specific URIs, but using `ext:` is sufficient for the types and properties.
+   I will declare `ext:` and `data:` just in case, or stick to `ext:` if possible.
+   Actually, looking at the TDB rows: `ext:hasFormOfContaminant data:formOfContaminant.PFDA`.
+   So `?form` will be a `data:` URI.
+   I don't need to prefix `data:` in the query unless I use it in a pattern like `data:formOfContaminant.GenX`. But I'm querying by label.
+   So `ext:` is the critical one.
+   I will add `PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>` to the query.
+   I will also add `PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3/data#>` for completeness if needed, but `ext:` is the main one for properties.
+   Wait, the instruction says "Declare every prefix the query uses."
+   So I will include `ext:`.
+   
+   Wait, one more check on the definition of "GenX".
+   "GenX (T4): `form_of_contaminant` is "GenX"."
+   In the TDB data, `form_of_contaminant` corresponds to `ext:hasFormOfContaminant` pointing to a node with `rdfs:label` "GenX".
+   
+   Let's refine the query.
+   
+   ```sparql
+   PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+   PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+   PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+   
+   SELECT ?processName
+   WHERE {
+     ?result a ext:RemovalResult ;
+             ext:hasFormOfContaminant ?form ;
+             ext:hasTreatmentProcess ?process ;
+             ext:removalRaw ?raw ;
+             ext:scale ?scale .
+     ?form rdfs:label "GenX" .
+     ?process rdfs:label ?processName .
+     FILTER(?raw != "")
+   }
+   GROUP BY ?process ?processName
+   HAVING (COUNT(?result) > 0 && SUM(IF(?scale = "Bench", 1, 0)) = COUNT(?result))
+   ```
+   
+   Wait, is `SUM(IF(...))` valid in standard SPARQL 1.1?
+   Yes, `IF` is a built-in function.
+   However, some engines prefer `COUNT` with `FILTER`.
+   Another way to express "Only Bench":
+   `NOT EXISTS { ?result2 ext:scale ?s2 . FILTER(?s2 != "Bench") }` inside a subquery or using `MINUS`.
+   But `GROUP BY` is cleaner for aggregation.
+   Let's check if `IF` works in `SUM`. Yes, `SUM(IF(condition, 1, 0))` is standard.
+   
+   Wait, I need to make sure I don't count results with empty `removalRaw`. The definition says "Reported removal result: ... with a non-empty `removal_raw`".
+   My query includes `FILTER(?raw != "")`. This is correct.
+   
+   Is there any case where `?scale` is not "Bench" but "Pilot" or "Full"? Yes.
+   So `SUM(IF(?scale = "Bench", 1, 0)) = COUNT(?result)` ensures all are Bench.
+   
+   One detail: The prompt asks for `?processName`.
+   The `rdfs:label` of `ext:TreatmentProcess` is the name.
+   
+   Are there multiple labels? `rdfs:label` can have multiple values.
+   In the example: `rdfs:label "Granular Activated Carbon", "Granular Activated Carbon"^^xsd:string`.
+   The query will return both if I don't filter.
+   Usually, we want the plain string.
+   The example output columns just say `?processName`.
+   I should probably ensure it's the string label.
+   However, standard SPARQL `rdfs:label ?processName` will return both.
+   Given the instruction "Your query must return exactly these columns", I should return the label.
+   If there are duplicates (plain and typed), `DISTINCT` on `?processName` might be needed, or `GROUP BY` handles the grouping but `SELECT` might return multiple rows per process if labels differ.
+   Actually, `GROUP BY ?process ?processName` will group by the specific label value too.
+   If a process has two labels, I'll get two rows.
+   To avoid this, I could use `MIN(?processName)` or just rely on `GROUP BY ?process` and select `MIN(?processName)` or `GROUP_CONCAT`.
+   But usually, the label is unique or consistent.
+   Looking at the example data: `data:treatmentProcess.Aeration_and_Air_Stripping` has two labels, one plain, one typed string.
+   If I group by `?processName`, I get two rows for the same process if the labels are treated as different values (which they are, one is plain, one is typed).
+   To get one row per process, I should group by `?process` and select the name.
+   `GROUP BY ?process`
+   `SELECT (MIN(?processName) AS ?processName)`
+   This ensures one row per process.
+   Wait, `MIN` on strings works.
+   
+   Let's check the requirement: "Your query must return exactly these columns... `?processName`".
+   It doesn't explicitly say "unique process names", but "Which treatment processes..." implies a list of processes.
+   I will group by `?process` to ensure uniqueness of the process entity, and aggregate the name.
+   
+   Refined Query:
+   ```sparql
+   PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+   PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+   PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+   
+   SELECT (MIN(?processName) AS ?processName)
+   WHERE {
+     ?result a ext:RemovalResult ;
+             ext:hasFormOfContaminant ?form ;
+             ext:hasTreatmentProcess ?process ;
+             ext:removalRaw ?raw ;
+             ext:scale ?scale .
+     ?form rdfs:label "GenX" .
+     ?process rdfs:label ?processName .
+     FILTER(?raw != "")
+   }
+   GROUP BY ?process
+   HAVING (COUNT(?result) > 0 && SUM(IF(?scale = "Bench", 1, 0)) = COUNT(?result))
+   ```
+   
+   Wait, `MIN(?processName)` might pick the typed string if it sorts differently, but usually plain literals come first or it doesn't matter much as long as it's readable.
+   However, `rdfs:label "GenX"` matches the plain literal.
+   In the example TDB rows, `rdfs:label` has `"GenX"` (plain) and `"GenX"^^xsd:string`.
+   If I use `?form rdfs:label "GenX"`, it matches the plain literal.
+   For the process name, `rdfs:label` has plain and typed.
+   If I select `MIN(?processName)`, it might pick one.
+   Is it better to filter for plain literal? `FILTER(isIRI(?processName) = false && lang(?processName) = "")`?
+   The prompt doesn't specify, but typically plain literals are preferred for display.
+   However, `MIN` is safe enough.
+   Actually, I can use `GROUP_CONCAT` or just rely on the fact that usually one label is the canonical one.
+   Let's check the example TDB rows again.
+   `data:treatmentProcess.Aeration_and_Air_Stripping` has `rdfs:label "Aeration and Air Stripping", "Aeration and Air Stripping"^^xsd:string`.
+   They are identical strings, just different typing.
+   In SPARQL, `"String"` and `"String"^^xsd:string` are different terms.
+   If I group by `?process`, I need to project `?processName`.
+   If I use `MIN(?processName)`, it will return one of them.
+   I'll stick with `MIN` for simplicity, or just `?processName` with `GROUP BY ?process ?processName` if I assume labels are unique per process.
+   Given the instruction "Which treatment processes...", distinct processes are expected.
+   I will group by `?process` and use `MIN(?processName)` to get a single name.
+   Actually, to be safer with string comparison, I might want to ensure I get the plain literal.
+   `BIND(LCASE(?processName) AS ?pName)`... no.
+   Let's just use `MIN`.
+   
+   Wait, I should check if there are any other prefixes needed.
+   The prompt provides a list of prefixes in the "Prefixes" section.
+   I should include `ext:` in my query's prefix declarations.
+   
+   One more check on "GenX".
+   The definition says: `form_of_contaminant` is "GenX".
+   In the ontology, `ext:FormOfContaminant` has `rdfs:label`.
+   So `?form rdfs:label "GenX"` is correct.
+   
+   Wait, I need to make sure I don't accidentally match "GenX" as part of a longer string.
+   `rdfs:label` is an exact match.
+   
+   One detail: `ext:removalRaw` is `xsd:string`.
+   `FILTER(?raw != "")` works.
+   
+   Final check on the `HAVING` clause.
+   `COUNT(?result) > 0` ensures at least one result.
+   `SUM(IF(?scale = "Bench", 1, 0)) = COUNT(?result)` ensures all are Bench.
+   This logic holds.
+   
+   One potential issue: `IF` is not available in all SPARQL 1.1 implementations (it is in Apache Jena, but standard SPARQL 1.1 has `IF` in the `ARITHMETIC` functions).
+   Wait, `IF` is in the SPARQL 1.1 specification (Section 17.2.2).
+   So `SUM(IF(...))` is valid.
+   
+   Wait, I need to check if `data:` prefix is needed.
+   The TDB rows use `data:` for the URIs of the results, forms, etc.
+   But I am querying by type `ext:RemovalResult`.
+   The URIs are `data:removalResult.r0742`.
+   The query binds `?result` to these URIs.
+   I don't need to declare `data:` unless I use it in a pattern like `data:removalResult.*`.
+   I am not using `data:` in the pattern, so I don't need to declare it.
+   I just need `ext:`.
+   
+   Wait, the prompt says "The graph is one default graph".
+   So no named graphs.
+   
+   I will write the query now.
+   
+   One detail: `ext:scale` value.
+   In the example: `ext:scale "Full"^^xsd:string`.
+   So string literal "Full".
+   My check `?scale = "Bench"` matches string literal "Bench".
+   
+   One more thing: `rdfs:label` on `?form`.
+   In the example: `rdfs:label "PFDA", "PFDA"^^xsd:string`.
+   So `?form rdfs:label "GenX"` will match the plain literal.
+   
+   Wait, I should check if there are multiple forms of GenX.
+   The definition says "GenX (T4): `form_of_contaminant` is "GenX"."
+   This implies there might be a specific node for GenX.
+   
+   Okay, ready to write.
+   
+   Wait, I need to check the `PREFIX` declarations.
+   The prompt asks to "Declare every prefix the query uses."
+   I will include `ext:` and `rdfs:` and `xsd:`.
+   I will also include the standard prefixes provided in the prompt just in case, but the instructions say "Declare every prefix the query uses". I should only declare what I use.
+   However, the prompt provides a block of prefixes. It's safer to include the ones I use.
+   I will include `ext:`, `rdfs:`, `xsd:`.
+   
+   Wait, looking at the provided prefixes block in the prompt:
+   `PREFIX ext:` is NOT there.
+   But `ext:` is defined in `extension.ttl`.
+   So I must declare it in my query.
+   
+   One detail: The prompt asks for "Your query must return exactly these columns... `?processName`".
+   So `SELECT ?processName` (or `MIN(?processName) AS ?processName`).
+   If I use `GROUP BY ?process`, I must use an aggregate for `?processName` or include `?processName` in `GROUP BY`.
+   If I include `?processName` in `GROUP BY`, I might get duplicates if a process has multiple labels.
+   To ensure one row per process, `GROUP BY ?process` + `MIN(?processName) AS ?processName` is better.
+   
+   Wait, I should check if `MIN` works on literals. Yes.
+   
+   Let's assemble the query.
+   
+   ```sparql
+   PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+   PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+   PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+   
+   SELECT (MIN(?processName) AS ?processName)
+   WHERE {
+     ?result a ext:RemovalResult ;
+             ext:hasFormOfContaminant ?form ;
+             ext:hasTreatmentProcess ?process ;
+             ext:removalRaw ?raw ;
+             ext:scale ?scale .
+     ?form rdfs:label "GenX" .
+     ?process rdfs:label ?processName .
+     FILTER(?raw != "")
+   }
+   GROUP BY ?process
+   HAVING (COUNT(?result) > 0 && SUM(IF(?scale = "Bench", 1, 0)) = COUNT(?result))
+   ```
+   
+   Wait, `IF` syntax in SPARQL 1.1 is `IF(condition, then, else)`.
+   `SUM(IF(?scale = "Bench", 1, 0))` is correct.
+   
+   Wait, I need to check if `?scale` is a string literal.
+   In the example: `ext:scale "Full"^^xsd:string`.
+   So `?scale = "Bench"` compares a typed string to a plain string.
+   In SPARQL, `"Bench"^^xsd:string` equals `"Bench"`.
+   So this should work.
+   
+   One final check: The prompt asks for "exactly these columns, with these variable names".
+   So `?processName` is the variable name.
+   My query uses `MIN(?processName) AS ?processName`. This results in a variable named `?processName`.
+   
+   Wait, I should check if `ext:removalRaw` can be empty string.
+   The definition says "non-empty `removal_raw`".
+   `FILTER(?raw != "")` handles this.
+   
+   Is there any other constraint?
+   "Only bench-scale evidence (T4): the process has at least one reported removal result for the compound, and every such row has `scale` "Bench"."
+   My query ensures:
+   1. `COUNT(?result) > 0` (At least one reported result).
+   2. `SUM(IF(?scale = "Bench", 1, 0)) = COUNT(?result)` (All reported results are Bench).
+   
+   This matches the definition perfectly.
+
+   One detail: `rdfs:label` on `?form` might have language tags.
+   "GenX" is likely plain.
+   The example `data:formOfContaminant.PFDA` has `"PFDA"` (plain) and `"PFDA"^^xsd:string`.
+   So `?form rdfs:label "GenX"` is correct.
+   
+   I will add `DISTINCT`?
+   `GROUP BY ?process` ensures distinct processes.
+   `MIN` ensures one name per process.
+   So `DISTINCT` is not needed on the SELECT, but `GROUP BY` handles it.
+   
+   Wait, I should check if `ext:` is the right prefix.
+   In `extension.ttl`: `@prefix ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#> .`
+   In `tdb_data.ttl`: `@prefix ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#> .`
+   Yes.
+   
+   Final check on prefixes.
+   I should include `rdf:`? No, I use `a` which is `rdf:type`.
+   `a` is a shorthand for `rdf:type`. I don't need to declare `rdf:` if I use `a`.
+   But `rdfs:` and `xsd:` are needed.
+   And `ext:`.
+   
+   Wait, I should check if I need `rdf:` for `rdf:type` if I write it out. I used `a`.
+   So `rdf:` is not needed.
+   
+   One more thing: The prompt says "The graph is one default graph".
+   So I don't need `FROM` clause.
+   
+   I will write the query now.

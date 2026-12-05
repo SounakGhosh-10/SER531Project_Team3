@@ -1,0 +1,409 @@
+The user wants a SPARQL query to answer the question: "How many distinct PFAS were detected in groundwater samples in Kennebec County?"
+
+Here's the plan:
+1.  **Identify the relevant data sources:** SAWGraph data for Maine (PFAS sampling results). The TDB data is not needed for this specific question, as it asks about detection in samples, not treatability.
+2.  **Define "Kennebec County":** The prompt states: "In Kennebec County: the sample point is `kwg-ont:sfWithin` a town whose Data Commons geoId starts with `23011`".
+3.  **Define "Groundwater sample":** The prompt states: "Maine groundwater sample: a sample with `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`".
+4.  **Define "Detected":** The prompt states: "Detected: the result's `coso:measurementValue` is a number. The other values are the strings 'non-detect' and 'non-quantified'".
+5.  **Define "Distinct PFAS":** The prompt states: "Distinct PFAS: distinct substances linked from observations by `coso:ofDSSToxSubstance`. Observations with no such link are not counted."
+6.  **Construct the query:**
+    *   Find observations (`coso:ContaminantObservation` or similar).
+    *   Link observations to results (`coso:hasResult` or `sosa:hasResult`).
+    *   Filter results where `coso:measurementValue` is a number (not a string like "non-detect"). In RDF, numeric literals usually have a datatype like `xsd:decimal` or `xsd:double`. String literals for "non-detect" are strings. So `isNumeric` or checking datatype is needed. Or simply `BOUND(?value) FILTER(isNumeric(?value))`.
+    *   Link observations to substances (`coso:ofDSSToxSubstance`).
+    *   Link observations to samples (`coso:analyzedSample` or similar).
+    *   Filter samples where `coso:sampleOfMaterialType` is `me_egad:sampleMaterialType.GW`.
+    *   Link samples to sample points (`coso:fromSamplePoint`).
+    *   Filter sample points where they are within Kennebec County. The definition says sample point is `kwg-ont:sfWithin` a town whose Data Commons geoId starts with `23011`.
+        *   Looking at the example data: `me_egad_data:d.egad.samplePoint.102942` has `kwg-ont:sfWithin <https://datacommons.org/browser/geoId/2300528240>`.
+        *   The geoId is `2300528240`. `23` is Maine, `005` is Cumberland.
+        *   For Kennebec, the county code is `011`. So the geoId should start with `23011`.
+        *   I need to check the `kwg-ont:sfWithin` object. It seems to point to a Data Commons resource like `https://datacommons.org/browser/geoId/23011...`.
+        *   I can use a regex on the URI or check if the URI starts with `.../geoId/23011`.
+    *   Count distinct substances.
+
+Let's refine the "Detected" condition.
+In the example: `coso:measurementValue 11.4 ;`. This is a numeric literal.
+If it were "non-detect", it would likely be a string literal `"non-detect"^^xsd:string`.
+So `FILTER(isNumeric(?measurementValue))` should work.
+
+Let's refine the "Kennebec County" condition.
+The definition says: "the sample point is `kwg-ont:sfWithin` a town whose Data Commons geoId starts with `23011`".
+In the example: `kwg-ont:sfWithin <https://datacommons.org/browser/geoId/2300528240>`.
+The URI contains the geoId.
+I need to match URIs that end with `/geoId/23011...` or simply contain `/geoId/23011`.
+Regex: `^.*\\/geoId\\/23011.*$` or `STR(?geoId) LIKE "%/geoId/23011%"`.
+Actually, looking at the URI structure `https://datacommons.org/browser/geoId/2300528240`, the geoId is the last segment.
+So `STR(?geoId) LIKE "%/geoId/23011%"` is safe.
+
+Let's trace the path from Observation to County.
+1.  `?obs coso:ofDSSToxSubstance ?substance .`
+2.  `?obs coso:hasResult ?result .` (or `sosa:hasResult`)
+3.  `?result coso:measurementValue ?value .`
+4.  `FILTER(isNumeric(?value))`
+5.  `?obs coso:analyzedSample ?sample .` (Example shows `coso:analyzedSample`)
+6.  `?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.GW .`
+7.  `?sample coso:fromSamplePoint ?samplePoint .`
+8.  `?samplePoint kwg-ont:sfWithin ?geoId .`
+9.  `FILTER(STR(?geoId) LIKE "%/geoId/23011%")`
+
+Wait, looking at the example data for the sample point:
+`me_egad_data:d.egad.samplePoint.102942 ... kwg-ont:sfWithin <https://datacommons.org/browser/geoId/2300528240> ;`
+The geoId is `2300528240`. `23` (ME) `005` (Cumberland).
+For Kennebec, it should be `23011...`.
+So the regex check is correct.
+
+Wait, check the prefixes provided in the prompt's "Prefixes" section.
+`PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>`
+`PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>`
+The example data uses `kwg-ont:sfWithin`.
+The Data Commons URI in the example is `https://datacommons.org/browser/geoId/2300528240`.
+So I don't need `kwgr:` for the county check, just the string matching on the object of `kwg-ont:sfWithin`.
+
+One detail: "Distinct PFAS: distinct substances linked from observations by `coso:ofDSSToxSubstance`. Observations with no such link are not counted."
+So I need to count `COUNT(DISTINCT ?substance)`.
+
+Let's check the sample link.
+Example: `me_egad_data:d.egad.observation... coso:analyzedSample me_egad_data:d.egad.sample...`
+Sample: `me_egad_data:d.egad.sample... coso:fromSamplePoint me_egad_data:d.egad.samplePoint...`
+Sample: `me_egad_data:d.egad.sample... coso:sampleOfMaterialType me_egad:sampleMaterialType.GW ;`
+
+So the path is:
+Observation -> Result (check value)
+Observation -> Sample -> Material Type (GW)
+Sample -> Sample Point -> sfWithin (GeoId starts with 23011)
+Observation -> Substance
+
+Query structure:
+```sparql
+SELECT (COUNT(DISTINCT ?substance) AS ?distinctPFAS)
+WHERE {
+  ?obs coso:ofDSSToxSubstance ?substance .
+  ?obs coso:hasResult ?result .
+  ?result coso:measurementValue ?value .
+  FILTER(isNumeric(?value))
+  
+  ?obs coso:analyzedSample ?sample .
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.GW .
+  
+  ?sample coso:fromSamplePoint ?samplePoint .
+  ?samplePoint kwg-ont:sfWithin ?geoId .
+  FILTER(STR(?geoId) LIKE "%/geoId/23011%")
+}
+```
+
+Wait, I need to check if `coso:hasResult` is the right predicate.
+Example:
+`me_egad_data:d.egad.observation... coso:hasResult me_egad_data:d.egad.result...`
+Also `sosa:hasResult`.
+I should probably use `?obs (coso:hasResult|sosa:hasResult) ?result` or just `coso:hasResult` if it's consistent. The example shows both. To be safe, I can use a union or just check `coso:hasResult` as it's explicitly in the example for the observation.
+Actually, in the example:
+`coso:hasResult me_egad_data:d.egad.result...`
+`sosa:hasResult me_egad_data:d.egad.result...`
+I will use `coso:hasResult` as it is specific to Contaminoso, but `sosa:hasResult` is also there. I'll use `coso:hasResult` primarily, or maybe `OPTIONAL`? No, I need the result to check the value.
+Let's look at the definitions provided in the prompt.
+"Detected: the result's `coso:measurementValue` is a number."
+So I need to find the result.
+In the example, `coso:hasResult` is present.
+I will use `?obs coso:hasResult ?result`. If `sosa:hasResult` is also used, I might miss some if I only use `coso`. However, usually `coso` extends `sosa`. The example shows both. I'll stick to `coso:hasResult` as per the "Detected" definition mentioning "the result's...".
+Actually, looking at the prefixes, `coso` is defined.
+Let's check if `coso:hasResult` is standard. Yes.
+I will use `?obs coso:hasResult ?result`.
+
+Wait, one more check on "Kennebec County".
+Definition: "In Kennebec County: the sample point is `kwg-ont:sfWithin` a town whose Data Commons geoId starts with `23011`".
+The example shows `kwg-ont:sfWithin` pointing to a Data Commons URI.
+So `?samplePoint kwg-ont:sfWithin ?geoId .`
+`FILTER(STR(?geoId) LIKE "%/geoId/23011%")`
+This seems correct based on the example `2300528240` (Cumberland) vs `23011...` (Kennebec).
+
+One detail: "Maine groundwater sample: a sample with `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`".
+In the example: `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW ;`
+This matches.
+
+One detail: "Distinct PFAS: distinct substances linked from observations by `coso:ofDSSToxSubstance`."
+In the example: `coso:ofDSSToxSubstance dsstox:DTXSID3031864 ;`
+This matches.
+
+One detail: "Detected: the result's `coso:measurementValue` is a number."
+In the example: `coso:measurementValue 11.4 ;`
+This is a number.
+I will use `FILTER(isNumeric(?value))` or `FILTER(?value != "non-detect" && ?value != "non-quantified")`.
+Since `11.4` is a number and "non-detect" is a string, `isNumeric` is the robust way.
+However, in SPARQL, `isNumeric` checks if the value is a numeric datatype.
+If the value is a string literal `"non-detect"`, `isNumeric` returns false.
+If the value is `11.4` (xsd:decimal), `isNumeric` returns true.
+So `FILTER(isNumeric(?value))` is appropriate.
+
+Wait, I need to make sure I include all necessary prefixes.
+The prompt lists a "Prefixes" section. I should use those.
+`PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>`
+`PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>`
+`PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>`
+`PREFIX dsstox: <http://w3id.org/DSSTox/v1/>` (for substance, though I don't need to select it)
+`PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>` (for isNumeric? No, isNumeric is a built-in function)
+
+Wait, I should check if there are other ways to get the sample point.
+`?obs coso:observedAtSamplePoint ?samplePoint .`
+In the example: `coso:observedAtSamplePoint me_egad_data:d.egad.samplePoint.102942 ;`
+This is a direct link from observation to sample point.
+However, the definition says "Maine groundwater sample: a sample with ...".
+So I must go through the sample to verify it is groundwater.
+Path: Observation -> Sample -> Sample Point.
+The example shows:
+`?obs coso:analyzedSample ?sample`
+`?sample coso:fromSamplePoint ?samplePoint`
+This is the path I planned.
+Is `coso:observedAtSamplePoint` reliable? It points to the same `samplePoint` in the example.
+But to filter by "Groundwater sample", I need the `?sample` node to check `coso:sampleOfMaterialType`.
+So `?obs coso:analyzedSample ?sample` is necessary.
+Then `?sample coso:fromSamplePoint ?samplePoint`.
+Then `?samplePoint kwg-ont:sfWithin ?geoId`.
+
+Let's double check the `kwg-ont:sfWithin` target.
+In the example: `kwg-ont:sfWithin <https://datacommons.org/browser/geoId/2300528240>`.
+This is a URI.
+So `STR(?geoId)` will give the string representation of that URI.
+The regex `LIKE "%/geoId/23011%"` should work.
+
+Wait, is there any case where `kwg-ont:sfWithin` points to something else?
+The definition says: "the sample point is `kwg-ont:sfWithin` a town whose Data Commons geoId starts with `23011`".
+So I rely on the URI structure.
+
+One more thing: "Distinct PFAS".
+I need `COUNT(DISTINCT ?substance)`.
+The query should return one row with `?distinctPFAS`.
+
+Let's write the query.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+
+SELECT (COUNT(DISTINCT ?substance) AS ?distinctPFAS)
+WHERE {
+  ?obs coso:ofDSSToxSubstance ?substance .
+  ?obs coso:hasResult ?result .
+  ?result coso:measurementValue ?value .
+  FILTER(isNumeric(?value))
+  
+  ?obs coso:analyzedSample ?sample .
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.GW .
+  
+  ?sample coso:fromSamplePoint ?samplePoint .
+  ?samplePoint kwg-ont:sfWithin ?geoId .
+  FILTER(STR(?geoId) LIKE "%/geoId/23011%")
+}
+```
+
+Wait, I should check if `coso:hasResult` is the only way to get the result.
+In the example:
+`coso:hasResult me_egad_data:d.egad.result...`
+`sosa:hasResult me_egad_data:d.egad.result...`
+I'll use `?obs (coso:hasResult|sosa:hasResult) ?result` to be safe, or just `coso:hasResult` since it's the specific ontology. Given the instruction "Detected: the result's `coso:measurementValue` is a number", it implies `coso:hasResult` is the primary link. I will use `coso:hasResult`. If there are results only linked via `sosa`, I might miss them, but `coso` is the extension. The example has both. I'll stick to `coso:hasResult` as it is more specific to the contaminant data. Actually, looking at the example, `coso:hasResult` is present. I will use `coso:hasResult`.
+
+Wait, I need to check if `isNumeric` is available in SPARQL 1.1. Yes, `isNumeric` is a built-in function.
+However, some endpoints might require `?value a xsd:decimal` or similar. But `isNumeric` is standard SPARQL 1.1.
+Wait, `isNumeric` returns true if the value is a numeric type (integer, decimal, double).
+If the value is a string "non-detect", it returns false.
+This fits the requirement.
+
+One detail: `kwg-ont:sfWithin`.
+In the example: `kwg-ont:sfWithin <https://datacommons.org/browser/geoId/2300528240>`.
+The definition says "a town whose Data Commons geoId starts with `23011`".
+The URI contains the geoId.
+The regex `"%/geoId/23011%"` matches `.../geoId/23011...`.
+This seems correct.
+
+I should also consider if `?obs` might have multiple results.
+Yes, an observation can have multiple results (e.g. for different parameters, though usually one per substance).
+But `?obs coso:ofDSSToxSubstance ?substance` links to the substance.
+If I count distinct substances, multiple results for the same substance in the same observation won't inflate the count.
+Multiple observations for the same substance won't inflate the count (DISTINCT).
+So `COUNT(DISTINCT ?substance)` is correct.
+
+Wait, I need to make sure I use the prefixes provided in the "Prefixes" section of the prompt, plus any I need.
+The prompt lists:
+`PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>`
+`PREFIX dcterms: <http://purl.org/dc/terms/>`
+`PREFIX dsstox: <http://w3id.org/DSSTox/v1/>`
+`PREFIX edam: <http://edamontology.org/>`
+`PREFIX geo: <http://www.opengis.net/ont/geosparql#>`
+`PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>`
+`PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>`
+`PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>`
+`PREFIX owl: <http://www.w3.org/2002/07/owl#>`
+`PREFIX prov: <http://www.w3.org/ns/prov#>`
+`PREFIX qudt: <http://qudt.org/schema/qudt/>`
+`PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>`
+`PREFIX skos: <http://www.w3.org/2004/02/skos/core#>`
+`PREFIX sosa: <http://www.w3.org/ns/sosa/>`
+`PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>`
+`PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>`
+`PREFIX unit: <http://qudt.org/vocab/unit/>`
+`PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>`
+`PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>`
+`PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>`
+`PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>`
+`PREFIX fio: <http://w3id.org/fio/v1/fio#>`
+`PREFIX naics: <http://w3id.org/fio/v1/naics#>`
+`PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>`
+
+I will include the ones I use.
+`coso`, `me_egad`, `kwg-ont`, `sosa` (maybe not needed if I use `coso:hasResult`), `xsd` (maybe not needed for `isNumeric` but good practice), `dsstox` (not used in query body, but good for context).
+I'll include the main ones.
+
+Wait, one check on `kwg-ont:sfWithin`.
+The definition says: "the sample point is `kwg-ont:sfWithin` a town whose Data Commons geoId starts with `23011`".
+In the example, `kwg-ont:sfWithin` points to `https://datacommons.org/browser/geoId/2300528240`.
+This URI *is* the town (or place) resource.
+So `?geoId` variable will hold this URI.
+`STR(?geoId)` will be `"https://datacommons.org/browser/geoId/2300528240"`.
+`LIKE "%/geoId/23011%"` will match if the county code is 011.
+Wait, `23005` is Cumberland. `23011` is Kennebec.
+So `23011...` is correct.
+The regex `"%/geoId/23011%"` works.
+
+Wait, I should check if `coso:analyzedSample` is the correct predicate.
+Example: `coso:analyzedSample me_egad_data:d.egad.sample.102942.L205648502.AAWH.20201216 ;`
+Yes.
+And `?sample coso:fromSamplePoint ?samplePoint`.
+Example: `coso:fromSamplePoint me_egad_data:d.egad.samplePoint.102942 ;`
+Yes.
+
+Is there any other path?
+`?obs coso:observedAtSamplePoint ?samplePoint`.
+This skips the sample node.
+If I use this, I cannot check `coso:sampleOfMaterialType` on the sample.
+The definition of "Maine groundwater sample" is on the sample node.
+So I must traverse through the sample.
+`?obs coso:analyzedSample ?sample`.
+`?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.GW`.
+`?sample coso:fromSamplePoint ?samplePoint`.
+This is the correct path.
+
+One detail: `me_egad:sampleMaterialType.GW`.
+In the example: `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW ;`
+Note the prefix `me_egad:`.
+In the Prefixes section: `PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>`.
+So `me_egad:sampleMaterialType.GW` is correct.
+
+Wait, I need to make sure I don't miss any results where `coso:hasResult` might be missing but `sosa:hasResult` exists.
+The definition says "the result's `coso:measurementValue`".
+This implies the result node has this property.
+The link to the result node is via `coso:hasResult` or `sosa:hasResult`.
+In the example, both exist.
+To be safe, I can use `?obs (coso:hasResult|sosa:hasResult) ?result`.
+I will add `sosa:hasResult` to the union pattern to be robust.
+
+Wait, I need to check the `kwg-ont:sfWithin` again.
+In the example: `kwg-ont:sfWithin <http://stko-kwg.geog.ucsb.edu/lod/resource/s2.level13.5526640376053497856>, <https://datacommons.org/browser/geoId/2300528240> ;`
+So a sample point can be within multiple things (S2 cell and Data Commons geo).
+I need to filter for the one that starts with `23011`.
+My query `?samplePoint kwg-ont:sfWithin ?geoId . FILTER(STR(?geoId) LIKE "%/geoId/23011%")` will match the Data Commons URI if it exists.
+If a sample point is in Kennebec County, it should have a `kwg-ont:sfWithin` link to a Data Commons geoId starting with `23011`.
+This seems correct.
+
+Final check on column names.
+"Your query must return exactly these columns, with these variable names: `?distinctPFAS`".
+So `SELECT (COUNT(DISTINCT ?substance) AS ?distinctPFAS)`.
+
+One detail: `isNumeric` might not be supported on all SPARQL engines (though it is SPARQL 1.1 standard).
+Alternative: `FILTER(?value != "non-detect" && ?value != "non-quantified")`.
+But "non-detect" is a string. `11.4` is a number.
+Comparing a number to a string might behave differently depending on the engine (type coercion).
+Usually `isNumeric` is safer.
+However, if the value is `11.4` (xsd:decimal), `isNumeric` is true.
+If the value is `"non-detect"` (xsd:string), `isNumeric` is false.
+I will use `isNumeric`.
+Wait, I should check if `xsd:decimal` is the datatype in the example.
+`coso:measurementValue 11.4 ;`
+It doesn't explicitly show `^^xsd:decimal` in the example snippet provided in the prompt description, but `11.4` without a datatype is usually treated as a decimal in SPARQL (or xsd:double).
+Actually, in the example: `coso:measurementValue 11.4 ;`.
+It doesn't show the datatype suffix.
+However, `isNumeric` handles numeric literals.
+If it's a string literal `"11.4"`, `isNumeric` is false.
+Given the definition "Detected: the result's `coso:measurementValue` is a number", it implies the value is stored as a number.
+So `isNumeric` is the right check.
+
+One more thing: The prompt mentions "The graph is one default graph".
+So I don't need `FROM` clauses.
+
+Let's assemble the query.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT (COUNT(DISTINCT ?substance) AS ?distinctPFAS)
+WHERE {
+  ?obs coso:ofDSSToxSubstance ?substance .
+  ?obs (coso:hasResult|sosa:hasResult) ?result .
+  ?result coso:measurementValue ?value .
+  FILTER(isNumeric(?value))
+  
+  ?obs coso:analyzedSample ?sample .
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.GW .
+  
+  ?sample coso:fromSamplePoint ?samplePoint .
+  ?samplePoint kwg-ont:sfWithin ?geoId .
+  FILTER(STR(?geoId) LIKE "%/geoId/23011%")
+}
+```
+
+Wait, I should check if `me_egad:sampleMaterialType.GW` is the exact URI.
+In the example: `coso:sampleOfMaterialType me_egad:sampleMaterialType.GW ;`
+Prefix `me_egad:` is `http://w3id.org/sawgraph/v1/me-egad#`.
+So the URI is `http://w3id.org/sawgraph/v1/me-egad#sampleMaterialType.GW`.
+This matches `me_egad:sampleMaterialType.GW`.
+
+Wait, I should check if there are any other prefixes I need.
+`dsstox` is not used in the query body, only for context. I don't need to declare it if I don't use it.
+`xsd` is not used in the query body (only `isNumeric` which is built-in).
+`sosa` is used in the union.
+`coso`, `me_egad`, `kwg-ont` are used.
+I will include `xsd` and `dsstox` just in case, but strictly speaking not needed.
+I will include the ones from the "Prefixes" section that I use.
+
+One detail: `STR(?geoId) LIKE "%/geoId/23011%"`.
+The example URI is `https://datacommons.org/browser/geoId/2300528240`.
+So the pattern `/geoId/23011` is correct.
+
+I'm confident in this query.
+
+One final check: "Distinct PFAS: distinct substances linked from observations by `coso:ofDSSToxSubstance`. Observations with no such link are not counted."
+My query starts with `?obs coso:ofDSSToxSubstance ?substance`.
+This ensures observations without a link are not counted.
+And `COUNT(DISTINCT ?substance)` ensures distinct substances.
+
+Wait, I should check if `?obs` could be the same for multiple substances.
+Yes, one observation can measure multiple substances?
+Usually one observation is for one substance.
+But `coso:ofDSSToxSubstance` might have multiple values?
+In the example: `coso:ofDSSToxSubstance dsstox:DTXSID3031864 ;`
+`coso:ofSubstance dsstox:DTXSID3031864, me_egad:parameter.PFOS_A ;`
+So `coso:ofDSSToxSubstance` seems to be one value per observation in the example.
+But `COUNT(DISTINCT ?substance)` handles duplicates regardless.
+
+One detail: `kwg-ont:sfWithin` might link to the S2 cell as well.
+In the example: `kwg-ont:sfWithin <http://stko-kwg.geog.ucsb.edu/lod/resource/s2.level13...>, <https://datacommons.org/browser/geoId/2300528240> ;`
+My filter `FILTER(STR(?geoId) LIKE "%/geoId/23011%")` will only match the Data Commons URI.
+If a sample point is in Kennebec County, it should have the Data Commons URI.
+If it only has the S2 cell, it won't match.
+But the definition says "the sample point is `kwg-ont:sfWithin` a town whose Data Commons geoId starts with `23011`".
+This implies the existence of such a link.
+So my filter is correct.
+
+One last check on the `isNumeric` function.
+SPARQL 1.1 `isNumeric` returns true if the argument is a numeric value (integer, decimal, double).
+It returns false for strings.
+So `FILTER(isNumeric(?value))` correctly filters out "non-detect" strings.
+
+I will formulate the response now.

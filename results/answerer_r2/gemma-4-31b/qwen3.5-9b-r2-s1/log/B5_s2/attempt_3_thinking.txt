@@ -1,0 +1,309 @@
+The previous errors "expected ENCODE_FOR_URI" usually occur in some SPARQL parsers when a variable is used in a context where a URI or a specific token is expected, or more commonly, when a subquery structure is slightly off (like missing a variable in the outer projection or having a syntax error in the `WHERE` clause).
+
+    *   Let's look at the previous query:
+        ```sparql
+        {
+          SELECT ?well
+          WHERE {
+            {
+              SELECT ?w (COUNT(DISTINCT ?s) AS ?cnt)
+              WHERE { ... }
+              GROUP BY ?w
+            }
+            {
+              SELECT (MAX(?cnt_max) AS ?maxCnt)
+              WHERE { ... }
+            }
+            FILTER(?cnt = ?maxCnt)
+            BIND(?w AS ?well)
+          }
+        }
+        ```
+    *   The error is at line 41:32. In the second provided query, line 41 is likely `BIND(?w AS ?well)`. Or the block `{ SELECT (MAX(?cnt_max) AS ?maxCnt) ... }`.
+    *   Wait, the structure ` { SELECT ... } { SELECT ... } FILTER ... BIND ...` inside a `WHERE` clause is attempting to join two subqueries. In SPARQL 1.1, you can't just put two `SELECT` blocks side-by-side like that without them being part of a larger graph pattern or connected via variables. While it's technically valid in some implementations, some parsers are stricter.
+
+    *   The goal:
+        1. Find the maximum count of distinct detected PFAS at any private drinking-water well.
+        2. Find the well(s) that reach this maximum.
+        3. For those wells, identify the substances detected.
+        4. Find treatment processes that have a full-scale study with $\ge 90\%$ removal for *every* one of those substances.
+
+    *   *Step 1 & 2: Well with most distinct PFAS*
+        Use a subquery to calculate counts for all wells and then a second subquery or a `FILTER` to get only those with the `MAX`.
+
+    *   *Step 3 & 4: Treatment Process*
+        Use another subquery or a join to ensure the process covers all detected substances.
+
+    *   Subquery 1: `SELECT ?well (COUNT(DISTINCT ?s) AS ?cnt) ... GROUP BY ?well`
+    *   Outer layer: Filter where `?cnt` equals the max count.
+    *   Subquery 2: `SELECT ?well ?process (COUNT(DISTINCT ?s) AS ?remCount) ... GROUP BY ?well ?process`
+    *   Outer layer: Filter where `?remCount` equals `?cnt`.
+
+    *   The a priori count calculation:
+        ```sparql
+        {
+           SELECT ?well ?cnt
+           WHERE {
+             {
+               SELECT ?w (COUNT(DISTINCT ?s) AS ?c)
+               WHERE {
+                 ?w coso:ofFeatureType me_egad:featureType.PWSW .
+                 ?obs coso:observedAtSamplePoint ?w ;
+                      coso:ofDSSToxSubstance ?s ;
+                      coso:hasResult ?res .
+                 ?res coso:measurementValue ?val .
+                 FILTER(isNumber(?val))
+               }
+               GROUP BY ?w
+             }
+             {
+               SELECT (MAX(?c2) AS ?maxC)
+               WHERE {
+                 {
+                   SELECT (COUNT(DISTINCT ?s2) AS ?c2)
+                   WHERE {
+                     ?w2 coso:ofFeatureType me_egad:featureType.PWSW .
+                     ?obs2 coso:observedAtSamplePoint ?w2 ;
+                          coso:ofDSSToxSubstance ?s2 ;
+                          coso:hasResult ?res2 .
+                     ?res2 coso:measurementValue ?val2 .
+                     FILTER(isNumber(?val2))
+                   }
+                   GROUP BY ?w2
+                 }
+               }
+             }
+             FILTER(?c = ?maxC)
+             BIND(?w AS ?well)
+             BIND(?c AS ?cnt)
+           }
+        }
+        ```
+
+    *   Wait, the error "expected ENCODE_FOR_URI" often happens in certain parsers when it sees `?` in a place it doesn't expect. But `?well` is a standard variable. Let's try a cleaner, more standard SPARQL 1.1 structure.
+
+    *   Alternative to finding Max:
+        Sort and Limit 1. But if there are ties, we need all of them.
+        Better:
+        ```sparql
+        SELECT ?well ?cnt
+        WHERE {
+          SELECT ?w (COUNT(DISTINCT ?s) AS ?cnt)
+          WHERE { ... }
+          GROUP BY ?w
+        }
+        ORDER BY DESC(?cnt)
+        LIMIT 1
+        ```
+        Wait, the prompt says "If several wells tie, the answer covers each of them." `LIMIT 1` won't work.
+
+    *   Let's try the `MAX` logic again but in a flatter way.
+
+    1.  `?well` is a private well with `?cnt` distinct PFAS.
+    2.  No other private well has a count `> ?cnt`.
+    3.  `?process` has full-scale removal $\ge 90\%$ for `?remCnt` of the PFAS at `?well`.
+    4.  `?remCnt == ?cnt`.
+
+    *Refining the "Max" logic:*
+    ```sparql
+    {
+      SELECT ?well ?cnt
+      WHERE {
+        {
+          SELECT ?w (COUNT(DISTINCT ?s) AS ?c)
+          WHERE {
+            ?w coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs coso:observedAtSamplePoint ?w ;
+                 coso:ofDSSToxSubstance ?s ;
+                 coso:hasResult ?res .
+            ?res coso:measurementValue ?val .
+            FILTER(isNumber(?val))
+          }
+          GROUP BY ?w
+        }
+        FILTER NOT EXISTS {
+          SELECT ?w2
+          WHERE {
+            ?w2 coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs2 coso:observedAtSamplePoint ?w2 ;
+                 coso:ofDSSToxSubstance ?s2 ;
+                 coso:hasResult ?res2 .
+            ?res2 coso:measurementValue ?val2 .
+            FILTER(isNumber(?val2))
+          }
+          GROUP BY ?w2
+          HAVING (COUNT(DISTINCT ?s2) > ?c)
+        }
+        BIND(?w AS ?well)
+        BIND(?c AS ?cnt)
+      }
+    }
+    ```
+
+    *Refining the "Process" logic:*
+    ```sparql
+    ?processIRI a ext:TreatmentProcess ;
+                ext:treatmentProcessName ?processName .
+    {
+      SELECT ?well ?processIRI (COUNT(DISTINCT ?s_rem) AS ?remCnt)
+      WHERE {
+        ?well coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs_rem coso:observedAtSamplePoint ?well ;
+                  coso:ofDSSToxSubstance ?s_rem ;
+                  coso:hasResult ?res_rem .
+        ?res_rem coso:measurementValue ?val_rem .
+        FILTER(isNumber(?val_rem))
+
+        ?study ext:hasTreatmentProcess ?processIRI ;
+               ext:hasContaminant ?contam .
+        ?contam ext:hasSubstance ?s_rem .
+        ?study ext:hasRemovalResult ?remRes .
+        ?remRes ext:scale "Full" ;
+                ext:removalType "Percent Removal" ;
+                ext:removalValue ?remVal .
+        FILTER(?remVal >= 90)
+      }
+      GROUP BY ?well ?processIRI
+    }
+    FILTER(?remCnt = ?cnt)
+    ```
+
+    The error "expected ENCODE_FOR_URI" might be caused by the nested subqueries or the `BIND` placement. Let's use a very explicit structure.
+
+    Let's avoid the `FILTER NOT EXISTS` if possible, as it can be slow or unsupported in some ways. Let's use a standard `MAX` subquery.
+
+    Correct approach to `MAX` in SPARQL:
+    ```sparql
+    SELECT ?well ?cnt
+    WHERE {
+      {
+        SELECT ?w (COUNT(DISTINCT ?s) AS ?c)
+        WHERE {
+          ?w coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?w ;
+               coso:ofDSSToxSubstance ?s ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumber(?val))
+        }
+        GROUP BY ?w
+      }
+      {
+        SELECT (MAX(?c_max) AS ?maxC)
+        WHERE {
+          {
+            SELECT (COUNT(DISTINCT ?s_max) AS ?c_max)
+            WHERE {
+              ?w_max coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs_max coso:observedAtSamplePoint ?w_max ;
+                     coso:ofDSSToxSubstance ?s_max ;
+                     coso:hasResult ?res_max .
+              ?res_max coso:measurementValue ?val_max .
+              FILTER(isNumber(?val_max))
+            }
+            GROUP BY ?w_max
+          }
+        }
+      }
+      FILTER(?c = ?maxC)
+      BIND(?w AS ?well)
+      BIND(?c AS ?cnt)
+    }
+    ```
+    This structure (two subqueries in a `WHERE` block) is usually safer.
+
+    *Wait, looking at the previous failures again:*
+    The error `expected ENCODE_FOR_URI` at line 41.
+    In query 1: `FILTER(?cnt = ?maxCnt)` was around there.
+    In query 2: `BIND(?w AS ?well)` was around there.
+
+    Is it possible the parser is failing because of the `?well` variable being defined and then used in another `SELECT` subquery?
+
+    Let's try a different approach:
+    1. Use a `SELECT` to find the `?maxCnt` first.
+    2. Use a `SELECT` to find the `?well`s with that count.
+    3. Join with the treatment processes.
+
+    Let's avoid sub-sub-queries as much as possible.
+
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      # Get the max count and wells that have it
+      {
+        SELECT ?well ?cnt
+        WHERE {
+          {
+            SELECT ?w (COUNT(DISTINCT ?s) AS ?c)
+            WHERE {
+              ?w coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs coso:observedAtSamplePoint ?w ;
+                   coso:ofDSSToxSubstance ?s ;
+                   coso:hasResult ?res .
+              ?res coso:measurementValue ?val .
+              FILTER(isNumber(?val))
+            }
+            GROUP BY ?w
+          }
+          {
+            SELECT (MAX(?c_max) AS ?maxC)
+            WHERE {
+              SELECT (COUNT(DISTINCT ?s_max) AS ?c_max)
+              WHERE {
+                ?w_max coso:ofFeatureType me_egad:featureType.PWSW .
+                ?obs_max coso:observedAtSamplePoint ?w_max ;
+                       coso:ofDSSToxSubstance ?s_max ;
+                       coso:hasResult ?res_max .
+                ?res_max coso:measurementValue ?val_max .
+                FILTER(isNumber(?val_max))
+              }
+              GROUP BY ?w_max
+            }
+          }
+          FILTER(?c = ?maxC)
+          BIND(?w AS ?well)
+          BIND(?c AS ?cnt)
+        }
+      }
+
+      # Get processes and the number of substances they remove for that well
+      ?processIRI a ext:TreatmentProcess ;
+                  ext:treatmentProcessName ?processName .
+      {
+        SELECT ?well ?processIRI (COUNT(DISTINCT ?s_rem) AS ?remCnt)
+        WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs_rem coso:observedAtSamplePoint ?well ;
+                    coso:ofDSSToxSubstance ?s_rem ;
+                    coso:hasResult ?res_rem .
+          ?res_rem coso:measurementValue ?val_rem .
+          FILTER(isNumber(?val_rem))
+
+          ?study ext:hasTreatmentProcess ?processIRI ;
+                 ext:hasContaminant ?contam .
+          ?contam ext:hasSubstance ?s_rem .
+          ?study ext:hasRemovalResult ?remRes .
+          ?remRes ext:scale "Full" ;
+                  ext:removalType "Percent Removal" ;
+                  ext:removalValue ?remVal .
+          FILTER(?remVal >= 90)
+        }
+        GROUP BY ?well ?processIRI
+      }
+      FILTER(?remCnt = ?cnt)
+    }
+    ```
+
+    One more thing: `MAX` inside a `SELECT` that has another `SELECT` inside it.
+    `SELECT (MAX(?c_max) AS ?maxC) WHERE { SELECT ... }`
+    Some parsers prefer:
+    `SELECT (MAX(?c_max) AS ?maxC) WHERE { { SELECT ... } }`
+
+    Let's try to make it as clean as possible.
+
+    *Final check of the Question:*
+    - Private drinking-water well with the most distinct PFAS detected.
+    - Treatment processes reporting at least 90% removal for *each* of those PFAS.
+    - "Full-scale study".
+
+    The logic seems correct. Now, for the syntax.

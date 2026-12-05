@@ -1,0 +1,218 @@
+Which treatment processes have only bench-scale evidence for GenX?
+
+    *   TDB side:
+        *   Treatment Process: `ext:TreatmentProcess`
+        *   GenX: A compound where the `rdfs:label` (or some identifier) is "GenX". Looking at the TDB example, compounds have `rdfs:label`. The prompt says "`form_of_contaminant` is 'GenX'". In the RDF, `form_of_contaminant` seems to be mapped to `rdfs:label` of the `ext:TDBCompound` linked via `coso:ofDSSToxSubstance`.
+        *   Removal result: A `ext:TreatabilityResult` with a non-empty `removal_raw` (which corresponds to `ext:removalValue` in the RDF). Wait, the prompt says "reported removal result: a TDB row ... with a non-empty `removal_raw`". In the RDF, this is `ext:removalValue`. Actually, let's look at the provided example: `data:row.r0001` has `ext:removalValue 1.71`.
+        *   Scale: `ext:hasScale`.
+        *   Full scale: `ext:Full`.
+        *   Bench scale: `ext:Bench`.
+        *   "Only bench-scale evidence":
+            1.  The process must have at least one reported removal result for GenX.
+            2.  Every such reported removal result for GenX must have `ext:hasScale ext:Bench`.
+
+    *   Find all `ext:TreatmentProcess` and their labels.
+    *   Filter for those that are associated with a `ext:TreatabilityResult` for "GenX".
+    *   Ensure that *none* of the associated `ext:TreatabilityResult` for "GenX" have a scale other than `ext:Bench`.
+
+    *   `?process` `ext:hasTreatmentProcess` is not quite right. It's `?result ext:hasTreatmentProcess ?process`.
+    *   `?result coso:ofDSSToxSubstance ?compound`.
+    *   `?compound rdfs:label "GenX"`.
+    *   `?result ext:hasScale ?scale`.
+
+    *   Wait, let's refine the "only bench-scale" logic:
+        *   Step 1: Get all processes that have at least one result for GenX.
+        *   Step 2: Subtract processes that have at least one result for GenX that is NOT bench-scale.
+        *   Alternative: use `FILTER NOT EXISTS`.
+
+    *   Let's try the `FILTER NOT EXISTS` approach:
+        ```sparql
+        SELECT ?processName WHERE {
+          ?result a ext:TreatabilityResult ;
+                  ext:hasTreatmentProcess ?process ;
+                  coso:ofDSSToxSubstance ?compound .
+          ?compound rdfs:label "GenX" .
+          ?process rdfs:label ?processName .
+          # Must have at least one result (already implied by the above)
+          # Must NOT have any result for GenX that is NOT Bench
+          FILTER NOT EXISTS {
+            ?otherResult a ext:TreatabilityResult ;
+                         ext:hasTreatmentProcess ?process ;
+                         coso:ofDSSToxSubstance ?compound ;
+                         ext:hasScale ?otherScale .
+            FILTER (?otherScale != ext:Bench)
+          }
+        }
+        ```
+
+    *   Wait, look at the "Reported removal result" definition: "a TDB row for that compound and process with a non-empty `removal_raw`". In the provided RDF, `removal_raw` seems to be mapped to `ext:removalValue`. If `ext:removalValue` is missing, it's not a "reported removal result".
+    *   So the condition is:
+        1.  `?result` has `ext:removalValue`.
+        2.  `?result` is for "GenX".
+        3.  `?result` has `ext:hasTreatmentProcess ?process`.
+        4.  There is NO `?otherResult` that has `ext:removalValue`, is for "GenX", has `ext:hasTreatmentProcess ?process`, AND has `ext:hasScale` that is NOT `ext:Bench`.
+
+    *   What about the scale being missing? The prompt says "every such row has `scale` 'Bench'". If the scale is missing, is it 'Bench'? Usually, in these datasets, if it's not 'Bench', it's not 'Bench'. But the prompt specifically says "every such row has scale 'Bench'". This implies a strict check.
+
+    *   Let's refine the "reported removal result" check: `?result ext:removalValue ?val`.
+
+    *   Refined query:
+        ```sparql
+        SELECT DISTINCT ?processName WHERE {
+          ?result a ext:TreatabilityResult ;
+                  ext:hasTreatmentProcess ?process ;
+                  coso:ofDSSToxSubstance ?compound ;
+                  ext:removalValue ?val .
+          ?compound rdfs:label "GenX" .
+          ?process rdfs:label ?processName .
+
+          FILTER NOT EXISTS {
+            ?otherResult a ext:TreatabilityResult ;
+                         ext:hasTreatmentProcess ?process ;
+                         coso:ofDSSToxSubstance ?compound ;
+                         ext:removalValue ?otherVal ;
+                         ext:hasScale ?otherScale .
+            FILTER (?otherScale != ext:Bench)
+          }
+        }
+        ```
+
+    *   Check: Does this handle the "at least one reported removal result" part? Yes, the first block ensures that.
+    *   Check: Does this handle "only bench-scale"? Yes, the `FILTER NOT EXISTS` ensures no reported results for GenX exist for that process that are not bench-scale.
+
+    *   Wait, what if a result has *no* scale? The definition says "every such row has scale 'Bench'". If a row has a removal value but no scale, then it doesn't have scale 'Bench', so that process should be excluded.
+    *   My `FILTER NOT EXISTS` currently only excludes the process if a scale is *present* and is *not* `ext:Bench`. If the scale is *missing*, it won't be caught by `?otherScale != ext:Bench`.
+    *   Correct logic for "every such row has scale Bench":
+        A process is kept if:
+        (Exists result for GenX with removalValue) AND (NOT Exists result for GenX with removalValue AND (scale is NOT Bench OR scale is MISSING)).
+
+    *   Revised `FILTER NOT EXISTS`:
+        ```sparql
+        FILTER NOT EXISTS {
+          ?otherResult a ext:TreatabilityResult ;
+                       ext:hasTreatmentProcess ?process ;
+                       coso:ofDSSToxSubstance ?compound ;
+                       ext:removalValue ?otherVal .
+          # The result must have scale = Bench.
+          # So we look for any result where it's NOT (scale = Bench).
+          FILTER NOT EXISTS { ?otherResult ext:hasScale ext:Bench }
+        }
+        ```
+        Wait, that's a bit confusing. Let's use a simpler way to express "every X is Y": "there is no X that is not Y".
+        X = reported removal result for GenX and process.
+        Y = has scale Bench.
+        So: "There is no reported removal result for GenX and process that does not have scale Bench."
+
+        ```sparql
+        FILTER NOT EXISTS {
+          ?otherResult a ext:TreatabilityResult ;
+                       ext:hasTreatmentProcess ?process ;
+                       coso:ofDSSToxSubstance ?compound ;
+                       ext:removalValue ?otherVal .
+          FILTER NOT EXISTS { ?otherResult ext:hasScale ext:Bench }
+        }
+        ```
+        Actually, `FILTER NOT EXISTS { ?otherResult ext:hasScale ext:Bench }` means the result does not have the bench scale.
+        So the whole block says: "There exists a result that does not have the bench scale". This is exactly what we want to exclude.
+
+    *   Let's double-check if `?otherScale != ext:Bench` is sufficient. In SPARQL, `?otherScale != ext:Bench` is only true if `?otherScale` is bound. If `?otherScale` is unbound, the expression is unbound (false). So if the scale is missing, `?otherScale != ext:Bench` is not true.
+    *   To include the "missing scale" case:
+        ```sparql
+        FILTER NOT EXISTS {
+          ?otherResult a ext:TreatabilityResult ;
+                       ext:hasTreatmentProcess ?process ;
+                       coso:ofDSSToxSubstance ?compound ;
+                       ext:removalValue ?otherVal .
+          FILTER NOT EXISTS { ?otherResult ext:hasScale ext:Bench }
+        }
+        ```
+        Let's test this logic:
+        - If process has 1 result: Scale=Bench. `FILTER NOT EXISTS { ... }` inside is false. `FILTER NOT EXISTS { ... }` outside is true. Process kept.
+        - If process has 1 result: Scale=Full. `FILTER NOT EXISTS { ... }` inside is true. `FILTER NOT EXISTS { ... }` outside is false. Process excluded.
+        - If process has 1 result: Scale=Missing. `FILTER NOT EXISTS { ... }` inside is true. `FILTER NOT EXISTS { ... }` outside is false. Process excluded.
+        - If process has 2 results: Scale=Bench and Scale=Full. For the Full result, `FILTER NOT EXISTS { ... }` inside is true. `FILTER NOT EXISTS { ... }` outside is false. Process excluded.
+
+    *   This seems robust.
+
+    *   `ext:` prefix: `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s2#`
+    *   `coso:` prefix: `http://w3id.org/coso/v1/contaminoso#`
+    *   `rdfs:` prefix: `http://www.w3.org/2000/01/rdf-schema#`
+    *   `data:` prefix: `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s2/data#` (though not strictly needed if using variables)
+
+    Wait, looking at the provided extension ontology:
+    `:TreatabilityResult` is `ext:TreatabilityResult`
+    `:hasTreatmentProcess` is `ext:hasTreatmentProcess`
+    `:hasScale` is `ext:hasScale`
+    `:Bench` is `ext:Bench`
+    `:TDBCompound` is `ext:TDBCompound`
+
+    Wait, the `ofDSSToxSubstance` property comes from the `coso` prefix.
+
+    Let's re-verify "GenX". The prompt says "`form_of_contaminant` is 'GenX'". In the provided TDB rows:
+    `data:row.r0742 ns1:ofDSSToxSubstance dsstox:DTXSID3031860 .`
+    `dsstox:DTXSID3031860 rdfs:label "PFDA" .`
+    So "GenX" would be the `rdfs:label` of the substance.
+
+    One more check on the "reported removal result" definition: "a TDB row for that compound and process with a non-empty `removal_raw`". In the RDF provided:
+    `data:row.r0742 ... ext:removalValue -33.0 .`
+    So `ext:removalValue` is the one.
+
+    ```sparql
+    PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s2#>
+    PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+
+    SELECT DISTINCT ?processName WHERE {
+      ?result a ext:TreatabilityResult ;
+              ext:hasTreatmentProcess ?process ;
+              coso:ofDSSToxSubstance ?compound ;
+              ext:removalValue ?val .
+      ?compound rdfs:label "GenX" .
+      ?process rdfs:label ?processName .
+
+      FILTER NOT EXISTS {
+        ?otherResult a ext:TreatabilityResult ;
+                     ext:hasTreatmentProcess ?process ;
+                     coso:ofDSSToxSubstance ?compound ;
+                     ext:removalValue ?otherVal .
+        FILTER NOT EXISTS { ?otherResult ext:hasScale ext:Bench }
+      }
+    }
+    ```
+
+    Wait, the `?compound` variable is used inside the `FILTER NOT EXISTS`. This is correct because we are checking results for the *same* compound (GenX) and the *same* process.
+
+    Is there any other way "reported removal result" could be defined?
+    "TDB rows ... with a non-empty `removal_raw`".
+    In the RDF:
+    `data:row.r0742` has `ext:removalValue -33.0`.
+    `data:row.r0001` has `ext:removalValue 1.71`.
+    `data:row.r1647` has `ext:removalValue 90.0`.
+    All these have `ext:removalValue`. If a row had no `ext:removalValue`, it would not be a "reported removal result".
+
+    One detail: `ext:hasScale` is an object property. `ext:Bench` is an individual.
+    `?otherResult ext:hasScale ext:Bench` is the correct way to check for bench-scale.
+
+    Final check on variable names: `?processName` is requested.
+
+    One last thing: Does "GenX" refer to the label of the `TDBCompound` or something else?
+    The prompt says: "GenX (T4): `form_of_contaminant` is 'GenX'".
+    Looking at the TDB data provided:
+    `dsstox:DTXSID3031860 a ext:TDBCompound ; rdfs:label "PFDA" .`
+    So `rdfs:label` is the field that corresponds to `form_of_contaminant`.
+
+    Let's double-check if there's any other substance that could be GenX. Usually, GenX is a specific substance.
+
+    Is `ext:removalValue` always a number?
+    `ext:removalValue rdf:type owl:DatatypeProperty ; rdfs:range xsd:decimal .`
+    Yes.
+
+    Is `ext:hasScale` always used?
+    The definition "only bench-scale evidence" means "every such row has scale 'Bench'".
+    My `FILTER NOT EXISTS { ?otherResult ext:hasScale ext:Bench }` handles:
+    - `ext:hasScale ext:Full` -> No `ext:hasScale ext:Bench` -> True -> `FILTER NOT EXISTS` (outer) fails -> process excluded.
+    - `ext:hasScale ext:Pilot` -> No `ext:hasScale ext:Bench` -> True -> `FILTER NOT EXISTS` (outer) fails -> process excluded.
+    - No `ext:hasScale` property -> No `ext:hasScale ext:Bench` -> True -> `FILTER NOT EXISTS` (outer) fails -> process excluded.
+    - `ext:hasScale ext:Bench` -> Has `ext:hasScale ext:Bench` -> False -> `FILTER NOT EXISTS` (outer) survives.
+
+    Wait, I should use `DISTINCT` to avoid duplicate process names if there are multiple results for GenX that are all bench-scale.

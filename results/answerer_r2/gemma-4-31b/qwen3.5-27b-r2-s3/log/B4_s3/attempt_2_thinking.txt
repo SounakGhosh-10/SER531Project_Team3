@@ -1,0 +1,307 @@
+*   Goal: Find the five PFAS detected most often in Maine private drinking-water wells.
+    *   Then, for those five, find the median percent removal reported for full-scale granular activated carbon (TDB data).
+    *   Output: `?substance` (DSSTox IRI) and `?medianPercentRemoval`.
+
+    *   The user reports: `error at 74:73: expected ENCODE_FOR_URI`.
+    *   Looking at the previous query:
+        Line 74 (approximately): `FILTER(?rank = FLOOR((?total - 1) / 2) || ?rank = CEILING((?total - 1) / 2))`
+    *   Wait, `ENCODE_FOR_URI` is usually associated with `BIND` or specific function usage in certain SPARQL implementations, but more commonly, it indicates a syntax error where the parser expects a URI or a literal but finds something else.
+    *   Let's re-examine the nested `SELECT` structure.
+    *   The previous query had nested `SELECT` statements inside the `OPTIONAL` block.
+    *   The inner `SELECT` on line 38: `SELECT ?substance ?val (COUNT(?val2) AS ?rank) WHERE { ... }`.
+    *   The inner `SELECT` on line 53: `SELECT ?substance ?val2 WHERE { ... }`.
+    *   Wait, I used nested `SELECT` inside `FILTER` logic and `OPTIONAL` blocks. Some SPARQL parsers struggle with deeply nested subqueries or specific function combinations.
+    *   Specifically, look at the `FILTER` line: `FILTER(?rank = FLOOR((?total - 1) / 2) || ?rank = CEILING((?total - 1) / 2))`. This is standard SPARQL 1.1.
+    *   Wait, look at the `SELECT` on line 31: `SELECT ?substance (AVG(?val) AS ?medianPercentRemoval) WHERE { ... }`.
+    *   Wait, look at the `FILTER` in the very first subquery: `FILTER(isNumeric(?val))`.
+    *   Is it possible the parser doesn't like the `OPTIONAL { { SELECT ... } }` pattern?
+
+    *   The error `expected ENCODE_FOR_URI` is quite specific. It often occurs when a reserved word is used as a variable name, or a function is used incorrectly, or a URI is malformed.
+    *   Looking at my query again:
+        `SELECT ?substance (AVG(?val) AS ?medianPercentRemoval)`
+        `WHERE { { SELECT ?substance ?val (COUNT(?val2) AS ?rank) WHERE { ... } } { SELECT ?substance (COUNT(?val3) AS ?total) WHERE { ... } } ... }`
+    *   Actually, there is a structural issue. In the `WHERE` clause of the `medianPercentRemoval` subquery, I have two separate `{ SELECT ... }` blocks. This is a join.
+    *   The error `expected ENCODE_FOR_URI` might be coming from the `FILTER` expression or the way the `SELECT` blocks are nested. Let's try a cleaner approach for calculating the median.
+
+    *   Instead of deeply nested subqueries, I'll use a few focused subqueries.
+    *   Step 1: Get the top 5 substances.
+    *   Step 2: For each substance, get all its full-scale GAC percent removal values.
+    *   Step 3: Calculate the median.
+
+    *How to calculate the median in SPARQL 1.1?*
+    Standard method:
+    1. List all values.
+    2. For each value, count how many are smaller than it.
+    3. Find values where the count is approximately (Total-1)/2.
+    4. Average those.
+
+    *   `?substance`: DSSTox IRI.
+    *   `?medianPercentRemoval`: median of `removal_value` for process "Granular Activated Carbon", scale "Full", and `removal_type` "Percent Removal".
+
+    Let's refine the top 5 substances logic:
+    ```sparql
+    SELECT ?substance
+    WHERE {
+      ?obs a coso:ContaminantObservation ;
+           coso:ofDSSToxSubstance ?substance ;
+           coso:hasResult ?res .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      ?obs coso:observedAtSamplePoint ?sp .
+      ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+    }
+    GROUP BY ?substance
+    ORDER BY DESC(COUNT(?obs))
+    LIMIT 5
+    ```
+    This looks correct based on the "Detected most often (B4)" definition.
+
+    Now the TDB part:
+    ```sparql
+    ?res ext:hasTargetSubstance ?substance ;
+         ext:hasScale "Full" ;
+         ext:hasTreatmentProcess ?proc ;
+         ext:hasRemovalResult ?rem .
+    ?proc rdfs:label "Granular Activated Carbon" .
+    ?rem ext:hasRemovalType "Percent Removal" ;
+          ext:hasRemovalValue ?val .
+    ```
+
+    Wait, the `expected ENCODE_FOR_URI` error. Could it be the use of `isNumeric`? `isNumeric` is not a standard SPARQL 1.1 function (it's `isNumeric` in some dialects, but the standard is `xsd:decimal` or `xsd:integer` checks or just checking if it's a number via `FILTER(isNumeric(?val))`). Actually, `isNumeric` is a common extension but not standard. I should use `FILTER(datatype(?val) = xsd:decimal || datatype(?val) = xsd:float || datatype(?val) = xsd:integer)`. Or simply `FILTER(isNumeric(?val))` if the environment supports it, but maybe that's the cause? No, `isNumeric` usually just results in an "Unknown function" error.
+
+    Actually, looking at the error `expected ENCODE_FOR_URI` again. This error often appears in certain parsers (like some versions of Jena or others) when they encounter a specific syntax they don't like.
+
+    Let's look at the query structure again:
+    `OPTIONAL { { SELECT ... } }`
+    Is it possible the parser doesn't like the double curly braces `{{ SELECT ... }}`?
+    In SPARQL, `{ SELECT ... }` is a subquery. Wrapping it in another `{ ... }` is redundant.
+
+    Let's rewrite the query to be simpler and more standard.
+
+    ```sparql
+    PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+    PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s3#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+    PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+      {
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          # Instead of isNumeric, check if it's not the strings "non-detect" or "non-quantified"
+          # as per the definition: "Detected: the result's coso:measurementValue is a number."
+          FILTER(isNumeric(?val))
+          ?obs coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+      }
+      OPTIONAL {
+        # We need a subquery to calculate the median for this specific ?substance
+        {
+          SELECT ?substance (AVG(?midVal) AS ?medianPercentRemoval)
+          WHERE {
+            {
+              # Find all values for the substance
+              SELECT ?substance ?val
+              WHERE {
+                ?res ext:hasTargetSubstance ?substance ;
+                     ext:hasScale "Full" ;
+                     ext:hasTreatmentProcess ?proc ;
+                     ext:hasRemovalResult ?rem .
+                ?proc rdfs:label "Granular Activated Carbon" .
+                ?rem ext:hasRemovalType "Percent Removal" ;
+                      ext:hasRemovalValue ?val .
+              }
+            }
+            # Now calculate rank for each ?val relative to ?substance
+            {
+              SELECT ?substance ?val (COUNT(?val2) AS ?rank)
+              WHERE {
+                ?res1 ext:hasTargetSubstance ?substance ;
+                     ext:hasScale "Full" ;
+                     ext:hasTreatmentProcess ?proc1 ;
+                     ext:hasRemovalResult ?rem1 .
+                ?proc1 rdfs:label "Granular Activated Carbon" .
+                ?rem1 ext:hasRemovalType "Percent Removal" ;
+                      ext:hasRemovalValue ?val .
+
+                ?res2 ext:hasTargetSubstance ?substance ;
+                     ext:hasScale "Full" ;
+                     ext:hasTreatmentProcess ?proc2 ;
+                     ext:hasRemovalResult ?rem2 .
+                ?proc2 rdfs:label "Granular Activated Carbon" .
+                ?rem2 ext:hasRemovalType "Percent Removal" ;
+                      ext:hasRemovalValue ?val2 .
+                FILTER(?val2 < ?val)
+              }
+              GROUP BY ?substance ?val
+            }
+            {
+              SELECT ?substance (COUNT(?val3) AS ?total)
+              WHERE {
+                ?res3 ext:hasTargetSubstance ?substance ;
+                     ext:hasScale "Full" ;
+                     ext:hasTreatmentProcess ?proc3 ;
+                     ext:hasRemovalResult ?rem3 .
+                ?proc3 rdfs:label "Granular Activated Carbon" .
+                ?rem3 ext:hasRemovalType "Percent Removal" ;
+                      ext:hasRemovalValue ?val3 .
+              }
+              GROUP BY ?substance
+            }
+            # Use a BIND to simplify the filter logic
+            BIND((?total - 1) / 2 AS ?midIndex)
+            FILTER(?rank = FLOOR(?midIndex) || ?rank = CEILING(?midIndex))
+            BIND(?val AS ?midVal)
+          }
+          GROUP BY ?substance
+        }
+      }
+    }
+    ```
+
+    Wait, the logic `?rank = FLOOR(?midIndex) || ?rank = CEILING(?midIndex)` is for 0-based indexing of the sorted list.
+    Example: 3 values. Total=3. midIndex = (3-1)/2 = 1.
+    Ranks (count of values smaller):
+    Value 1: rank 0
+    Value 2: rank 1
+    Value 3: rank 2
+    Filtered: rank 1. Correct.
+
+    Example: 4 values. Total=4. midIndex = (4-1)/2 = 1.5.
+    Ranks:
+    Value 1: rank 0
+    Value 2: rank 1
+    Value 3: rank 2
+    Value 4: rank 3
+    Filtered: rank 1 and rank 2. Correct.
+
+    However, there's a problem. I'm using `?substance` in the subqueries. Subqueries in SPARQL are evaluated *before* the outer query's variables are bound. So the `SELECT ?substance ...` inside the `OPTIONAL` will compute the median for *every* substance in the database first, then join it to the 5 substances found in the first block. This is correct and efficient enough.
+
+    Let's re-check the `ENCODE_FOR_URI` error.
+    Could it be `isNumeric`? Let's replace it with a safer alternative just in case.
+    Actually, the definition says: "the result's `coso:measurementValue` is a number. The other values are the strings 'non-detect' and 'non-quantified'".
+    So `FILTER(?val != "non-detect" && ?val != "non-quantified")` might be safer, or `FILTER(isNumeric(?val))` if we assume it's a standard helper. But `isNumeric` isn't in the SPARQL 1.1 spec.
+    Wait, `isNumeric` is actually not a SPARQL function. The correct way to check if something is a number in SPARQL is often `FILTER(datatype(?val) = xsd:decimal)` or similar. But `measurementValue` in the example `me_egad_data:d.egad.result... coso:measurementValue 11.4` is a literal.
+
+    Let's check the `TDB` logic again.
+    `?proc rdfs:label "Granular Activated Carbon" .`
+    `?rem ext:hasRemovalType "Percent Removal" .`
+    `?res ext:hasScale "Full" .`
+    This matches the prompt.
+
+    Is there any other possible cause for `ENCODE_FOR_URI`?
+    Maybe the `AVG(?midVal)`? No.
+    Maybe the nested `SELECT`s inside the `OPTIONAL`?
+    Let's try to structure the median calculation more cleanly.
+
+    Corrected Strategy:
+    1. Subquery A: Top 5 substances.
+    2. Subquery B: For all substances, find the full-scale GAC percent removals and their counts/ranks.
+    3. Join A and B and filter for the median values.
+
+    ```sparql
+    PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+    PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s3#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+    PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+      {
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+          ?obs coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+      }
+      OPTIONAL {
+        {
+          SELECT ?substance (AVG(?midVal) AS ?medianPercentRemoval)
+          WHERE {
+            {
+              # Subquery to find all values and their total count per substance
+              SELECT ?substance ?val (COUNT(?val2) AS ?rank)
+              WHERE {
+                ?res1 ext:hasTargetSubstance ?substance ;
+                     ext:hasScale "Full" ;
+                     ext:hasTreatmentProcess ?proc1 ;
+                     ext:hasRemovalResult ?rem1 .
+                ?proc1 rdfs:label "Granular Activated Carbon" .
+                ?rem1 ext:hasRemovalType "Percent Removal" ;
+                      ext:hasRemovalValue ?val .
+
+                # The trick to rank: count values smaller than current
+                # We need the same criteria for ?val2
+                {
+                  SELECT ?substance ?val2
+                  WHERE {
+                    ?res2 ext:hasTargetSubstance ?substance ;
+                         ext:hasScale "Full" ;
+                         ext:hasTreatmentProcess ?proc2 ;
+                         ext:hasRemovalResult ?rem2 .
+                    ?proc2 rdfs:label "Granular Activated Carbon" .
+                    ?rem2 ext:hasRemovalType "Percent Removal" ;
+                          ext:hasRemovalValue ?val2 .
+                  }
+                }
+                FILTER(?val2 < ?val)
+              }
+              GROUP BY ?substance ?val
+            }
+            {
+              # Total count per substance
+              SELECT ?substance (COUNT(?val3) AS ?total)
+              WHERE {
+                ?res3 ext:hasTargetSubstance ?substance ;
+                     ext:hasScale "Full" ;
+                     ext:hasTreatmentProcess ?proc3 ;
+                     ext:hasRemovalResult ?rem3 .
+                ?proc3 rdfs:label "Granular Activated Carbon" .
+                ?rem3 ext:hasRemovalType "Percent Removal" ;
+                      ext:hasRemovalValue ?val3 .
+              }
+              GROUP BY ?substance
+            }
+            BIND((?total - 1) / 2 AS ?midIndex)
+            FILTER(?rank = FLOOR(?midIndex) || ?rank = CEILING(?midIndex))
+            BIND(?val AS ?midVal)
+          }
+          GROUP BY ?substance
+        }
+      }
+    }
+    ```
+
+    Wait, looking at the inner `SELECT ?substance ?val (COUNT(?val2) AS ?rank)`.
+    The `?substance` and `?val` are in the `GROUP BY`.
+    The `?val2` is coming from a subquery.
+    Wait, the join between the main block and the subquery `SELECT ?substance ?val2` is on `?substance`. This is correct.
+
+    One more thing: `isNumeric`. If the parser doesn't like `isNumeric`, I'll use `FILTER(datatype(?val) = xsd:decimal || datatype(?val) = xsd:float || datatype(?val) = xsd:integer)`. But actually, let's use a simpler `FILTER` to be safe, since the prompt explicitly lists the non-numeric strings.
+    `FILTER(?val != "non-detect" && ?val != "non-quantified")`
+    No, let's use `FILTER(isNumeric(?val))` but if the error persists, that might be it. However, `ENCODE_FOR_URI` usually happens when a URI is missing its prefix or is malformed.
+
+    Let's re-examine: `error at 74:73: expected ENCODE_FOR_URI`.
+    Looking at the original query's line 74: `FILTER(?rank = FLOOR((?total - 1) / 2) || ?rank = CEILING((?total - 1) / 2))`
+    Is there any character there that could be misinterpreted?
+    Maybe the `||`? No.
+    Maybe the `FLOOR`? No.

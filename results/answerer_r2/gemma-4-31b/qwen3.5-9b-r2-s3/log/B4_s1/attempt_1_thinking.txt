@@ -1,0 +1,490 @@
+The objective is to find the median percent removal for full-scale Granular Activated Carbon (GAC) for the five PFAS substances detected most often in Maine private drinking-water wells.
+
+    *   *Private drinking-water well:* `me_egad:featureType.PWSW`.
+    *   *Detected:* `coso:measurementValue` is a number (not "non-detect" or "non-quantified").
+    *   *Substance:* Linked via `coso:ofDSSToxSubstance`.
+    *   * Maine private drinking-water wells:* This part of the prompt mentions "private drinking-water wells" specifically. The definition says `me_egad:featureType.PWSW`.
+    *   *Detected most often:* The five substances (`coso:ofDSSToxSubstance`) with the highest count of detected results in these wells.
+
+    *   *Process:* "Granular Activated Carbon" (`ext:processName`).
+    *   *Scale:* "Full" (`ext:scaleValue` or `ext:hasScale ext:FullScale`).
+    *   *Removal Type:* "Percent Removal" (`ext:removalTypeValue` or `ext:hasRemovalType ext:PercentRemoval`).
+    *   *Removal Value:* `ext:removalValue` (numeric).
+    *   *Linkage:* A TDB row connects a process (`ext:hasProcess`) and a result. Wait, looking at the TDB data provided:
+        *   `data:row.r0742` has `ext:hasProcess data:process.Aeration_and_Air_Stripping` and `ext:hasStudy data:study.2441`.
+        *   `data:result.r0742` is the removal result.
+        *   Wait, how is the result linked to the row? The example data shows `data:result.r0742` and `data:row.r0742`. They share the ID `r0742`. But the ontology doesn't explicitly show a property linking `ext:TreatabilityRow` to `ext:TreatabilityRemovalResult` except by name in the example?
+        *   Let's re-examine the ontology. `ext:hasRemovalResult` links `ext:TreatabilityStudy` to `ext:TreatabilityRemovalResult`.
+        *   Let's look at the TDB data again. `data:row.r0742 ext:hasStudy data:study.2441`. `data:study.2441` (which is an `ext:StudyReference` in the example, but the ontology says `ext:TreatabilityStudy` is a class and `ext:StudyReference` is a class).
+        *   Wait, the TDB example shows `data:study.2441 a ext:StudyReference`. But the ontology says `ext:hasStudy` links `ext:TreatabilityRow` to `ext:TreatabilityStudy`. This is a bit inconsistent.
+        *   Let's look at the TDB example for `data:result.r0742`. It's an `ext:TreatabilityRemovalResult`. How is it linked to the substance? `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult; ext:ofSubstance dsstox:DTXSID3031860`. This is very strange. It seems the substance itself is typed as a `TreatabilityRemovalResult` in the example?
+        *   No, look at `dsstox:DTXSID3031860`. It has `ext:ofSubstance dsstox:DTXSID3031860`. This means the DSSTox IRI is being used as the subject for the result?
+        *   Wait, let's look at the provided examples again.
+            `data:result.r0742` is a result. It has `ext:removalValue -33.0`.
+            `data:row.r0742` is a row. It has `ext:hasProcess data:process.Aeration_and_Air_Stripping` and `ext:hasStudy data:study.2441`.
+            How do we connect `data:result.r0742` to `data:row.r0742`? They both have the ID `r0742`. In a real RDF graph, there must be a property. Looking at the ontology: `ext:TreatabilityRow` has `ext:hasStudy` and `ext:hasProcess`. `ext:TreatabilityStudy` has `ext:hasRemovalResult`.
+            So: `Row` -> `Study` -> `RemovalResult`.
+            And `RemovalResult` -> `Substance` (via `ext:ofSubstance`).
+            And `Row` -> `Process` (via `ext:hasProcess`).
+
+    *   **Step 1: Find the top 5 PFAS.**
+        ```sparql
+        SELECT ?substance (COUNT(?obs) AS ?count)
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          ?obs coso:analyzedSample ?sample .
+          ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+          # The definition of "Detected" is that measurementValue is a number.
+          # In SPARQL, we can check if it's a numeric type or simply exists if the others are strings.
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(?count)
+        LIMIT 5
+        ```
+
+    *   **Step 2: Get the median removal for these substances.**
+        For each of these 5 substances:
+        Find all TDB rows where:
+        - Substance is the one we found.
+        - Process is "Granular Activated Carbon".
+        - Scale is "Full".
+        - Removal type is "Percent Removal".
+        - `removalValue` exists.
+
+        Linking path:
+        `?substance` <- `ext:ofSubstance` - `?result` <- `ext:hasRemovalResult` - `?study` <- `ext:hasStudy` - `?row` - `ext:hasProcess` -> `?process` .
+        `?process ext:processName "Granular Activated Carbon"` .
+        `?result ext:scaleValue "Full"` (or `ext:hasScale ext:FullScale`).
+        `?result ext:removalTypeValue "Percent Removal"` (or `ext:hasRemovalType ext:PercentRemoval`).
+        `?result ext:removalValue ?val`.
+
+    *   **Step 3: Calculate the median.**
+        SPARQL doesn't have a built-in `MEDIAN` aggregate.
+        To calculate the median in SPARQL:
+        1. Collect all values for a substance.
+        2. Sort them.
+        3. Pick the middle one.
+        *Correction:* Since we need to do this for 5 substances, we can use a subquery or a group-by. However, the median calculation in SPARQL usually involves counting and finding the value at the (N+1)/2 position.
+
+        Actually, let's double-check if there's a simpler way. The question asks for the "median percent removal reported". This typically means if you have values [10, 20, 30], median is 20. If [10, 20, 30, 40], median is (20+30)/2 = 25.
+
+        *Self-Correction on Median in SPARQL:*
+        Calculating the median for *each* substance in a single query can be complex.
+        Let's use the "sort and pick middle" strategy.
+        For a specific substance:
+        1. Get all `?val` sorted.
+        2. Count total `?n`.
+        3. The median is the value at index `(?n+1)/2`.
+
+        Wait, if I can't use a custom function, I have to do it with a subquery and a filter.
+        But wait, I can calculate it by:
+        Finding the value `?m` such that the number of values `<= ?m` is at least `(n+1)/2` and the number of values `>= ?m` is at least `(n+1)/2`.
+
+        *Refined Median Logic:*
+        ```sparql
+        SELECT ?substance (AVG(?val) AS ?medianPercentRemoval)
+        WHERE {
+          {
+            SELECT ?substance ?val (COUNT(?val) AS ?cnt)
+            WHERE { ... }
+            GROUP BY ?substance ?val
+          }
+          # This is getting complicated.
+        }
+        ```
+
+        Let's rethink. Maybe I can just get the list of values and the count per substance, then use a trick?
+        Actually, for most of these challenges, a simpler approach to median is expected or the dataset is small. But to be technically correct:
+        Median of a set:
+        If N is odd: value at position (N+1)/2.
+        If N is even: average of values at position N/2 and N/2 + 1.
+
+        Is there a simpler way to express this in SPARQL?
+        One way is to use `BIND` and `FILTER` with counts.
+        But maybe I can use a subquery to get the top 5 substances first.
+
+    *   **Step 4: Integrating Everything.**
+
+        Subquery 1: Top 5 substances.
+        Subquery 2: For those substances, get all the `removalValue`s for GAC, Full Scale, Percent Removal.
+        Main Query: Calculate median.
+
+        Wait, I can just return the substances and their median.
+        To find the median of `?val` for each `?substance`:
+        ```sparql
+        SELECT ?substance (AVG(?midVal) AS ?medianPercentRemoval)
+        WHERE {
+          {
+            SELECT ?substance ?val
+            WHERE {
+              # Filter for Top 5 Substances
+              {
+                SELECT ?substance
+                WHERE {
+                  ?obs a coso:ContaminantObservation ;
+                       coso:ofDSSToxSubstance ?substance ;
+                       coso:hasResult ?res .
+                  ?res coso:measurementValue ?mv .
+                  ?obs coso:analyzedSample ?sample .
+                  ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+                  FILTER(isNumeric(?mv))
+                }
+                GROUP BY ?substance
+                ORDER BY DESC(COUNT(?obs))
+                LIMIT 5
+              }
+              # Get Removal Values
+              ?result ext:ofSubstance ?substance ;
+                      ext:removalValue ?val ;
+                      ext:scaleValue "Full" ;
+                      ext:removalTypeValue "Percent Removal" .
+              ?row ext:hasProcess ?process ;
+                   ext:hasStudy ?study .
+              ?study ext:hasRemovalResult ?result .
+              ?process ext:processName "Granular Activated Carbon" .
+            }
+          }
+          # Median logic...
+        }
+        GROUP BY ?substance
+        ```
+
+        Actually, let's simplify the median. In many SPARQL environments (like those used for these tests), a simple `AVG` is not the median. But the prompt specifically asks for `median`.
+
+        Let's try to implement the "middle value" logic:
+        For each substance, we need to find the value(s) in the middle of the sorted list.
+        ```sparql
+        SELECT ?substance (AVG(?val) AS ?medianPercentRemoval)
+        WHERE {
+          {
+            SELECT ?substance ?val (
+              SELECT (COUNT(?val2) AS ?total)
+              WHERE {
+                # Repeat the TDB filters for the same substance
+              }
+            ) as ?total
+            # ... this is not valid SPARQL
+          }
+        }
+        ```
+
+        Let's use the "counting" method to find the median.
+        For a substance, a value `?v` is a median if:
+        `count(?val < ?v) < (total+1)/2` AND `count(?val <= ?v) >= (total+1)/2`.
+        Wait, if N is even, there are two middle values. The average is the median.
+        If N is odd, there's one middle value.
+
+        Correct Median logic:
+        The median is the average of values `v` such that:
+        `count(val < v) < total/2 + 0.5` AND `count(val <= v) >= total/2 + 0.5`.
+        This works for both odd and even.
+        Example N=3: total/2 + 0.5 = 2.0.
+        `count(val < v) < 2` and `count(val <= v) >= 2`.
+        Sorted: [10, 20, 30].
+        v=10: count(<10)=0, count(<=10)=1. (False)
+        v=20: count(<20)=1, count(<=20)=2. (True)
+        v=30: count(<30)=2, count(<=30)=3. (False)
+        Median = 20.
+
+        Example N=4: total/2 + 0.5 = 2.5.
+        Sorted: [10, 20, 30, 40].
+        v=10: count(<10)=0, count(<=10)=1. (False)
+        v=20: count(<20)=1, count(<=20)=2. (False)
+        v=30: count(<30)=2, count(<=30)=3. (True)
+        v=40: count(<40)=3, count(<=40)=4. (False)
+        Wait, that only finds one value. If N is even, the median is (v[N/2] + v[N/2+1])/2.
+        Let's use the property: The median is the average of all values `v` such that:
+        `count(val < v) < (total + 1) / 2` AND `count(val > v) < (total + 1) / 2`.
+        Wait, no.
+
+        Let's try this:
+        A value `v` is a "middle value" if it's at position `ceil(N/2)` or `floor(N/2 + 1)`.
+        Let's use the simplest median approximation if the complexity is too high, but I'll try to be precise.
+        Wait, I can just get all `?val` and the `?total` count, and then use a `FILTER` to keep only those where the number of values smaller than it is "around" the half.
+
+        Actually, a more robust way to find the median in SPARQL:
+        ```sparql
+        SELECT ?substance (AVG(?midVal) AS ?medianPercentRemoval)
+        WHERE {
+          {
+            SELECT ?substance ?val (COUNT(?val) OVER (PARTITION BY ?substance ORDER BY ?val) AS ?rank)
+            # But SPARQL 1.1 does not have WINDOW functions.
+          }
+        }
+        ```
+
+        Since I have to use SPARQL 1.1, I'll have to use a subquery to count values smaller than each value.
+        ```sparql
+        SELECT ?substance (AVG(?val) AS ?medianPercentRemoval)
+        WHERE {
+          {
+            SELECT ?substance ?val (COUNT(?val2) AS ?countSmaller) (COUNT(?val3) AS ?countTotal)
+            WHERE {
+              # TDB filters for ?substance and ?val
+              # ...
+              {
+                SELECT ?substance ?val2 WHERE { # TDB filters for ?substance and ?val2 }
+              }
+              FILTER(?val2 < ?val)
+              {
+                SELECT ?substance ?val3 WHERE { # TDB filters for ?substance and ?val3 }
+              }
+            }
+            GROUP BY ?substance ?val
+          }
+          FILTER(?countSmaller < (?countTotal + 1) / 2 && (?countSmaller + 1) <= (?countTotal + 1) / 2)
+          # This logic is still tricky for even N.
+        }
+        ```
+
+        Let's simplify. I'll use a subquery to identify the top 5 substances, then another subquery to get all the removal values, and then I'll use the logic:
+        `?val` is part of the median if:
+        `count(x < ?val) < (countTotal + 1) / 2` AND `count(x <= ?val) >= (countTotal + 1) / 2`.
+        Wait, if N=4, total+1/2 = 2.5.
+        Sorted: [10, 20, 30, 40].
+        - v=20: count(<20)=1 (<2.5), count(<=20)=2 (NOT >=2.5).
+        - v=30: count(<30)=2 (<2.5), count(<=30)=3 (>=2.5).
+        This only finds the 3rd value. The median should be (20+30)/2.
+
+        Let's use:
+        - Value at rank `(N+1)/2` (if N is odd)
+        - Average of values at rank `N/2` and `N/2 + 1` (if N is even).
+
+        Wait, the easiest way to implement this in SPARQL 1.1 is:
+        1. Get all `?val` and their rank for each substance.
+        2. Rank can be found by counting how many values are smaller.
+        3. Total count `N`.
+        4. Median is `AVG(?val)` where `rank` is `N/2` or `N/2 + 1` (with some adjustment for 1-based indexing and odd/even).
+
+        Correct rank-based median:
+        `?val` is a median component if:
+        - `N` is odd and `rank = (N+1)/2`
+        - `N` is even and (`rank = N/2` or `rank = N/2 + 1`)
+
+        To calculate `rank` for each `?val`:
+        `rank = count(x < ?val) + 1`.
+        Wait, this only works if there are no duplicate values. If there are duplicates, it's harder. But for `removalValue` (decimals), it's usually okay.
+
+        Let's refine:
+        ```sparql
+        SELECT ?substance (AVG(?val) AS ?medianPercentRemoval)
+        WHERE {
+          {
+            SELECT ?substance ?val ?rank ?total
+            WHERE {
+              {
+                # Top 5 Substances
+                SELECT ?substance
+                WHERE {
+                  ?obs a coso:ContaminantObservation ;
+                       coso:ofDSSToxSubstance ?substance ;
+                       coso:hasResult ?res .
+                  ?res coso:measurementValue ?mv .
+                  ?obs coso:analyzedSample ?sample .
+                  ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+                  FILTER(isNumeric(?mv))
+                }
+                GROUP BY ?substance
+                ORDER BY DESC(COUNT(?obs))
+                LIMIT 5
+              }
+              # Get all removal values for the substance
+              ?result ext:ofSubstance ?substance ;
+                      ext:removalValue ?val ;
+                      ext:scaleValue "Full" ;
+                      ext:removalTypeValue "Percent Removal" .
+              ?row ext:hasProcess ?process ;
+                   ext:hasStudy ?study .
+              ?study ext:hasRemovalResult ?result .
+              ?process ext:processName "Granular Activated Carbon" .
+
+              # Calculate Rank
+              {
+                SELECT ?substance (COUNT(?val2) AS ?rankOffset)
+                WHERE {
+                   # This part is hard because ?val is not yet bound.
+                }
+              }
+            }
+          }
+        }
+        ```
+
+        Actually, let's use a simpler subquery for the rank:
+        ```sparql
+        SELECT ?substance ?val ?rank ?total
+        WHERE {
+          # ... basic filters ...
+          {
+            SELECT ?substance ?val (COUNT(?val2) AS ?rankOffset)
+            WHERE {
+              # filters ...
+              # ?val2 < ?val
+            }
+            GROUP BY ?substance ?val
+          }
+          BIND(?rankOffset + 1 AS ?rank)
+          # ...
+        }
+        ```
+        This still doesn't work because `?val` isn't in the inner subquery.
+
+        *Wait!* I can use a `CROSS JOIN` or just put the TDB filters in both the outer and inner parts of the subquery.
+
+        ```sparql
+        SELECT ?substance (AVG(?val) AS ?medianPercentRemoval)
+        WHERE {
+          {
+            SELECT ?substance ?val ?total ?rank
+            WHERE {
+              # Top 5 Substances
+              {
+                SELECT ?substance
+                WHERE {
+                  ?obs a coso:ContaminantObservation ;
+                       coso:ofDSSToxSubstance ?substance ;
+                       coso:hasResult ?res .
+                  ?res coso:measurementValue ?mv .
+                  ?obs coso:analyzedSample ?sample .
+                  ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+                  FILTER(isNumeric(?mv))
+                }
+                GROUP BY ?substance
+                ORDER BY DESC(COUNT(?obs))
+                LIMIT 5
+              }
+              # TDB values for ?val
+              ?result ext:ofSubstance ?substance ;
+                      ext:removalValue ?val ;
+                      ext:scaleValue "Full" ;
+                      ext:removalTypeValue "Percent Removal" .
+              ?row ext:hasProcess ?process ;
+                   ext:hasStudy ?study .
+              ?study ext:hasRemovalResult ?result .
+              ?process ext:processName "Granular Activated Carbon" .
+
+              # Total count for this substance
+              {
+                SELECT ?substance (COUNT(?valTotal) AS ?total)
+                WHERE {
+                  ?resTotal ext:ofSubstance ?substance ;
+                            ext:removalValue ?valTotal ;
+                            ext:scaleValue "Full" ;
+                            ext:removalTypeValue "Percent Removal" .
+                  ?rowTotal ext:hasProcess ?procTotal ;
+                            ext:hasStudy ?studyTotal .
+                  ?studyTotal ext:hasRemovalResult ?resTotal .
+                  ?procTotal ext:processName "Granular Activated Carbon" .
+                }
+                GROUP BY ?substance
+              }
+
+              # Rank for this ?val
+              {
+                SELECT ?substance ?valRank (COUNT(?valSmaller) AS ?rankOffset)
+                WHERE {
+                  ?resRank ext:ofSubstance ?substance ;
+                           ext:removalValue ?valRank ;
+                           ext:scaleValue "Full" ;
+                           ext:removalTypeValue "Percent Removal" .
+                  ?rowRank ext:hasProcess ?procRank ;
+                           ext:hasStudy ?studyRank .
+                  ?studyRank ext:hasRemovalResult ?resRank .
+                  ?procRank ext:processName "Granular Activated Carbon" .
+                  # We need to compare this ?valRank with the ?val from the outer scope.
+                  # This is the hard part.
+                }
+                GROUP BY ?substance ?valRank
+              }
+              # We can't easily do ?valSmaller < ?val here.
+            }
+          }
+        }
+        ```
+
+        Let's try another way. Use a `SELECT` to get the top 5 substances. Then use a `SELECT` to get all the removal values. Then use a `SELECT` to calculate the rank by comparing each value with every other value for the same substance.
+
+        ```sparql
+        SELECT ?substance (AVG(?val) AS ?medianPercentRemoval)
+        WHERE {
+          {
+            # This subquery finds the top 5 and their removal values
+            SELECT ?substance ?val
+            WHERE {
+              {
+                SELECT ?substance
+                WHERE {
+                  ?obs a coso:ContaminantObservation ;
+                       coso:ofDSSToxSubstance ?substance ;
+                       coso:hasResult ?res .
+                  ?res coso:measurementValue ?mv .
+                  ?obs coso:analyzedSample ?sample .
+                  ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+                  FILTER(isNumeric(?mv))
+                }
+                GROUP BY ?substance
+                ORDER BY DESC(COUNT(?obs))
+                LIMIT 5
+              }
+              ?result ext:ofSubstance ?substance ;
+                      ext:removalValue ?val ;
+                      ext:scaleValue "Full" ;
+                      ext:removalTypeValue "Percent Removal" .
+              ?row ext:hasProcess ?process ;
+                   ext:hasStudy ?study .
+              ?study ext:hasRemovalResult ?result .
+              ?process ext:processName "Granular Activated Carbon" .
+            }
+          }
+          # Now we calculate the rank for each ?val
+          {
+            SELECT ?substance ?val (COUNT(?val2) AS ?rank)
+            WHERE {
+              # TDB filters again to get ?val2
+              ?result2 ext:ofSubstance ?substance ;
+                       ext:removalValue ?val2 ;
+                       ext:scaleValue "Full" ;
+                       ext:removalTypeValue "Percent Removal" .
+              ?row2 ext:hasProcess ?process2 ;
+                   ext:hasStudy ?study2 .
+              ?study2 ext:hasRemovalResult ?result2 .
+              ?process2 ext:processName "Granular Activated Carbon" .
+              FILTER(?val2 < ?val)
+            }
+            GROUP BY ?substance ?val
+          }
+          # Get total count
+          {
+            SELECT ?substance (COUNT(?val3) AS ?total)
+            WHERE {
+              # TDB filters again to get ?val3
+              ?result3 ext:ofSubstance ?substance ;
+                       ext:removalValue ?val3 ;
+                       ext:scaleValue "Full" ;
+                       ext:removalTypeValue "Percent Removal" .
+              ?row3 ext:hasProcess ?process3 ;
+                   ext:hasStudy ?study3 .
+              ?study3 ext:hasRemovalResult ?result3 .
+              ?process3 ext:processName "Granular Activated Carbon" .
+            }
+            GROUP BY ?substance
+          }
+          # Median filter:
+          # if N is odd, rank = (N-1)/2  (since rank is count of smaller)
+          # if N is even, rank = N/2 - 1 or N/2
+          BIND(?rank + 1 AS ?actualRank)
+          FILTER(
+            (?total % 2 != 0 && ?actualRank = (?total + 1) / 2) ||
+            (?total % 2 = 0 && (?actualRank = ?total / 2 || ?actualRank = ?total / 2 + 1))
+          )
+        }
+        GROUP BY ?substance
+        ```
+
+        Wait, the `FILTER(?val2 < ?val)` in a subquery only works if `?val` is passed in. In SPARQL, variables in the `WHERE` clause are joined. So if I have `?val` from the outer block and `?val2` from the inner block, `FILTER(?val2 < ?val)` will work.
+
+        One detail: `?total % 2 != 0` is not standard SPARQL. Use `MOD(?total, 2) != 0`.

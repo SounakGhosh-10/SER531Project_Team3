@@ -1,0 +1,564 @@
+*   Question: For the private drinking-water well with the most distinct PFAS detected, which treatment processes have a full-scale study reporting at least 90% removal for each of those PFAS?
+
+    *   **Step 1: Identify the private drinking-water well(s) with the most distinct PFAS detected.**
+        *   Private drinking-water well: `coso:SamplePoint` (or similar) whose feature type is `me_egad:featureType.PWSW`.
+        *   Detected PFAS: An observation (`coso:ContaminantObservation`) linked to the sample point, with a `coso:measurementValue` that is a number (not "non-detect" or "non-quantified").
+        *   Distinct PFAS: `coso:ofDSSToxSubstance` substance linked to that observation.
+        *   Requirement: Find the well(s) with the maximum count of distinct detected substances.
+
+    *   **Step 2: Get the list of PFAS detected at that well(s).**
+        *   For the well(s) identified in Step 1, list all the `dsstox:ChemicalEntity` substances linked via `coso:ofDSSToxSubstance` from the detected observations.
+
+    *   **Step 3: Find treatment processes for these PFAS.**
+        *   For each PFAS detected at the target well(s), look in the TDB data.
+        *   TDB data link: `ext:TreatabilityRemovalResult` has `ext:ofSubstance` pointing to the `dsstox:ChemicalEntity`.
+        *   Criteria for removal result:
+            *   Full-scale: `ext:hasScale ext:FullScale` or `ext:scaleValue "Full"`.
+            *   At least 90% removal: `ext:removalValue >= 90` AND `ext:hasRemovalType ext:PercentRemoval` (or `ext:removalTypeValue "Percent Removal"`).
+            *   Additionally, "A `>` in `removal_qualifier` means the true value is higher than `removal_value`." (Actually, if the `removalValue` is already $\ge 90$, the qualifier doesn't matter; if it's $< 90$ and qualifier is `>`, we might consider it, but the definition says "at least 90% removal: `removal_value` is 90 or more and `removal_type` is "Percent Removal". A `>` in `removal_qualifier` means the true value is higher than `removal_value`." This phrasing is slightly ambiguous. Usually, "at least 90%" means $\ge 90$. If the value is 89 and qualifier is `>`, it's not strictly $\ge 90$. Let's stick to `ext:removalValue >= 90`).
+        *   The process is linked via `ext:TreatabilityRow`: `ext:TreatabilityRow` -> `ext:hasProcess` -> `ext:TreatmentProcess`.
+        *   Crucially, the question asks for processes that have this result *for each* of the PFAS detected at the well.
+
+    *   *Finding the well with the most PFAS:*
+        ```sparql
+        SELECT ?well (COUNT(DISTINCT ?substance) AS ?pfasCount)
+        WHERE {
+            ?well coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs coso:observedAtSamplePoint ?well ;
+                 coso:ofDSSToxSubstance ?substance ;
+                 coso:measurementValue ?val .
+            FILTER(isNumeric(?val))
+        }
+        GROUP BY ?well
+        ORDER BY DESC(?pfasCount)
+        LIMIT 1
+        ```
+        *Wait, "If several wells tie, the answer covers each of them."* So I need to handle ties.
+
+    *   *Getting the substances for those wells:*
+        ```sparql
+        SELECT ?well ?substance
+        WHERE {
+            {
+                SELECT ?well (COUNT(DISTINCT ?substance) AS ?pfasCount)
+                WHERE {
+                    ?well coso:ofFeatureType me_egad:featureType.PWSW .
+                    ?obs coso:observedAtSamplePoint ?well ;
+                         coso:ofDSSToxSubstance ?substance ;
+                         coso:measurementValue ?val .
+                    FILTER(isNumeric(?val))
+                }
+                GROUP BY ?well
+            }
+            # Find the max count
+            # ... (This is a bit tricky in a single SPARQL query)
+        }
+        ```
+
+    *   *Alternative approach to find the max:*
+        Use a subquery to find the maximum count first, or just find the well(s) that match the max.
+
+    *   *Identifying Processes for a set of Substances:*
+        For a specific well, we have a set of substances $\{S_1, S_2, \dots, S_n\}$.
+        We want process $P$ such that for every $S_i$, there exists a TDB row $R$ where:
+        - $R$ is linked to $P$ (`ext:hasProcess`).
+        - $R$ is linked to a removal result $Res$ (`ext:hasRemovalResult` is not explicitly in the provided TDB data triples, let's check the ontology).
+        Wait, looking at the TDB rows in `tdb_data.ttl`:
+        `data:row.r0742 ext:hasProcess data:process.Aeration_and_Air_Stripping`.
+        Where is the removal result?
+        The TDB data provided shows:
+        `data:result.r0742 a ext:TreatabilityRemovalResult`.
+        `data:row.r0742 a ext:TreatabilityRow`.
+        They share the same ID `r0742`. But how are they linked in the graph?
+        Looking at `extension.ttl`: `ext:TreatabilityRow` has `ext:hasStudy` and `ext:hasProcess`.
+        Looking at `tdb_data.ttl` again... wait.
+        `data:result.r0742` is the result.
+        `data:row.r0742` is the row.
+        There is no explicit triple linking `data:row.r0742` to `data:result.r0742` in the example provided.
+        *Self-correction:* Let me look closer at the `tdb_data.ttl` examples.
+        TDB row 1:
+        `data:result.r0742 a ext:TreatabilityRemovalResult`
+        `data:row.r0742 a ext:TreatabilityRow`
+        `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult`
+        Wait, look at the bottom:
+        `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult ; ... ext:ofSubstance dsstox:DTXSID3031860, dsstox:DTXSID40892481 .`
+        This is very strange. `dsstox:DTXSID3031860` (the substance) is also typed as `ext:TreatabilityRemovalResult`.
+        Let me re-read the `extension.ttl` and the data provided.
+
+        `ext:TreatabilityRow` has `ext:hasProcess` and `ext:hasStudy`.
+        `ext:TreatabilityRemovalResult` has `ext:ofSubstance`, `ext:hasScale`, `ext:hasRemovalType`, `ext:removalValue`, etc.
+        How is a `TreatabilityRow` linked to a `TreatabilityRemovalResult`?
+        The provided `tdb_data.ttl` doesn't show the link between `data:row.r0742` and `data:result.r0742`.
+        Wait, I missed something. Let me look at the `extension.ttl` again.
+        `ext:hasRemovalResult` connects `ext:TreatabilityStudy` to `ext:TreatabilityRemovalResult`.
+        `ext:hasStudy` connects `ext:TreatabilityRow` to `ext:TreatabilityStudy`.
+        So the path is: `TreatabilityRow` $\xrightarrow{ext:hasStudy}$ `TreatabilityStudy` $\xrightarrow{ext:hasRemovalResult}$ `TreatabilityRemovalResult`.
+
+        Let's verify this in the example data:
+        Row 1:
+        `data:row.r0742 ext:hasStudy data:study.2441`
+        `data:study.2441 a ext:StudyReference` (Wait, `data:study.2441` is a `StudyReference`, not a `TreatabilityStudy`).
+        Wait, let me look at `extension.ttl` again.
+        `ext:TreatabilityStudy` is a class. `ext:StudyReference` is a class.
+        `ext:hasReference` links `TreatabilityStudy` to `StudyReference`.
+        `ext:hasStudy` links `TreatabilityRow` to `TreatabilityStudy`.
+        Looking at the `tdb_data.ttl` for Row 1:
+        `data:row.r0742 ext:hasStudy data:study.2441`.
+        But `data:study.2441` is an `ext:StudyReference`.
+        This means the data in `tdb_data.ttl` might be simplified or inconsistent with the ontology.
+        Let me re-examine the `tdb_data.ttl` blocks.
+        Row 1:
+        `data:result.r0742 a ext:TreatabilityRemovalResult`
+        `data:row.r0742 a ext:TreatabilityRow`
+        `data:row.r0742 ext:hasStudy data:study.2441`
+        `data:study.2441 a ext:StudyReference`
+        Wait! Is it possible that `data:result.r0742` and `data:row.r0742` are linked some other way?
+        Actually, look at the names: `result.r0742` and `row.r0742`. They both refer to the same TDB row `r0742`.
+        If the data is loaded such that the result and row are distinct nodes but share an ID, how do I link them?
+        Wait, look at the TDB Row 1 substances:
+        `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult ; ... ext:ofSubstance dsstox:DTXSID3031860 ...`
+        This is even more confusing. The substance itself is the `TreatabilityRemovalResult`?
+
+        Let's reconsider. Maybe I should look at the provided `extension.ttl` properties.
+        `ext:ofSubstance` is a property of `ext:TreatabilityRemovalResult`.
+        In Row 1: `dsstox:DTXSID3031860` has `ext:ofSubstance dsstox:DTXSID3031860`.
+        And `data:result.r0742` is also a `TreatabilityRemovalResult`.
+        But `data:result.r0742` does *not* have an `ext:ofSubstance` property in the example.
+        The substance `dsstox:DTXSID3031860` *does* have the `ext:ofSubstance` property.
+
+        This is very confusing. Let me try to find a more logical way the data might be structured based on common RDF patterns for TDB.
+        Usually, one TDB row = one result for one substance and one process.
+        So: `Row` $\rightarrow$ `Process` and `Row` $\rightarrow$ `Substance` and `Row` $\rightarrow$ `RemovalValue`.
+        Let's check the provided `tdb_data.ttl` again.
+        `data:result.r0742` has `ext:removalValue -33.0`, `ext:hasScale ext:FullScale`, etc.
+        `data:row.r0742` has `ext:hasProcess data:process.Aeration_and_Air_Stripping`.
+        The only link between `data:result.r0742` and `data:row.r0742` is the string "r0742".
+        Wait, is there any other link?
+        Let's look at the `extension.ttl` again.
+        `ext:TreatabilityRow` is a class. `ext:TreatabilityRemovalResult` is a class.
+        Wait! `ext:TreatabilityRemovalResult` is a subClassOf `sosa:Result`.
+        Could it be that the `TreatabilityRow` *is* the `TreatabilityRemovalResult`?
+        No, in the example they are distinct: `data:result.r0742` and `data:row.r0742`.
+        Wait, look at the TDB row 1 substance again:
+        `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult ; rdfs:label "PFDA" ; ext:compoundName "PFDA"^^xsd:string ; ext:ofSubstance dsstox:DTXSID3031860, dsstox:DTXSID40892481 .`
+        And Row 2:
+        `dsstox:DTXSID4059916 a ext:TreatabilityRemovalResult ; ... ext:ofSubstance dsstox:DTXSID4059916, dsstox:DTXSID80892480 .`
+        And Row 3:
+        `data:substance.PFPrS a ext:TreatabilityRemovalResult ; ... ext:ofSubstance data:substance.PFPrS .`
+
+        This implies that for each TDB row, there is a `TreatabilityRemovalResult` that represents the *compound* in that row, and another `TreatabilityRemovalResult` (e.g., `data:result.r0742`) that represents the *measurement* in that row.
+        But how are they linked?
+        Let me search the `extension.ttl` for any property that could link them.
+        There is no property linking `TreatabilityRow` to `TreatabilityRemovalResult` other than `TreatabilityStudy` $\xrightarrow{ext:hasRemovalResult}$ `TreatabilityRemovalResult`.
+        Wait, `ext:hasStudy` links `TreatabilityRow` to `TreatabilityStudy`.
+        So: `TreatabilityRow` $\xrightarrow{ext:hasStudy}$ `TreatabilityStudy` $\xrightarrow{ext:hasRemovalResult}$ `TreatabilityRemovalResult`.
+        Let's check this path in Row 1:
+        `data:row.r0742` $\xrightarrow{ext:hasStudy}$ `data:study.2441`.
+        Does `data:study.2441` $\xrightarrow{ext:hasRemovalResult}$ `data:result.r0742`?
+        The example `tdb_data.ttl` doesn't show it, but the ontology says it exists.
+        Then how does `data:result.r0742` link to the substance?
+        The ontology says `ext:ofSubstance` is a property of `ext:TreatabilityRemovalResult`.
+        But in the example, `data:result.r0742` does *not* have `ext:ofSubstance`.
+        Instead, the substance `dsstox:DTXSID3031860` is *itself* a `TreatabilityRemovalResult` and has `ext:ofSubstance`.
+        This is extremely weird. Let me rethink.
+
+        Could the substance itself be the link?
+        In Row 1, `dsstox:DTXSID3031860` is the substance.
+        In Row 1, `data:result.r0742` is the result.
+        If the data is loaded from a CSV, maybe the `TreatabilityRow` is the central node?
+        Let's look at the `extension.ttl` again.
+        `ext:TreatabilityRow` is a class.
+        Wait, the `extension.ttl` says:
+        `ext:ofSubstance` domain is `ext:TreatabilityRemovalResult`.
+        `ext:hasProcess` domain is `ext:TreatabilityRow`.
+        `ext:hasRemovalResult` range is `ext:TreatabilityRemovalResult`.
+        `ext:hasStudy` range is `ext:TreatabilityStudy`.
+        If `data:row.r0742` is the row, `data:result.r0742` is the result, and `data:study.2441` is the study.
+        Then the link is `row` $\rightarrow$ `study` $\rightarrow$ `result`.
+        But a study has *many* results. How do we know which result belongs to which row?
+        This is only possible if the `TreatabilityRow` is the same as the `TreatabilityRemovalResult`.
+        Wait, let's look at the labels:
+        `data:result.r0742 rdfs:label "Removal result for PFDA"`
+        `data:row.r0742 rdfs:label "Row r0742"`
+        They are different.
+
+        Let me try a different hypothesis. What if the provided `tdb_data.ttl` is just *showing* the triples and not all of them?
+        "These are all the triples the graph holds for three of the TDB rows."
+        If that's true, then the link must be there. But where?
+        Let's look at the substance again:
+        `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult ; ... ext:ofSubstance dsstox:DTXSID3031860 ...`
+        Is it possible that `data:result.r0742` is linked to `dsstox:DTXSID3031860`?
+        The only way `data:result.r0742` (the measurement) and `dsstox:DTXSID3031860` (the substance) are linked is if they are both `ext:TreatabilityRemovalResult`s and are linked to the same `ext:TreatabilityStudy`.
+        But that still doesn't link them to the *process* in `data:row.r0742`.
+
+        Let's look at the `extension.ttl` one more time.
+        `ext:hasProcess` - domain `ext:TreatabilityRow`, range `ext:TreatmentProcess`.
+        `ext:ofSubstance` - domain `ext:TreatabilityRemovalResult`, range `dsstox:ChemicalEntity`.
+        `ext:removalValue` - domain `ext:TreatabilityRemovalResult`.
+        If we want to link a process to a substance's removal value, we need a link between `ext:TreatabilityRow` and `ext:TreatabilityRemovalResult`.
+        Wait! Look at the TDB rows example again.
+        Row 1: `data:result.r0742` and `data:row.r0742`.
+        Row 2: `data:result.r0001` and `data:row.r0001`.
+        Row 3: `data:result.r1647` and `data:row.r1647`.
+        They have the same ID!
+        In many RDF mappings of tabular data, the "row" and the "result" are the same thing.
+        But here they are distinct nodes. Is it possible the `TreatabilityRow` and `TreatabilityRemovalResult` are linked by `owl:sameAs`?
+        No, the instructions say "owl:sameAs self-links ... are kept here as served, except owl:sameAs self-links".
+        Wait, "except owl:sameAs self-links" - that's for SAWGraph.
+
+        Let me try the most plausible SPARQL path, even if the example data is slightly confusing.
+        The most logical structure for a TDB row is:
+        `?row a ext:TreatabilityRow ; ext:hasProcess ?process ; ext:ofSubstance ?substance ; ext:removalValue ?val ; ext:hasScale ?scale ; ext:hasRemovalType ?type .`
+        But in the example, `ext:ofSubstance`, `ext:removalValue`, `ext:hasScale`, and `ext:hasRemovalType` are on `data:result.r0742`, while `ext:hasProcess` is on `data:row.r0742`.
+        What if `data:row.r0742` and `data:result.r0742` are actually the same node in the real graph, and the example just split them for clarity?
+        No, "These are all the triples the graph holds".
+        Okay, if they are distinct nodes, how are they linked?
+        Wait! I just noticed something in the `tdb_data.ttl` for Row 1:
+        `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult ; ... ext:ofSubstance dsstox:DTXSID3031860, dsstox:DTXSID40892481 .`
+        This means the *substance itself* is a `TreatabilityRemovalResult`.
+        And `data:result.r0742` is also a `TreatabilityRemovalResult`.
+        Could the link be `data:row.r0742` $\rightarrow$ `data:result.r0742`?
+        Let me look at the `extension.ttl` one more time.
+        Wait, I see it!
+        `ext:hasRemovalResult` links `ext:TreatabilityStudy` to `ext:TreatabilityRemovalResult`.
+        `ext:hasStudy` links `ext:TreatabilityRow` to `ext:TreatabilityStudy`.
+        So: `?row ext:hasStudy ?study . ?study ext:hasRemovalResult ?result .`
+        This links `?row` to `?result`.
+        Now, how does `?result` link to `?substance`?
+        `?result ext:ofSubstance ?substance .`
+        Let's check the example again. Does `data:result.r0742` have `ext:ofSubstance`?
+        No, but `dsstox:DTXSID3031860` (the substance) is *also* a `TreatabilityRemovalResult` and *it* has `ext:ofSubstance`.
+        This is still confusing. Let's try a simpler hypothesis:
+        The `TreatabilityRemovalResult` node *is* the one with the `removalValue`, `scale`, etc. (like `data:result.r0742`).
+        And that same node *also* has `ext:ofSubstance`. (The example `tdb_data.ttl` just omitted that triple for `data:result.r0742` and put it on the substance node instead, which is weird but possible).
+        OR, the `TreatabilityRow` node is the one that has everything.
+        Let's look at the `extension.ttl` domains again:
+        `ext:hasProcess` - domain `ext:TreatabilityRow`.
+        `ext:ofSubstance` - domain `ext:TreatabilityRemovalResult`.
+        `ext:removalValue` - domain `ext:TreatabilityRemovalResult`.
+        If `data:row.r0742` and `data:result.r0742` are distinct, they *must* be linked.
+        If `data:row.r0742` $\xrightarrow{ext:hasStudy}$ `data:study.2441` $\xrightarrow{ext:hasRemovalResult}$ `data:result.r0742`, then we have a link.
+        And then `data:result.r0742` $\xrightarrow{ext:ofSubstance}$ `?substance`.
+
+        Wait! I think I found the link.
+        In the `tdb_data.ttl` example, the substances are also typed as `ext:TreatabilityRemovalResult`.
+        Row 1: `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult`.
+        Maybe `data:result.r0742` is linked to `dsstox:DTXSID3031860`?
+        No, that's not in the data.
+
+        Let me try a more flexible query. I'll assume that the `TreatabilityRow` and `TreatabilityRemovalResult` are the same node, or they are linked in a way that I can use a property path or just assume they are the same for the sake of the query.
+        Wait, look at this:
+        `data:result.r0742` is the measurement result.
+        `data:row.r0742` is the row.
+        Actually, looking at the `extension.ttl` again:
+        `ext:TreatabilityRow` is its own class.
+        `ext:TreatabilityRemovalResult` is its own class.
+        `ext:hasProcess` is on `ext:TreatabilityRow`.
+        Everything else (`ofSubstance`, `removalValue`, `scale`, `removalType`) is on `ext:TreatabilityRemovalResult`.
+        If the only link is `Row` $\rightarrow$ `Study` $\rightarrow$ `Result`, then:
+        `?row ext:hasProcess ?process .`
+        `?row ext:hasStudy ?study .`
+        `?study ext:hasRemovalResult ?result .`
+        `?result ext:ofSubstance ?substance .`
+        `?result ext:removalValue ?val .`
+        `?result ext:hasScale ext:FullScale .`
+        `?result ext:hasRemovalType ext:PercentRemoval .`
+        This seems the most plausible based on the ontology.
+
+    *   **Wait!** Let's look at the `tdb_data.ttl` again.
+        `data:row.r0742 ext:hasStudy data:study.2441`.
+        `data:study.2441` is an `ext:StudyReference`.
+        But the ontology says `ext:hasStudy` range is `ext:TreatabilityStudy` and `ext:StudyReference` is a different class.
+        `ext:hasReference` links `ext:TreatabilityStudy` to `ext:StudyReference`.
+        So the data in `tdb_data.ttl` is actually skipping the `TreatabilityStudy` node and linking the row directly to the `StudyReference`.
+        If the data is this inconsistent, maybe the simplest path is the intended one?
+        What if `data:row.r0742` and `data:result.r0742` are simply meant to be the same node?
+        Let's try: `?row ext:hasProcess ?process ; ext:ofSubstance ?substance ; ext:removalValue ?val ; ext:hasScale ext:FullScale ; ext:hasRemovalType ext:PercentRemoval .`
+        If I use this, and they are actually separate nodes, it won't work.
+        If I use `?row ext:hasProcess ?process . ?result ext:ofSubstance ?substance ; ext:removalValue ?val ; ext:hasScale ext:FullScale ; ext:hasRemovalType ext:PercentRemoval .` and then find some way to link them...
+
+        Wait! Look at the TDB rows again.
+        Row 1: `data:result.r0742` and `data:row.r0742`.
+        The only thing they have in common is the string "r0742".
+        Is there a property `ext:rowId`?
+        Yes! `ext:rowId` is a property of `ext:TreatabilityRow`.
+        `data:row.r0742 ext:rowId "r0742"^^xsd:string`.
+        Is `ext:rowId` also a property of `ext:TreatabilityRemovalResult`?
+        No, the ontology says it's only for `ext:TreatabilityRow`.
+        But `data:result.r0742` has "r0742" in its URI.
+
+        This is a tough one. Let me think about the most likely intention.
+        Given the constraints of these types of problems, usually the most direct path that matches the ontology is the one.
+        Let's assume `?result` and `?row` are linked by the same study, as the ontology suggests.
+        Wait, I'll use a more general approach:
+        A process $P$ is associated with a substance $S$ and a removal value $V$ if there's a row $R$ and a result $Res$ such that:
+        $R$ has process $P$, and $R$ is linked to $Res$ (through a study), and $Res$ has substance $S$ and value $V$.
+        But since the example data is so sparse, maybe the `TreatabilityRow` and `TreatabilityRemovalResult` *are* the same node?
+        Looking at the `tdb_data.ttl` again, the substances themselves are `ext:TreatabilityRemovalResult`.
+        This means `?substance a ext:TreatabilityRemovalResult ; ext:ofSubstance ?substance .`
+        This is so weird. Let's try to ignore the weirdness and use the most logical ontology-based path.
+
+    *   **Wait!** I just noticed something else.
+        The question asks for "treatment processes have a full-scale study reporting at least 90% removal for *each* of those PFAS".
+        This is a classic "relational division" problem.
+        For a given well, let $S$ be the set of PFAS. We want process $P$ such that for every $s \in S$, there is a result $(P, s, \text{FullScale}, \ge 90\%)$.
+
+    1.  Find the well(s) with the most distinct PFAS.
+    2.  For each such well, get its set of PFAS.
+    3.  Find processes that satisfy the condition for all PFAS in that set.
+
+    *Refined SPARQL for Step 1 & 2:*
+    ```sparql
+    {
+        SELECT ?well (COUNT(DISTINCT ?substance) AS ?pfasCount)
+        WHERE {
+            ?well coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs coso:observedAtSamplePoint ?well ;
+                 coso:ofDSSToxSubstance ?substance ;
+                 coso:measurementValue ?val .
+            FILTER(isNumeric(?val))
+        }
+        GROUP BY ?well
+        ORDER BY DESC(?pfasCount)
+        LIMIT 1
+    }
+    ```
+    To handle ties:
+    ```sparql
+    SELECT ?well
+    WHERE {
+        {
+            SELECT ?well (COUNT(DISTINCT ?substance) AS ?pfasCount)
+            WHERE {
+                ?well coso:ofFeatureType me_egad:featureType.PWSW .
+                ?obs coso:observedAtSamplePoint ?well ;
+                     coso:ofDSSToxSubstance ?substance ;
+                     coso:measurementValue ?val .
+                FILTER(isNumeric(?val))
+            }
+            GROUP BY ?well
+        }
+        FILTER(?pfasCount = (SELECT MAX(COUNT(DISTINCT ?s))
+                               WHERE {
+                                   ?w coso:ofFeatureType me_egad:featureType.PWSW .
+                                   ?o coso:observedAtSamplePoint ?w ;
+                                      coso:ofDSSToxSubstance ?s ;
+                                      coso:measurementValue ?v .
+                                   FILTER(isNumeric(?v))
+                               }
+                               GROUP BY ?w))
+    }
+    ```
+    *Correction:* That `MAX(COUNT)` is not valid SPARQL. I'll use a subquery to find the max count first.
+
+    *Wait, I can just use a subquery to find the well(s) with the maximum count.*
+    ```sparql
+    SELECT ?well
+    WHERE {
+        {
+            SELECT ?well (COUNT(DISTINCT ?substance) AS ?pfasCount)
+            WHERE {
+                ?well coso:ofFeatureType me_egad:featureType.PWSW .
+                ?obs coso:observedAtSamplePoint ?well ;
+                     coso:ofDSSToxSubstance ?substance ;
+                     coso:measurementValue ?val .
+                FILTER(isNumeric(?val))
+            }
+            GROUP BY ?well
+        }
+        # This is still tricky. Let me use a simpler approach.
+        # I'll just find the well(s) with the most PFAS using a subquery and then
+        # use that to filter the PFAS.
+    }
+    ```
+
+    *Wait, I have a better idea for the "for each" part.*
+    For each well, let $S_{well}$ be the set of its detected PFAS.
+    A process $P$ is valid for $S_{well}$ if:
+    `COUNT(DISTINCT ?substance in S_{well} that P treats with >= 90%) = COUNT(DISTINCT ?substance in S_{well})`.
+
+    *Now, the path for TDB again.*
+    I'll assume the `TreatabilityRow` and `TreatabilityRemovalResult` are linked such that I can use:
+    `?row a ext:TreatabilityRow ; ext:hasProcess ?process .`
+    `?result a ext:TreatabilityRemovalResult ; ext:ofSubstance ?substance ; ext:removalValue ?val ; ext:hasScale ext:FullScale ; ext:hasRemovalType ext:PercentRemoval .`
+    And they are linked by: `?row ext:hasStudy ?study . ?study ext:hasRemovalResult ?result .`
+    (Even if the example data `tdb_data.ttl` is a bit weird, this is what the ontology says).
+
+    *Wait!* Looking at the TDB example one more time.
+    `data:result.r0742 a ext:TreatabilityRemovalResult`.
+    `data:row.r0742 a ext:TreatabilityRow`.
+    The only thing they share is the "r0742" part of the URI.
+    Wait, let's look at the `TreatabilityRemovalResult` again.
+    `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult`.
+    This means the substance is the result!
+    If the substance is the result, then the link is:
+    `?row ext:hasProcess ?process .`
+    `?row ext:hasStudy ?study .`
+    `?study ext:hasRemovalResult ?substance .`
+    But that doesn't make sense because a substance can't have a `removalValue` for only one process.
+
+    *Let's try the simplest possible path for TDB:*
+    Assume the `TreatabilityRow` node *has* the `ofSubstance` property, `removalValue` property, etc., even if the example split them.
+    `?row a ext:TreatabilityRow ; ext:hasProcess ?process ; ext:ofSubstance ?substance ; ext:removalValue ?val ; ext:hasScale ext:FullScale ; ext:hasRemovalType ext:PercentRemoval .`
+    If the data is actually split, this will fail.
+    What if I use a property path or a union?
+    `?row (ext:hasStudy/ext:hasRemovalResult|ext:ofSubstance) ?result .`
+    No, that's not right.
+    Let's try this:
+    ```sparql
+    ?row a ext:TreatabilityRow ;
+         ext:hasProcess ?process .
+    ?result a ext:TreatabilityRemovalResult ;
+            ext:ofSubstance ?substance ;
+            ext:removalValue ?val ;
+            ext:hasScale ext:FullScale ;
+            ext:hasRemovalType ext:PercentRemoval .
+    # Now link ?row and ?result.
+    # They might be the same node, or linked via study.
+    FILTER(?row = ?result || exists { ?row ext:hasStudy ?study . ?study ext:hasRemovalResult ?result })
+    ```
+    This covers both possibilities.
+
+    *Final check on removal criteria:*
+    - "at least 90% removal": `?val >= 90`
+    - "full-scale": `ext:hasScale ext:FullScale`
+    - "removal type": `ext:hasRemovalType ext:PercentRemoval`
+
+    *Wait!* The question asks for the *process name*: `ext:processName`.
+
+    *Putting it all together:*
+
+    ```sparql
+    PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+    PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+    PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-r2-s3#>
+    PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+
+    SELECT DISTINCT ?processName
+    WHERE {
+        # 1. Find the well(s) with the most distinct detected PFAS
+        {
+            SELECT ?well (COUNT(DISTINCT ?substance) AS ?pfasCount)
+            WHERE {
+                ?well coso:ofFeatureType me_egad:featureType.PWSW .
+                ?obs coso:observedAtSamplePoint ?well ;
+                     coso:ofDSSToxSubstance ?substance ;
+                     coso:measurementValue ?val .
+                FILTER(isNumeric(?val))
+            }
+            GROUP BY ?well
+        }
+        # Only keep the well(s) with the maximum count
+        FILTER(?pfasCount = (
+            SELECT MAX(?count)
+            WHERE {
+                {
+                    SELECT (COUNT(DISTINCT ?s) AS ?count)
+                    WHERE {
+                        ?w coso:ofFeatureType me_egad:featureType.PWSW .
+                        ?o coso:observedAtSamplePoint ?w ;
+                           coso:ofDSSToxSubstance ?s ;
+                           coso:measurementValue ?v .
+                        FILTER(isNumeric(?v))
+                    }
+                    GROUP BY ?w
+                }
+            }
+        ))
+
+        # 2. For these wells, find the PFAS detected
+        ?obs coso:observedAtSamplePoint ?well ;
+             coso:ofDSSToxSubstance ?substance ;
+             coso:measurementValue ?val2 .
+        FILTER(isNumeric(?val2))
+
+        # 3. Find processes that treat ALL these PFAS with >= 90% removal in full-scale
+        # This is the "for each" part.
+        # We need to find process P such that for every substance S at the well,
+        # there is a full-scale study with >= 90% removal.
+
+        # We can use a subquery to find all such processes and then filter them.
+        # But it's easier to use a GROUP BY and COUNT.
+    }
+    GROUP BY ?processName
+    HAVING (COUNT(DISTINCT ?substance) = ?pfasCount)
+    ```
+
+    *Wait, the `GROUP BY ?processName` and `HAVING` need to be inside a context where `?pfasCount` is known.*
+    Let's restructure:
+    1.  Identify target wells and their `pfasCount`.
+    2.  Identify the set of substances for each target well.
+    3.  Identify processes that treat each substance of the target well.
+    4.  Filter processes that treat all substances.
+
+    *Refined structure:*
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+        # Target wells and their pfasCount
+        {
+            SELECT ?well (COUNT(DISTINCT ?substance) AS ?pfasCount)
+            WHERE {
+                ?well coso:ofFeatureType me_egad:featureType.PWSW .
+                ?obs coso:observedAtSamplePoint ?well ;
+                     coso:ofDSSToxSubstance ?substance ;
+                     coso:measurementValue ?val .
+                FILTER(isNumeric(?val))
+            }
+            GROUP BY ?well
+        }
+        # Filter for max pfasCount
+        FILTER(?pfasCount = (
+            SELECT MAX(?count)
+            WHERE {
+                {
+                    SELECT (COUNT(DISTINCT ?s) AS ?count)
+                    WHERE {
+                        ?w coso:ofFeatureType me_egad:featureType.PWSW .
+                        ?o coso:observedAtSamplePoint ?w ;
+                           coso:ofDSSToxSubstance ?s ;
+                           coso:measurementValue ?v .
+                        FILTER(isNumeric(?v))
+                    }
+                    GROUP BY ?w
+                }
+            }
+        ))
+
+        # PFAS at the target well
+        ?obs coso:observedAtSamplePoint ?well ;
+             coso:ofDSSToxSubstance ?substance ;
+             coso:measurementValue ?val2 .
+        FILTER(isNumeric(?val2))
+
+        # Treatment process for this substance
+        ?row a ext:TreatabilityRow ;
+             ext:hasProcess ?process .
+        ?process ext:processName ?processName .
+
+        # Link Row to Result and check removal
+        # (Using a union for the row/result link)
+        {
+            ?row a ext:TreatabilityRemovalResult .
+            ?row ext:ofSubstance ?substance ;
+                 ext:removalValue ?remVal ;
+                 ext:hasScale ext:FullScale ;
+                 ext:hasRemovalType ext:PercentRemoval .
+        } UNION {
+            ?row ext:hasStudy ?study .
+            ?study ext:hasRemovalResult ?result .
+            ?result a ext:TreatabilityRemovalResult ;
+                    ext:ofSubstance ?substance ;
+                    ext:removalValue ?remVal ;
+                    ext:hasScale ext:FullScale ;
+                    ext:hasRemovalType ext:PercentRemoval .
+        }
+        FILTER(?remVal >= 90)
+    }
+    GROUP BY ?processName ?pfasCount
+    HAVING (COUNT(DISTINCT ?substance) = ?pfasCount)
+    ```
+
+    *One last detail:* "If several wells tie, the answer covers each of them."
+    This means if well A has 5 PFAS and well B has 5 PFAS, and both are the max, a process must treat ALL 5 of well A's PFAS OR all 5 of well B's PFAS.
+    My current `GROUP BY ?processName ?pfasCount` and `HAVING` will do this. If a process treats all PFAS for any of the tied wells, it will be returned.

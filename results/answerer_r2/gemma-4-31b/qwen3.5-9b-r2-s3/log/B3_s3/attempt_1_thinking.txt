@@ -1,0 +1,225 @@
+The objective is to find PFAS substances detected in surface water downstream of a paper manufacturing facility that *do not* have a full-scale treatability study in the TDB.
+
+    *   **Part 1: Paper Manufacturing Facility**
+        *   Facility industry is NAICS code 322 or a subcode of 322.
+        *   Property: `fio:ofIndustry` links facility to industry.
+        *   Property: `fio:subcodeOf` links a subcode to a parent code.
+        *   Industry code: `naics:322` (implied prefix `naics:` is `http://w3id.org/fio/v1/naics#`).
+
+    *   **Part 2: Downstream of a Facility**
+        *   Facility $\rightarrow$ S2 cell (level-13): `kwg-ont:sfWithin`.
+        *   S2 cell $\rightarrow$ Stream Flow Path: `kwg-ont:sfCrosses`.
+        *   Stream Flow Path $\rightarrow$ Downstream Flow Path: `hyf:downstreamFlowPath` (transitive/any number of times).
+        *   Sample Point $\rightarrow$ Cell: `kwg-ont:sfWithin`.
+        *   The sample point must be in a cell crossed by the initial flow path or any subsequent downstream flow path.
+
+    *   **Part 3: PFAS Detected in Surface Water**
+        *   Sample $\rightarrow$ Sample Point: `coso:fromSamplePoint` or `coso:observedAtSamplePoint`.
+        *   Sample material type: `me_egad:sampleMaterialType.SW` (Surface Water).
+        *   Result $\rightarrow$ Value: `coso:measurementValue` must be a number (not "non-detect" or "non-quantified").
+        *   Observation $\rightarrow$ Result: `coso:hasResult`.
+        *   Observation $\rightarrow$ Substance: `coso:ofDSSToxSubstance`.
+
+    *   **Part 4: No Full-Scale Treatability Study in TDB**
+        *   TDB substance crosswalk: `ext:ofSubstance` links a `ext:TreatabilityRemovalResult` to the `dsstox:ChemicalEntity`.
+        *   Full-scale: `ext:hasScale ext:FullScale` or `ext:scaleValue "Full"`.
+        *   "No full-scale study" means there is *no* TDB row (result) for that substance where the scale is "Full".
+
+    *   **Step A: Find the paper manufacturing facilities.**
+        ```sparql
+        ?facility fio:ofIndustry ?industry .
+        {
+          ?industry rdfs:label "Paper Manufacturing" . # No, the definition says NAICS 322 or subcode
+          # Let's use the provided logic: naics:322 or subcode of it.
+          ?industry (fio:subcodeOf*) naics:322 .
+        }
+        ```
+        *Correction on NAICS 322:* The prefix `naics:` is provided. The ID for 322 is probably `naics:322`.
+
+    *   **Step B: Find sample points downstream of these facilities.**
+        ```sparql
+        ?facility kwg-ont:sfWithin ?cell .
+        # ?cell is level-13 (assumed from data)
+        ?cell kwg-ont:sfCrosses ?flowPath .
+        ?flowPath (hyf:downstreamFlowPath*) ?downstreamPath .
+        ?downstreamPath kwg-ont:sfCrosses ?sampleCell .
+        ?samplePoint kwg-ont:sfWithin ?sampleCell .
+        ```
+
+    *   **Step C: Find PFAS detected in surface water at these sample points.**
+        ```sparql
+        ?sample coso:fromSamplePoint ?samplePoint .
+        ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW .
+        ?obs coso:analyzedSample ?sample .
+        ?obs coso:hasResult ?result .
+        ?result coso:measurementValue ?val .
+        # Ensure ?val is a number (not "non-detect", etc.)
+        FILTER(isNumeric(?val))
+        ?obs coso:ofDSSToxSubstance ?substance .
+        ```
+
+    *   **Step D: Exclude those with full-scale treatability studies.**
+        ```sparql
+        FILTER NOT EXISTS {
+          ?tdbResult ext:ofSubstance ?substance .
+          ?tdbResult ext:hasScale ext:FullScale .
+        }
+        ```
+        *Wait*, check the extension ontology: `ext:TreatabilityRemovalResult` has `ext:hasScale` pointing to `ext:FullScale` (an individual) and `ext:scaleValue` which is "Full". Either works.
+
+    *   Wait, the industry logic: "Industry is NAICS code 322 or a code below it (`fio:subcodeOf`, followed upwards)".
+        *   This means: `?industry (fio:subcodeOf*) naics:322`.
+    *   S2 cell logic: "Facility lies in an S2 cell (level-13)... A stream flow path crosses that cell... The sample point lies in a cell crossed by that flow path or by any flow path downstream of it".
+        *   `?facility kwg-ont:sfWithin ?cell1` (where `?cell1` is L13).
+        *   `?cell1 kwg-ont:sfCrosses ?flow1`.
+        *   `?flow1 (hyf:downstreamFlowPath*) ?flow2`.
+        *   `?flow2 kwg-ont:sfCrosses ?cell2`.
+        *   `?samplePoint kwg-ont:sfWithin ?cell2`.
+    *   Substance crosswalk: "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+        *   Looking at the TDB example: `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult ; ext:ofSubstance dsstox:DTXSID3031860, dsstox:DTXSID40892481 .`
+        *   Wait, the example data shows `dsstox:DTXSID...` is *itself* a `ext:TreatabilityRemovalResult`? That's odd. Let's re-read the TDB data.
+        *   Example 1: `data:result.r0742 a ext:TreatabilityRemovalResult ; ... ext:hasScale ext:FullScale ; ...`
+        *   Then it says: `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult ; rdfs:label "PFDA" ; ext:ofSubstance dsstox:DTXSID3031860, dsstox:DTXSID40892481 .`
+        *   Actually, looking at `data:result.r0742`, there is *no* `ext:ofSubstance` on the result object itself. But there is a separate block mapping the substance to the result? No, the mapping is `dsstox:DTXSID3031860 ext:ofSubstance dsstox:DTXSID3031860`. This is very confusing.
+        *   Let's check the ontology again: `ext:ofSubstance` domain is `ext:TreatabilityRemovalResult`, range is `dsstox:ChemicalEntity`.
+        *   So `?tdbResult ext:ofSubstance ?substance`.
+        *   In the example: `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult ; ext:ofSubstance dsstox:DTXSID3031860`.
+        *   Wait, the examples are a bit fragmented. Let's look at the "Three TDB rows" section.
+        *   Row 1: `data:result.r0742` is the result. Then `dsstox:DTXSID3031860` is *also* a `ext:TreatabilityRemovalResult` and has `ext:ofSubstance` pointing to the chemical entity.
+        *   This looks like the "crosswalk" is implemented by making the substance itself a "result" or linking it. But typically, the `ext:TreatabilityRemovalResult` is the row data.
+        *   Let's re-read the extension ontology: `ext:ofSubstance` links a removal result to the PFAS compound.
+        *   If the result is `data:result.r0742`, where is its substance?
+        *   Ah, I see. In the provided `tdb_data.ttl` snippets:
+            Row 1:
+            `data:result.r0742` (The result with scale "Full")
+            `dsstox:DTXSID3031860` (The substance)
+            Wait, there is no link between `data:result.r0742` and `dsstox:DTXSID3031860`?
+            Let me look closer.
+            Row 1:
+            `data:result.r0742` a `ext:TreatabilityRemovalResult`.
+            `dsstox:DTXSID3031860` a `ext:TreatabilityRemovalResult`.
+            Something is missing in the example triples provided. Usually, there's a link between the row and the result.
+            `data:row.r0742 ext:hasStudy data:study.2441`.
+            Wait, the TDB structure is:
+            `TreatabilityRow` $\rightarrow$ `TreatmentProcess` and `StudyReference`.
+            `TreatabilityRemovalResult` $\rightarrow$ `Substance`, `Scale`, `WaterType`, etc.
+            But how is the `TreatabilityRow` linked to the `TreatabilityRemovalResult`?
+            Ontology: `ext:hasRemovalResult` links `TreatabilityStudy` to `TreatabilityRemovalResult`.
+            Wait, `data:row.r0742` has `ext:hasStudy data:study.2441`.
+            And `data:study.2441` (a `StudyReference`)? No, `data:study.2441` is a `StudyReference`.
+            The ontology says `ext:TreatabilityStudy` is a class. `ext:hasStudy` links `TreatabilityRow` to `TreatabilityStudy`.
+            But in the data: `data:row.r0742 ext:hasStudy data:study.2441`. And `data:study.2441` is a `ext:StudyReference`.
+            This is a contradiction between the ontology and the data provided in the example.
+            Let's look at the labels/names. `data:result.r0742` and `data:row.r0742`. They share the ID `r0742`.
+            Maybe they are linked by some implicit property or just by ID? No, in SPARQL we need an explicit link.
+            Wait! Let's look at the `tdb_data.ttl` again.
+            `data:result.r0742` is a `ext:TreatabilityRemovalResult`.
+            `dsstox:DTXSID3031860` is *also* a `ext:TreatabilityRemovalResult`?
+            `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult ; ... ext:ofSubstance dsstox:DTXSID3031860, dsstox:DTXSID40892481 .`
+            This is very weird. It looks like the "crosswalk" is handled by creating these `ext:TreatabilityRemovalResult` objects that represent the mapping between substances.
+            Wait, if `dsstox:DTXSID3031860` is the `ext:TreatabilityRemovalResult`, does it have a scale?
+            No, `data:result.r0742` has the scale.
+            How is `data:result.r0742` linked to `dsstox:DTXSID3031860`?
+            They both have `r0742` in their IRI. `data:result.r0742` and `data:row.r0742`.
+            Actually, let's look at the TDB data provided again.
+            Row 1: `data:result.r0742` (Full scale).
+            Row 2: `data:result.r0001` (Bench scale).
+            Row 3: `data:result.r1647` (Pilot scale).
+            And then there are these other triples:
+            `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult ; ext:ofSubstance dsstox:DTXSID3031860, dsstox:DTXSID40892481 .`
+            Wait, is it possible that the `ext:TreatabilityRemovalResult` for the substance *is* the substance?
+            No, the ontology says `ext:ofSubstance` links a `TreatabilityRemovalResult` to a `ChemicalEntity`.
+            If `dsstox:DTXSID3031860` (a `ChemicalEntity`) is also a `TreatabilityRemovalResult`, then `ext:ofSubstance` is a self-link.
+            But how does that help us find the scale?
+            The scale is on `data:result.r0742`.
+            There *must* be a link between `data:result.r0742` and `dsstox:DTXSID3031860`.
+            Looking at the TDB rows again... I don't see any link.
+            Let me re-read everything.
+            "TDB side (see tdb_schema.md): ... Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+            This suggests that the link between the `TreatabilityRemovalResult` and the `dsstox:ChemicalEntity` is the key.
+            If the example data provided is incomplete (which it might be, it says "These are all the triples the graph holds for three of the TDB rows"), I should rely on the *ontology* and the *definitions*.
+            Ontology: `ext:TreatabilityRemovalResult` $\xrightarrow{ext:ofSubstance}$ `dsstox:ChemicalEntity`.
+            Definition: "No full-scale treatability study (B3): the substance has no such row with `scale` "Full"."
+            So the query logic should be:
+            `?tdbResult ext:ofSubstance ?substance .`
+            `?tdbResult ext:hasScale ext:FullScale .` (or `?tdbResult ext:scaleValue "Full"`)
+
+    *   **Paper manufacturing facility:**
+        `?facility fio:ofIndustry ?industry .`
+        `?industry (fio:subcodeOf*) naics:322 .`
+    *   **Downstream flow path:**
+        `?facility kwg-ont:sfWithin ?cell1 .`
+        `?cell1 kwg-ont:sfCrosses ?flow1 .`
+        `?flow1 (hyf:downstreamFlowPath*) ?flow2 .`
+        `?flow2 kwg-ont:sfCrosses ?cell2 .`
+        `?samplePoint kwg-ont:sfWithin ?cell2 .`
+    *   **Surface water detection:**
+        `?sample coso:fromSamplePoint ?samplePoint .`
+        `?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW .`
+        `?obs coso:analyzedSample ?sample .`
+        `?obs coso:hasResult ?res .`
+        `?res coso:measurementValue ?val .`
+        `FILTER(isNumeric(?val))`
+        `?obs coso:ofDSSToxSubstance ?substance .`
+    *   **No full-scale TDB study:**
+        `FILTER NOT EXISTS {`
+        `  ?tdbResult ext:ofSubstance ?substance .`
+        `  ?tdbResult ext:hasScale ext:FullScale .`
+        `}`
+
+    *Wait, is it `ext:hasScale ext:FullScale` or `ext:scaleValue "Full"`?*
+    The ontology defines `ext:FullScale` as a named individual of `ext:TreatabilityScale`.
+    The example data shows:
+    `data:result.r0742 ext:hasScale ext:FullScale ; ext:scaleValue "Full"^^xsd:string .`
+    Both are present. `ext:hasScale ext:FullScale` is cleaner.
+
+    *   `kwgr:`, `frs:`, `fio:`, `hyf:`, `naics:` (derived from `http://w3id.org/fio/v1/naics#`).
+    *   All prefixes mentioned in the prompt.
+
+    *   S2 cell level 13: The prompt says "the facility lies in an S2 cell (`kwg-ont:sfWithin` a level-13 cell)". This is a descriptive constraint. Since the data provided only has level-13 cells, `?facility kwg-ont:sfWithin ?cell1` is sufficient.
+    *   S2 cell match for sample point: "The sample point lies in a cell crossed by that flow path or by any flow path downstream of it".
+        `?flow2 kwg-ont:sfCrosses ?cell2 .`
+        `?samplePoint kwg-ont:sfWithin ?cell2 .`
+    *   `substance`: The answer column must be `?substance` (DSSTox IRI).
+
+    *   Is there any other way to link `?obs` to `?substance`?
+        Yes, `coso:ofDSSToxSubstance` is explicitly mentioned.
+    *   Is `isNumeric` the right way to check "Detected"?
+        Definition: "Detected: the result's `coso:measurementValue` is a number. The other values are the strings 'non-detect' and 'non-quantified'."
+        Yes, `FILTER(isNumeric(?val))` is standard for this in SPARQL.
+    *   Wait, the NAICS prefix: `naics: <http://w3id.org/fio/v1/naics#>`.
+        If the code is 322, the IRI is `naics:322`.
+    *   The flow path logic: `?flow1 (hyf:downstreamFlowPath*) ?flow2`.
+        This covers the "initial cell's flow path OR any flow path downstream".
+
+    `?facility fio:ofIndustry ?industry .`
+    `?industry (fio:subcodeOf*) naics:322 .`
+    `?facility kwg-ont:sfWithin ?cell1 .`
+    `?cell1 kwg-ont:sfCrosses ?flow1 .`
+    `?flow1 (hyf:downstreamFlowPath*) ?flow2 .`
+    `?flow2 kwg-ont:sfCrosses ?cell2 .`
+    `?samplePoint kwg-ont:sfWithin ?cell2 .`
+    `?sample coso:fromSamplePoint ?samplePoint .`
+    `?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW .`
+    `?obs coso:analyzedSample ?sample .`
+    `?obs coso:hasResult ?res .`
+    `?res coso:measurementValue ?val .`
+    `FILTER(isNumeric(?val))`
+    `?obs coso:ofDSSToxSubstance ?substance .`
+    `FILTER NOT EXISTS {`
+    `  ?tdbRes ext:ofSubstance ?substance .`
+    `  ?tdbRes ext:hasScale ext:FullScale .`
+    `}`
+
+    *Wait, one more check on "Downstream of a facility":*
+    "the facility lies in an S2 cell (level-13)... A stream flow path crosses that cell... The sample point lies in a cell crossed by that flow path or by any flow path downstream of it".
+    My current logic:
+    1. `?facility kwg-ont:sfWithin ?cell1`
+    2. `?cell1 kwg-ont:sfCrosses ?flow1`
+    3. `?flow1 (hyf:downstreamFlowPath*) ?flow2`
+    4. `?flow2 kwg-ont:sfCrosses ?cell2`
+    5. `?samplePoint kwg-ont:sfWithin ?cell2`
+    This matches the definition perfectly.
+
+    *   Substance crosswalk: `ext:ofSubstance` is the property.
+    *   Full scale: `ext:hasScale ext:FullScale` is the property.

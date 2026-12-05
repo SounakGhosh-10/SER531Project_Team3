@@ -11,8 +11,12 @@ holds each gold query with those places left open and fills them from the build'
 the place of a human term is taken by the build's term that carries the same TDB column, or the
 same link between node kinds. The SAWGraph side, the filters, the aggregation and the shape of the
 query stay as they are in the ground-truth file (the human team's file, or results/gold_r2/proposed/
-for B3 and B5). The display columns of the gold queries that are not answer columns in
-slm/answer_keys.json (labels, counts, author and year in T2) are left out for every build.
+for B3 and B5). A test "column = constant" keeps the form of the gold queries: the constant stands
+in the triple pattern (the build's individual, or the literal as the loader writes it for the
+build's datatype). The SAWGraph label of the substance and the ordering are kept where the gold
+query has them (B2, B3, B4). Display columns that need TDB terms and are not answer columns in
+slm/answer_keys.json (process and study nodes, counts, author and year in T2) are left out for
+every build.
 
 How a column is found in a build (read from mapping.json, never from the data or from any answer):
   literal   a "values" entry for the column on a node kind
@@ -188,7 +192,7 @@ class Build:
             usable = self.per_row(k) or self.determines(self.key(k), (column,))
             for v in n.get("values", []):
                 if v["column"] == column and usable:
-                    out.append({"kind": k, "how": "literal", "property": v["property"]})
+                    out.append({"kind": k, "how": "literal", "property": v["property"], "datatype": v.get("datatype")})
             if n.get("label") == "{" + column + "}" and usable:
                 out.append({"kind": k, "how": "label", "property": "rdfs:label"})
             for link in n.get("links", []):
@@ -273,18 +277,26 @@ class Row:
         """The column equals (or, with op '!=', differs from) a constant cell value."""
         c = self._pick(column, const=const)
         node = self._walk(c["kind"])
-        tmp = self._tmp()
         if c["how"] == "node":
             iris = ", ".join(f"<{i}>" for i in c["iris"])
             self.lines.append(f"FILTER({node} {'IN' if op == '=' else 'NOT IN'} ({iris}))")
-        elif c["how"] == "map":
+            return
+        if c["how"] == "map":
             if const not in c["map"]:
                 raise Missing(f"{column} (the map of {c['property']} has no individual for \"{const}\")")
-            self.lines.append(f"{node} {self.b.iri(c['property'])} {tmp} .")
-            self.lines.append(f"FILTER({tmp} {op} {self.b.iri(c['map'][const])})")
+            term = self.b.iri(c["map"][const])
         else:
+            # the literal as the shared loader writes it: plain for a label and for xsd:string, typed otherwise
+            dt = c.get("datatype")
+            term = f"\"{const}\"" if c["how"] == "label" or dt in (None, "xsd:string") else f"\"{const}\"^^{self.b.iri(dt)}"
+        if op == "=":
+            # the constant stands in the triple pattern, as in the gold queries (ext:hasScale ext:BenchScale,
+            # rdfs:label "GenX"); a variable with a FILTER gives the same rows but pyoxigraph runs it 3 to 18 times slower
+            self.lines.append(f"{node} {self.b.iri(c['property'])} {term} .")
+        else:
+            tmp = self._tmp()
             self.lines.append(f"{node} {self.b.iri(c['property'])} {tmp} .")
-            self.lines.append(f"FILTER(STR({tmp}) {op} \"{const}\")")
+            self.lines.append(f"FILTER({tmp} {op} {term})")
 
     def substance(self, term):
         """Join the row to a substance node (a DSSTox IRI or a variable bound on the SAWGraph side)."""
@@ -418,26 +430,30 @@ ORDER BY ?processName
 
 def q_B2(p):
     saw = cut(read(GOLD_FILE["B2"]), "?obs coso:ofDSSToxSubstance ?substance", "# --- TDB")
-    return f"""SELECT DISTINCT ?substance
+    return f"""SELECT DISTINCT ?substance ?substanceName
 WHERE {{
   # --- SAWGraph: as in the gold query ---
 {saw}
   # --- TDB: no row at all for that substance ---
   FILTER NOT EXISTS {{
 {p.row("r", "    ", [("join", "substance", "?substance")])}  }}
+  OPTIONAL {{ ?substance {RDFS_LABEL} ?substanceName }}
 }}
+ORDER BY ?substanceName
 """
 
 
 def q_B3(p):
     text = read(GOLD_FILE["B3"])
     saw = cut(text, "  {\n    SELECT DISTINCT ?substance", "# 5. No TDB row")
-    return f"""SELECT DISTINCT ?substance
+    return f"""SELECT DISTINCT ?substance ?substanceName
 WHERE {{
 {saw}  # 5. No TDB row with scale Full for that substance (no rows at all also counts)
   FILTER NOT EXISTS {{
 {p.row("r", "    ", [("join", "substance", "?substance"), ("condition", "test", "scale", "Full")])}  }}
+  OPTIONAL {{ ?substance {RDFS_LABEL} ?substanceName }}
 }}
+ORDER BY ?substanceName
 """
 
 
@@ -446,9 +462,11 @@ def q_B4(p):
     top = cut(text, "  # --- Top 5 substances", "  OPTIONAL { ?substance rdfs:label ?substanceName }")
     cond = [("join", "substance", "?substance"), ("condition", "test", "scale", "Full"),
             ("condition", "test", "removal_type", "Percent Removal"), ("condition", "test", "treatmentProcess", "Granular Activated Carbon")]
-    return f"""SELECT ?substance (AVG(?v) AS ?medianPercentRemoval)
+    return f"""SELECT ?substance ?substanceName ?detections ?n (AVG(?v) AS ?medianPercentRemoval)
 WHERE {{
 {top}
+  OPTIONAL {{ ?substance {RDFS_LABEL} ?substanceName }}
+
   OPTIONAL {{
     # --- n: number of qualifying GAC full-scale percent-removal rows ---
     {{
@@ -474,7 +492,7 @@ WHERE {{
     FILTER( (?below <= ?kLo && ?kLo < ?upto) || (?below <= ?kHi && ?kHi < ?upto) )
   }}
 }}
-GROUP BY ?substance ?detections ?n
+GROUP BY ?substance ?substanceName ?detections ?n
 ORDER BY DESC(?detections)
 """
 

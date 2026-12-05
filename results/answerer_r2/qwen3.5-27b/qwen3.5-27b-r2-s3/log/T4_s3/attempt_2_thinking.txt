@@ -1,0 +1,164 @@
+The user wants me to write a SPARQL query to answer the question: "Which treatment processes have only bench-scale evidence for GenX?"
+
+Based on the definitions provided:
+- **GenX (T4):** `form_of_contaminant` is "GenX"
+- **Only bench-scale evidence (T4):** the process has at least one reported removal result for the compound, and every such row has `scale` "Bench"
+- **Reported removal result:** a TDB row for that compound and process with a non-empty `removal_raw`
+
+Looking at the TDB extension ontology and data:
+- TDB rows are loaded as `ext:TreatabilityStudyResult`
+- They have `ext:hasScale` with values like "Bench", "Full", "Pilot"
+- They have `ext:hasTargetSubstance` linking to substances
+- They have `ext:hasTreatmentProcess` linking to treatment processes
+- They have `ext:hasRemovalResult` which has `ext:hasRemovalValue` (non-empty means reported)
+
+I need to:
+1. Find all treatment processes that have at least one result for GenX
+2. Filter to only those where ALL results for GenX have scale "Bench"
+3. Return the process name
+
+The challenge is identifying GenX. Looking at the TDB data examples, I see substances like `dsstox:DTXSID3031860`, `dsstox:DTXSID40892481`, `dsstox:DTXSID4059916`, `dsstox:DTXSID80892480`, and `data:substance.PFPrS`. 
+
+The definition says "GenX (T4): `form_of_contaminant` is 'GenX'". But in the loaded TDB data, I see `ext:hasTargetSubstance` pointing to DSSTox substances. There's no explicit `form_of_contaminant` property in the extension ontology shown.
+
+Wait, looking more carefully at the extension ontology, I don't see a `form_of_contaminant` property. But the definition says "GenX (T4): `form_of_contaminant` is 'GenX'". 
+
+This might be a property that exists in the actual data but isn't shown in the example. Or perhaps GenX substances are identified by their DSSTox IDs.
+
+Looking at the TDB rows provided, I need to find which substance represents GenX. Common GenX substances include:
+- GenX Acid (CAS 177525-28-0, DTXSID4059916 might be one)
+- GenX Amine
+
+Actually, from EPA TDB data, GenX typically refers to:
+- Perfluoro-2-propoxypropanoic acid (GenX Acid) - DTXSID4059916
+- Perfluoro-2-propoxypropanoate (GenX Amine) - DTXSID80892480
+
+Looking at row 2 of the TDB data:
+```
+ext:hasTargetSubstance dsstox:DTXSID4059916,
+    dsstox:DTXSID80892480 ;
+```
+
+These are the GenX substances! DTXSID4059916 and DTXSID80892480 are the GenX compounds.
+
+So my query needs to:
+1. Find treatment processes that have results for DTXSID4059916 or DTXSID80892480 (GenX)
+2. Ensure ALL results for these processes with GenX have scale "Bench"
+3. Return the process name
+
+Let me write the query:
+
+```sparql
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s3#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s3/data#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName WHERE {
+  # Find all processes with GenX results
+  ?result a ext:TreatabilityStudyResult ;
+    ext:hasTargetSubstance ?substance ;
+    ext:hasTreatmentProcess ?process ;
+    ext:hasScale ?scale ;
+    ext:hasRemovalResult ?removal .
+  
+  # Filter for GenX substances (DTXSID4059916 and DTXSID80892480)
+  ?substance IN (dsstox:DTXSID4059916, dsstox:DTXSID80892480) .
+  
+  # Filter for reported removal (non-empty removal_value)
+  ?removal ext:hasRemovalValue ?value .
+  
+  # Get process name
+  ?process rdfs:label ?processName .
+  
+  # Subquery to ensure ALL results for this process with GenX are Bench scale
+  FILTER NOT EXISTS {
+    ?otherResult a ext:TreatabilityStudyResult ;
+      ext:hasTargetSubstance ?otherSubstance ;
+      ext:hasTreatmentProcess ?process ;
+      ext:hasScale ?otherScale ;
+      ext:hasRemovalResult ?otherRemoval .
+    ?otherSubstance IN (dsstox:DTXSID4059916, dsstox:DTXSID80892480) .
+    ?otherRemoval ext:hasRemovalValue ?otherValue .
+    ?otherScale != "Bench" .
+  }
+}
+```
+
+I need to reconsider the logic. The requirement is that for a process to qualify, every GenX result must have scale "Bench". I should use a GROUP BY approach or ensure the filter captures all results for each process.
+
+Actually, let me think about this differently. I need to:
+1. Find all processes that have at least one GenX result
+2. For each process, check that ALL its GenX results have scale "Bench"
+
+The FILTER NOT EXISTS approach should work - it excludes any process that has at least one non-Bench GenX result.
+
+Let me refine the query to be cleaner:
+
+```sparql
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s3#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s3/data#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT DISTINCT ?processName WHERE {
+  ?result a ext:TreatabilityStudyResult ;
+    ext:hasTargetSubstance ?substance ;
+    ext:hasTreatmentProcess ?process ;
+    ext:hasRemovalResult ?removal .
+  
+  ?substance IN (dsstox:DTXSID4059916, dsstox:DTXSID80892480) .
+  ?removal ext:hasRemovalValue ?value .
+  ?process rdfs:label ?processName .
+  
+  FILTER NOT EXISTS {
+    ?otherResult a ext:TreatabilityStudyResult ;
+      ext:hasTargetSubstance ?otherSubstance ;
+      ext:hasTreatmentProcess ?process ;
+      ext:hasScale ?otherScale ;
+      ext:hasRemovalResult ?otherRemoval .
+    ?otherSubstance IN (dsstox:DTXSID4059916, dsstox:DTXSID80892480) .
+    ?otherRemoval ext:hasRemovalValue ?otherValue .
+    ?otherScale != "Bench" .
+  }
+}
+```
+
+Wait, I need to also ensure the main result has scale "Bench" since we're looking for processes with ONLY bench-scale evidence. Actually, the FILTER NOT EXISTS already ensures no non-Bench results exist, so if there's at least one result (which the main pattern ensures), and no non-Bench results exist, then all results must be Bench.
+
+But I should also add the scale check in the main pattern to be explicit:
+
+```sparql
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s3#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s3/data#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT DISTINCT ?processName WHERE {
+  ?result a ext:TreatabilityStudyResult ;
+    ext:hasTargetSubstance ?substance ;
+    ext:hasTreatmentProcess ?process ;
+    ext:hasScale "Bench" ;
+    ext:hasRemovalResult ?removal .
+  
+  ?substance IN (dsstox:DTXSID4059916, dsstox:DTXSID80892480) .
+  ?removal ext:hasRemovalValue ?value .
+  ?process rdfs:label ?processName .
+  
+  FILTER NOT EXISTS {
+    ?otherResult a ext:TreatabilityStudyResult ;
+      ext:hasTargetSubstance ?otherSubstance ;
+      ext:hasTreatmentProcess ?process ;
+      ext:hasScale ?otherScale ;
+      ext:hasRemovalResult ?otherRemoval .
+    ?otherSubstance IN (dsstox:DTXSID4059916, dsstox:DTXSID80892480) .
+    ?otherRemoval ext:hasRemovalValue ?otherValue .
+    ?otherScale != "Bench" .
+  }
+}
+```
+
+This query finds processes with at least one Bench-scale GenX result, then filters out any that also have non-Bench results. The DISTINCT ensures each process name appears once.

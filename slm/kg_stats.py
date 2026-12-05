@@ -75,8 +75,9 @@ def main():
         "of_those_with_an_observation_in_sawgraph": one(
             f"SELECT (COUNT(*) AS ?n) WHERE {{ {sub} FILTER EXISTS {{ GRAPH <{G['base']}> {{ ?o coso:ofDSSToxSubstance ?s }} }} }}"),
         "of_those_with_a_detected_result_in_sawgraph": one(
-            f"SELECT (COUNT(*) AS ?n) WHERE {{ {sub} FILTER EXISTS {{ GRAPH <{G['base']}> {{ ?o coso:ofDSSToxSubstance ?s ; coso:hasResult ?res . "
-            "?res coso:measurementValue ?v . FILTER(isNumeric(?v)) } } }"),
+            # the detected substances are collected once and joined (an EXISTS per substance did not finish in 14 minutes)
+            f"SELECT (COUNT(*) AS ?n) WHERE {{ {sub} {{ SELECT DISTINCT ?s WHERE {{ GRAPH <{G['base']}> {{ ?o coso:ofDSSToxSubstance ?s ; "
+            "coso:hasResult ?res . ?res coso:measurementValue ?v . FILTER(isNumeric(?v)) } } } }"),
         "sawgraph_substances_with_an_observation": one(
             f"SELECT (COUNT(DISTINCT ?s) AS ?n) WHERE {{ GRAPH <{G['base']}> {{ ?o coso:ofDSSToxSubstance ?s }} }}"),
         "tdb_rows_whose_substance_has_an_observation": one(

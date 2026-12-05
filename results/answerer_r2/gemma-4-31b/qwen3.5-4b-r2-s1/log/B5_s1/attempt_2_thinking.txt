@@ -1,0 +1,127 @@
+*   The user is reporting a SPARQL parser error: `error at 42:21: expected ENCODE_FOR_URI`.
+    *   Looking at the previous query, line 42 is around the subquery part: `HAVING (COUNT(DISTINCT ?substance) = ( SELECT MAX(?c) ...`.
+    *   Actually, let's check the line counting.
+        Line 1-25: Prefixes.
+        Line 27: SELECT DISTINCT ?processName
+        Line 28: WHERE {
+        Line 29: {
+        Line 30: SELECT ?samplePoint
+        Line 31: WHERE {
+        Line 32: ?samplePoint coso:ofFeatureType me_egad:featureType.PWSW .
+        Line 33: ?obs coso:observedAtPoint ?samplePoint .
+        Line 34: ?obs coso:ofDSSToxSubstance ?substance .
+        Line 35: ?obs coso:hasResult ?res .
+        Line 36: ?res coso:measurementValue ?val .
+        Line 37: FILTER(isNumeric(?val))
+        Line 38: }
+        Line 39: GROUP BY ?samplePoint
+        Line 40: HAVING (COUNT(DISTINCT ?substance) = (
+        Line 41: SELECT MAX(?c)
+        Line 42: WHERE { ... }
+        Line 43: ...
+
+    *   Wait, the error `expected ENCODE_FOR_URI` usually occurs when a URI is malformed or a variable/keyword is used where a URI is expected, or in some SPARQL versions, using subqueries in `HAVING` or `FILTER` clauses without specific syntax.
+    *   Actually, standard SPARQL 1.1 does *not* allow a subquery directly inside a `HAVING` or `FILTER` expression in the way `(COUNT(...) = (SELECT ...))` was written. Subqueries must be in the `WHERE` clause or used as part of a specific operation.
+    *   The correct way to find the "maximum" is usually to calculate the counts in one subquery, then filter those counts against the maximum in another, or use a nested structure.
+
+    *   Current logic:
+        1. Find `?samplePoint` (PWSW) and the number of distinct substances detected.
+        2. Find the maximum of those counts.
+        3. Filter `?samplePoint` that match that maximum.
+        4. For those points, find treatment processes that remove all those substances.
+
+    *   Correcting the "Max" Logic:
+        Use a subquery to get all counts, then a second subquery or a `BIND` to isolate the max.
+        Or simpler:
+        ```sparql
+        {
+          SELECT ?samplePoint
+          WHERE {
+             # ... get counts ...
+          }
+          GROUP BY ?samplePoint
+          ORDER BY DESC(COUNT(DISTINCT ?substance))
+          LIMIT 1
+        }
+        ```
+        *Correction:* The problem statement says "If several wells tie, the answer covers each of them." `LIMIT 1` is not sufficient.
+
+    *   Better way for Max in SPARQL:
+        ```sparql
+        {
+          SELECT ?samplePoint
+          WHERE {
+            {
+              SELECT ?sp (COUNT(DISTINCT ?sub) as ?count)
+              WHERE {
+                ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                ?obs coso:observedAtPoint ?sp .
+                ?obs coso:ofDSSToxSubstance ?sub .
+                ?obs coso:hasResult ?res .
+                ?res coso:measurementValue ?val .
+                FILTER(isNumeric(?val))
+              }
+              GROUP BY ?sp
+            }
+            {
+              SELECT (MAX(?c) as ?maxC)
+              WHERE {
+                {
+                  SELECT (COUNT(DISTINCT ?sub2) as ?c)
+                  WHERE {
+                    ?sp2 coso:ofFeatureType me_egad:featureType.PWSW .
+                    ?obs2 coso:observedAtPoint ?sp2 .
+                    ?obs2 coso:ofDSSToxSubstance ?sub2 .
+                    ?obs2 coso:hasResult ?res2 .
+                    ?res2 coso:measurementValue ?val2 .
+                    FILTER(isNumeric(?val2))
+                  }
+                  GROUP BY ?sp2
+                }
+              }
+            }
+            FILTER(?count = ?maxC)
+            BIND(?sp AS ?samplePoint)
+          }
+        }
+        ```
+
+    *   The error `expected ENCODE_FOR_URI` can also happen if a prefix is missing or if a property path like `(ext:sawgraphSubstance)*` is being parsed incorrectly by a specific parser (though it's valid SPARQL 1.1). However, the subquery in `HAVING` is definitely the primary syntactic suspect.
+
+    *   `TDB substance` to `SAWGraph substance`:
+        The ontology has `ext:sawgraphSubstance` as an object property.
+        The mapping `ext:ExtSubstance_PFOS` has `ext:sawgraphSubstance dsstox:DTXSID3031864`.
+        Wait, looking at `tdb_data.ttl`:
+        `dsstox:DTXSID3031860 a ext:ExtTDBSubstance ; ext:sawgraphSubstance ext:ExtSubstance_PFDA ;`
+        And in `extension.ttl`:
+        `ext:ExtSubstance_PFDA rdf:type ext:ExtTDBSubstance ; ext:sawgraphSubstance dsstox:DTXSID4059916 .`
+        Wait, let's re-read the extension ontology and the data carefully.
+
+        `extension.ttl`:
+        `ext:ExtSubstance_PFOS rdf:type ext:ExtTDBSubstance ; ext:sawgraphSubstance dsstox:DTXSID3031864 .`
+
+        `tdb_data.ttl`:
+        `dsstox:DTXSID3031860 a ext:ExtTDBSubstance ; ext:sawgraphSubstance ext:ExtSubstance_PFDA ;`
+        Wait, `dsstox:DTXSID3031860` is a `ext:ExtTDBSubstance`.
+        It links via `ext:sawgraphSubstance` to `ext:ExtSubstance_PFDA`.
+        And `ext:ExtSubstance_PFDA` links via `ext:sawgraphSubstance` to the DSSTox ID.
+        So the path is `ext:sawgraphSubstance / ext:sawgraphSubstance`?
+        Actually, looking at the extension ontology:
+        `ext:sawgraphSubstance` domain is `ext:ExtTDBSubstance`, range is `dsstox:ChemicalEntity`.
+        In the data:
+        `dsstox:DTXSID3031860 a ext:ExtTDBSubstance ; ext:sawgraphSubstance ext:ExtSubstance_PFDA ;`
+        Wait, `ext:ExtSubstance_PFDA` is also a `ext:ExtTDBSubstance`?
+        Yes: `ext:ExtSubstance_PFDA rdf:type ext:ExtTDBSubstance ; ext:sawgraphSubstance dsstox:DTXSID4059916 .`
+        So the path to reach the `dsstox:ChemicalEntity` from a `ext:ExtTDBSubstance` is indeed `ext:sawgraphSubstance+`.
+
+    *   The question: "which treatment processes have a full-scale study reporting at least 90% removal for each of those PFAS?"
+    *   Step 1: Find the well(s) with the most distinct detected PFAS.
+    *   Step 2: Identify the set of PFAS detected at those wells.
+    *   Step 3: Identify processes that have a "Full" scale result with `removalValue >= 90` and `removalType = "Percent Removal"` for *all* substances in that set.
+
+    *   Let's refine the "Universal Quantification" part (Step 3).
+        The "for each of those PFAS" means the process must cover every substance detected at the well.
+        Logic: `FILTER NOT EXISTS { ?detectedPFAS ... WHERE NOT EXISTS { ?process has_result_for_this_pfas } }`.
+
+    *   Double check prefixes.
+    *   Ensure the subquery for Max is syntactically correct.

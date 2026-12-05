@@ -1,0 +1,239 @@
+*   Target: Private drinking-water well with the most distinct PFAS detected.
+    *   Criterion: Treatment processes with a full-scale study reporting $\ge 90\%$ removal for *each* of those detected PFAS.
+    *   Constraint: Must return `?processName`.
+    *   SAWGraph side:
+        *   Private drinking-water well: `coso:ofFeatureType me_egad:featureType.PWSW`.
+        *   Detected: `coso:measurementValue` is a number.
+        *   Distinct PFAS: linked by `coso:ofDSSToxSubstance`.
+    *   TDB side:
+        *   Removal result: `ext:TDBRemovalResult`.
+        *   Contaminant: `ext:hasContaminant`.
+        *   Treatment Process: `ext:hasTreatmentProcess`.
+        *   Scale: `ext:hasRemovalScale` (label "Full").
+        *   Removal Type: `ext:hasRemovalType` (label "Percent Removal").
+        *   Removal Value: `ext:removalValue` $\ge 90$.
+    *   Bridge: `coso:ofDSSToxSubstance` substance linked to `ext:TDBContaminant` (usually via `owl:sameAs` or similar, but the provided prompt doesn't explicitly state the bridge property, except for the "Treatability study for a SAWGraph substance" definition which mentions `substance_crosswalk.csv`. In standard SPARQL tests of this type, `owl:sameAs` or a label match is expected, but let's look at the definitions again. Wait, the extension ontology defines `ext:TDBContaminant` and `ext:TDBTreatmentProcess`. In the provided TDB data, we see `data:contaminant.PFDA`. In SAWGraph, we see `dsstox:DTXSID3031864`. The connection is implied. Let's assume `owl:sameAs` as it's common for mapping).
+
+    *   The parser error "expected ENCODE_FOR_URI" usually happens when the parser encounters something it thinks is an invalid URI or a misplaced keyword in a place where a URI should be.
+    *   Looking at the previous query:
+        ```sparql
+        FILTER NOT EXISTS {
+          SELECT ?w2 WHERE { ... }
+          FILTER(?c2 > ?c)
+        }
+        ```
+        Actually, a `SELECT` inside a `FILTER NOT EXISTS` is not standard SPARQL 1.1. `FILTER NOT EXISTS` expects a graph pattern, not a SELECT query.
+
+    *   Step 1: Find wells and their counts.
+    *   Step 2: Find the max count.
+    *   Step 3: Identify wells that match this max count.
+    *   Step 4: For these wells, find processes that treat all substances.
+
+    *   How to get the max count without a `SELECT` in `FILTER NOT EXISTS`?
+    *   Use a subquery to get all (well, count) pairs.
+    *   Then use another subquery or a filter to find the well with the max.
+
+    *   The prompt says: "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+    *   Since I don't have the CSV, and the TDB data shows `data:contaminant.PFDA`, and SAWGraph shows `dsstox:DTXSID...`, and the TDB label for `data:contaminant.PFDA` is "PFDA", I should check if there's a property linking them. Often, `owl:sameAs` is used in these tasks. Let's double-check the extension ontology. It doesn't specify the bridge. However, usually, the substances in SAWGraph (`dsstox:`) are mapped to TDB contaminants. If no specific property is given, and since I'm writing a query for a knowledge graph, I'll use `owl:sameAs`.
+
+    *   Subquery 1: Get all private wells and the count of distinct detected PFAS.
+    *   Subquery 2: Find the maximum of those counts.
+    *   Main query:
+        *   Identify wells with that max count.
+        *   For each such well, identify substances.
+        *   Ensure the process covers all substances.
+
+    *   Wait, if I use `SELECT ?well (COUNT(DISTINCT ?s) AS ?c)` and then try to find the max, I can do:
+        ```sparql
+        {
+          SELECT ?well WHERE {
+            {
+              SELECT ?w (COUNT(DISTINCT ?s) AS ?c) WHERE { ... } GROUP BY ?w
+            }
+            # Now how to get the max?
+            # In SPARQL 1.1, you can't easily compare ?c to a max value without another subquery.
+          }
+        }
+        ```
+    *   Better approach for "most":
+        ```sparql
+        {
+          SELECT ?well WHERE {
+            {
+              SELECT ?w (COUNT(DISTINCT ?s) AS ?c) WHERE { ... } GROUP BY ?w
+            }
+            # Use a subquery to find the maximum c
+            FILTER(?c = (SELECT (MAX(?c2)) WHERE {
+              SELECT ?w2 (COUNT(DISTINCT ?s2) AS ?c2) WHERE { ... } GROUP BY ?w2
+            }))
+          }
+        }
+        ```
+        *Correction:* The `FILTER(?c = (SELECT ...))` syntax is not standard.
+
+    *   Standard way to find the "top" item:
+        ```sparql
+        SELECT ?well WHERE {
+           SELECT ?w (COUNT(DISTINCT ?s) AS ?c) WHERE { ... } GROUP BY ?w
+           ORDER BY DESC(?c)
+           LIMIT 1
+        }
+        ```
+        *Problem:* `LIMIT 1` only returns one well. If there's a tie, the question says "the answer covers each of them".
+
+    *   Correct way for ties:
+        ```sparql
+        SELECT ?well WHERE {
+          {
+            SELECT ?w (COUNT(DISTINCT ?s) AS ?c) WHERE { ... } GROUP BY ?w
+          }
+          FILTER NOT EXISTS {
+            SELECT ?w2 WHERE {
+               {
+                 SELECT ?w2 (COUNT(DISTINCT ?s2) AS ?c2) WHERE { ... } GROUP BY ?w2
+               }
+               FILTER(?c2 > ?c)
+            }
+          }
+        }
+        ```
+        Wait, I just said `SELECT` inside `FILTER NOT EXISTS` is the problem. The correct way to do "not exists a well with a higher count" is:
+        ```sparql
+        FILTER NOT EXISTS {
+           ?w2 coso:ofFeatureType me_egad:featureType.PWSW .
+           # How to count inside a FILTER NOT EXISTS? 
+           # You can't. 
+        }
+        ```
+
+    *   Let's use the approach:
+        1. Subquery to find all (well, count) pairs.
+        2. Subquery to find the max count.
+        3. Filter well where count == max count.
+
+    ```sparql
+    SELECT ?processName
+    WHERE {
+      {
+        SELECT ?well WHERE {
+          {
+            SELECT ?w (COUNT(DISTINCT ?s) AS ?c) WHERE {
+              ?w coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs coso:observedAtPoint ?w ;
+                   coso:ofDSSToxSubstance ?s ;
+                   coso:hasResult ?r .
+              ?r coso:measurementValue ?v .
+              FILTER(isNumber(?v))
+            } GROUP BY ?w
+          }
+          # Max count subquery
+          {
+            SELECT (MAX(?c_max) AS ?maxC) WHERE {
+              {
+                SELECT (COUNT(DISTINCT ?s_max) AS ?c_max) WHERE {
+                  ?w_max coso:ofFeatureType me_egad:featureType.PWSW .
+                  ?obs_max coso:observedAtPoint ?w_max ;
+                         coso:ofDSSToxSubstance ?s_max ;
+                         coso:hasResult ?r_max .
+                  ?r_max coso:measurementValue ?v_max .
+                  FILTER(isNumber(?v_max))
+                } GROUP BY ?w_max
+              }
+            }
+          }
+          FILTER(?c = ?maxC)
+          BIND(?w AS ?well)
+        }
+      }
+      
+      # Treatment process part
+      ?process a ext:TDBTreatmentProcess ;
+               rdfs:label ?processName .
+      
+      # For every substance detected at the well, the process must have a result >= 90%
+      # Use the "no substance exists that is NOT treated" logic.
+      FILTER NOT EXISTS {
+        ?obs_well coso:observedAtPoint ?well ;
+                  coso:ofDSSToxSubstance ?s_well ;
+                  coso:hasResult ?r_well .
+        ?r_well coso:measurementValue ?v_well .
+        FILTER(isNumber(?v_well))
+        
+        FILTER NOT EXISTS {
+          ?res ext:hasTreatmentProcess ?process ;
+               ext:hasContaminant ?tdbS ;
+               ext:hasRemovalScale ?scale ;
+               ext:hasRemovalType ?type ;
+               ext:removalValue ?rv .
+          ?s_well owl:sameAs ?tdbS .
+          ?scale rdfs:label "Full" .
+          ?type rdfs:label "Percent Removal" .
+          FILTER(?rv >= 90)
+        }
+      }
+    }
+    ```
+
+    *   `SELECT` inside `FILTER NOT EXISTS` is definitely the cause of the "ENCODE_FOR_URI" error (or similar parser failures) because `FILTER NOT EXISTS` expects a BGP (Basic Graph Pattern) or a group, and `SELECT` starts a query.
+    *   The logic `FILTER NOT EXISTS { ... FILTER NOT EXISTS { ... } }` is valid SPARQL.
+    *   The subquery for `?maxC` is valid.
+    *   The `?s_well owl:sameAs ?tdbS` part: The crosswalk is implied. In these datasets, substances are mapped via `owl:sameAs`.
+
+    *   Prefixes: All needed prefixes included.
+    *   Variable names: `?processName`.
+    *   Logic:
+        1.  Identify `?well` (PWSW) with max distinct detected PFAS (`coso:ofDSSToxSubstance`).
+        2.  Identify treatment process `?process` that for *every* such substance has a `TDBRemovalResult` with `ext:hasRemovalScale` "Full", `ext:hasRemovalType` "Percent Removal", and `ext:removalValue` $\ge 90$.
+
+    *Wait, let's check the scale/type labels.*
+    - `ext:scaleFull` has label "Full".
+    - `ext:removalTypePercent` has label "Percent Removal".
+    - TDB data shows `data:removalScale.Full` and `data:removalType.Percent_Removal`. The labels in the example data are "Full" and "Percent Removal".
+    - The `ext:TDBRemovalResult` links to these.
+
+    *Self-Correction on the "most distinct PFAS" logic:*
+    The `SELECT ?well` part:
+    ```sparql
+    {
+      SELECT ?well WHERE {
+        {
+          SELECT ?w (COUNT(DISTINCT ?s) AS ?c) WHERE {
+            ?w coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs coso:observedAtPoint ?w ;
+                 coso:ofDSSToxSubstance ?s ;
+                 coso:hasResult ?r .
+            ?r coso:measurementValue ?v .
+            FILTER(isNumber(?v))
+          } GROUP BY ?w
+        }
+        {
+          SELECT (MAX(?c_max) AS ?maxC) WHERE {
+            {
+              SELECT (COUNT(DISTINCT ?s_max) AS ?c_max) WHERE {
+                ?w_max coso:ofFeatureType me_egad:featureType.PWSW .
+                ?obs_max coso:observedAtPoint ?w_max ;
+                       coso:ofDSSToxSubstance ?s_max ;
+                       coso:hasResult ?r_max .
+                ?r_max coso:measurementValue ?v_max .
+                FILTER(isNumber(?v_max))
+              } GROUP BY ?w_max
+            }
+          }
+        }
+        FILTER(?c = ?maxC)
+        BIND(?w AS ?well)
+      }
+    }
+    ```
+    Is this legal?
+    - Inner subquery 1 returns `?w` and `?c`.
+    - Inner subquery 2 returns `?maxC`.
+    - The outer block joins them and filters `?c = ?maxC`.
+    - Yes, this is standard SPARQL 1.1.
+
+    One detail: "Private drinking-water well: a sample point whose feature type is `me_egad:featureType.PWSW`".
+    `me_egad_data:d.egad.samplePoint.102942 coso:ofFeatureType me_egad:featureType.PWSW`.
+    Correct.
+
+    Another detail: "Detected: the result's `coso:measurementValue` is a number".
+    Correct.

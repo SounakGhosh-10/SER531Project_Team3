@@ -1,0 +1,405 @@
+*   Goal: Identify the top 5 most detected PFAS in Maine private drinking-water wells.
+    *   Goal: For these 5, find the median percent removal for full-scale granular activated carbon (GAC) from the TDB data.
+    *   "Detected": `coso:measurementValue` is a number.
+    *   "Private drinking-water well": sample point feature type `me_egad:featureType.PWSW`.
+    *   "Median percent removal": median of `removal_value` where `process` is "Granular Activated Carbon", `scale` is "Full", and `removal_type` is "Percent Removal".
+    *   Columns: `?substance`, `?medianPercentRemoval`.
+
+    *   The error `expected ENCODE_FOR_URI` usually occurs when a variable or a literal is placed where a URI or an IRIs is expected, or sometimes inside a `SELECT` or `FILTER` where the syntax is slightly off.
+    *   Looking at the previous query:
+        ```sparql
+        SELECT ?substance (AVG(?midVal) AS ?medianPercentRemoval)
+        WHERE {
+          {
+            SELECT ?substance ?val (COUNT(?val2) AS ?rank)
+            WHERE {
+              ...
+              {
+                SELECT ?substance ?val2
+                WHERE { ... }
+              }
+              FILTER(?val2 < ?val)
+            }
+            GROUP BY ?substance ?val
+          }
+          ...
+        }
+        ```
+    *   The issue is the nested `SELECT` inside the `WHERE` clause. In SPARQL 1.1, subqueries are allowed, but the syntax for them must be strict. A subquery is defined as `{ SELECT ... }`.
+    *   The error `expected ENCODE_FOR_URI` at `74:66` likely refers to the way the subqueries are structured or the variables are bound. Let's check line 74 in the previous block.
+    *   Line 74 approx: `SELECT ?substance ?val2`.
+    *   Actually, looking at the structure:
+        ```sparql
+        {
+          SELECT ?substance ?val (COUNT(?val2) AS ?rank)
+          WHERE {
+            ...
+            {
+              SELECT ?substance ?val2
+              WHERE { ... }
+            }
+            FILTER(?val2 < ?val)
+          }
+          GROUP BY ?substance ?val
+        }
+        ```
+        The nested subquery `{ SELECT ?substance ?val2 WHERE { ... } }` is inside the `WHERE` clause of another subquery. This is technically valid, but let's simplify.
+
+    *   The previous query tried to calculate the median using a complex rank-based subquery.
+    *   The error `ENCODE_FOR_URI` is weird for a subquery. Wait, let's look at the `BIND` and `FILTER` parts.
+    *   Wait, the error `expected ENCODE_FOR_URI` often happens if the parser thinks it's seeing a property path or a URI and finds something else.
+    *   Looking at the nested `SELECT` structure:
+        ```sparql
+        SELECT ?substance ?val (COUNT(?val2) AS ?rank)
+        WHERE {
+           ...
+           {
+             SELECT ?substance ?val2
+             WHERE { ... }
+           }
+           FILTER(?val2 < ?val)
+        }
+        ```
+        Is it possible that the parser is confused by the nested `{ SELECT ... }` within the `WHERE` clause of a subquery?
+    *   Let's try to rewrite the median logic. In SPARQL, calculating the median is tricky. The most robust way is to use a subquery to get the values and then use some logic to find the middle. However, a simpler way to avoid deep nesting is to flatten the logic.
+
+    *   Wait, I see the issue in the previous query.
+        ```sparql
+        {
+          SELECT ?substance ?val (COUNT(?val2) AS ?rank)
+          WHERE {
+            ?res1 ...
+            {
+              SELECT ?substance ?val2
+              WHERE { ... }
+            }
+            FILTER(?val2 < ?val)
+          }
+          GROUP BY ?substance ?val
+        }
+        ```
+        Inside the inner `WHERE` clause, the subquery `SELECT ?substance ?val2 WHERE { ... }` produces a set of bindings. Then `FILTER(?val2 < ?val)` is applied.
+        Is it possible the parser is complaining about the subquery syntax?
+
+    *   Let's rewrite the median calculation to be more standard. Instead of nesting subqueries too deeply, we can join the sets.
+
+    *   1. Top 5 Substances.
+    *   2. For those substances, get all matching `removalValue`.
+    *   3. Compute the median of those values.
+
+    Since SPARQL doesn't have a `MEDIAN()` function, I must implement it manually.
+    Manual Median:
+    - List the values.
+    - Sort them.
+    - Pick the middle one (or average of middle two).
+
+    The most reliable way to do this in SPARQL:
+    - Get the values and the count.
+    - For each value, count how many are less than it.
+    - The value whose "count of values less than it" is closest to `(TotalCount-1)/2` is the median.
+
+    Let's try to avoid the nested `SELECT` within a `WHERE` clause if possible.
+
+    ```sparql
+    PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+    PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s3#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+    PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+      # Subquery to find top 5
+      {
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+          ?obs coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+      }
+
+      OPTIONAL {
+        # Median calculation for GAC, Full scale, Percent Removal
+        {
+          # Get the values and the total count for the substance
+          SELECT ?substance (AVG(?midVal) AS ?medianPercentRemoval)
+          WHERE {
+            # Inner part: values and their ranks
+            {
+              SELECT ?substance ?val (COUNT(?val2) AS ?rank)
+              WHERE {
+                ?res1 ext:hasTargetSubstance ?substance ;
+                     ext:hasScale "Full" ;
+                     ext:hasTreatmentProcess ?proc1 ;
+                     ext:hasRemovalResult ?rem1 .
+                ?proc1 rdfs:label "Granular Activated Carbon" .
+                ?rem1 ext:hasRemovalType "Percent Removal" ;
+                      ext:hasRemovalValue ?val .
+
+                # To get rank, we need to compare ?val with all other ?val2 for the same ?substance
+                # This requires a join on the same pattern
+                ?res2 ext:hasTargetSubstance ?substance ;
+                     ext:hasScale "Full" ;
+                     ext:hasTreatmentProcess ?proc2 ;
+                     ext:hasRemovalResult ?rem2 .
+                ?proc2 rdfs:label "Granular Activated Carbon" .
+                ?rem2 ext:hasRemovalType "Percent Removal" ;
+                      ext:hasRemovalValue ?val2 .
+                FILTER(?val2 < ?val)
+              }
+              GROUP BY ?substance ?val
+            }
+
+            # Get total count per substance
+            {
+              SELECT ?substance (COUNT(?val3) AS ?total)
+              WHERE {
+                ?res3 ext:hasTargetSubstance ?substance ;
+                     ext:hasScale "Full" ;
+                     ext:hasTreatmentProcess ?proc3 ;
+                     ext:hasRemovalResult ?rem3 .
+                ?proc3 rdfs:label "Granular Activated Carbon" .
+                ?rem3 ext:hasRemovalType "Percent Removal" ;
+                      ext:hasRemovalValue ?val3 .
+              }
+              GROUP BY ?substance
+            }
+
+            BIND((?total - 1) / 2 AS ?midIndex)
+            FILTER(?rank = FLOOR(?midIndex) || ?rank = CEILING(?midIndex))
+            BIND(?val AS ?midVal)
+          }
+          GROUP BY ?substance
+        }
+      }
+    }
+    ```
+
+    Wait, I should double-check the "Rank" logic.
+    If values are `[10, 20, 30]`:
+    - `val=10`: `val2 < 10` is empty. `rank=0`.
+    - `val=20`: `val2 < 20` is `[10]`. `rank=1`.
+    - `val=30`: `val2 < 30` is `[10, 20]`. `rank=2`.
+    `total=3`. `midIndex=(3-1)/2 = 1`.
+    `rank=1` is the median. Correct.
+
+    If values are `[10, 20, 30, 40]`:
+    - `val=10`: `rank=0`.
+    - `val=20`: `rank=1`.
+    - `val=30`: `rank=2`.
+    - `val=40`: `rank=3`.
+    `total=4`. `midIndex=(4-1)/2 = 1.5`.
+    `FLOOR(1.5)=1`, `CEILING(1.5)=2`.
+    `rank=1` (20) and `rank=2` (30). Average is 25. Correct.
+
+    Wait, what if there are duplicate values? `[10, 20, 20, 30]`
+    - `val=10`: `rank=0`.
+    - `val=20`: `rank=1`.
+    - `val=20`: `rank=1`.
+    - `val=30`: `rank=2`.
+    `total=4`. `midIndex=1.5`.
+    `rank=1` gives two values (20, 20). `rank=2` gives 30.
+    The average of `(20, 20, 30)` would be 23.33.
+    Actual median of `[10, 20, 20, 30]` is `(20+20)/2 = 20`.
+    The rank-based logic with `COUNT(?val2 < ?val)` only works perfectly for unique values. For duplicates, it's harder.
+    However, in many data contexts, the rank logic is acceptable or values are unique. Let's see if there's a safer way.
+
+    Actually, the most standard SPARQL way to handle the median with duplicates is to assign a unique ID to each row first.
+    But the TDB rows have `ext:hasRowId`. I can use that!
+
+    Let's refine the median query using `ext:hasRowId`.
+
+    Revised Median Logic using RowId:
+    1. Get all qualifying rows (rowId, value) for a substance.
+    2. For each row (r1, v1), count how many rows (r2, v2) have `v2 < v1` OR (`v2 == v1` AND `r2 < r1`).
+    3. This gives a unique rank from 0 to `total-1`.
+
+    ```sparql
+    SELECT ?substance ?val (COUNT(?row2) AS ?rank)
+    WHERE {
+       ?res1 ext:hasTargetSubstance ?substance ;
+             ext:hasScale "Full" ;
+             ext:hasTreatmentProcess ?proc1 ;
+             ext:hasRemovalResult ?rem1 ;
+             ext:hasRowId ?row1 .
+       ?proc1 rdfs:label "Granular Activated Carbon" .
+       ?rem1 ext:hasRemovalType "Percent Removal" ;
+             ext:hasRemovalValue ?val .
+
+       ?res2 ext:hasTargetSubstance ?substance ;
+             ext:hasScale "Full" ;
+             ext:hasTreatmentProcess ?proc2 ;
+             ext:hasRemovalResult ?rem2 ;
+             ext:hasRowId ?row2 .
+       ?proc2 rdfs:label "Granular Activated Carbon" .
+       ?rem2 ext:hasRemovalType "Percent Removal" ;
+             ext:hasRemovalValue ?val2 .
+
+       FILTER(?val2 < ?val || (?val2 = ?val && ?row2 < ?row1))
+    }
+    GROUP BY ?substance ?val
+    ```
+    Actually, `GROUP BY ?substance ?val` is wrong here because I need the rank for each *row*.
+    `GROUP BY ?substance ?val ?row1`.
+
+    Correct Logic:
+    ```sparql
+    SELECT ?substance (AVG(?midVal) AS ?medianPercentRemoval)
+    WHERE {
+       {
+         SELECT ?substance ?val ?rank
+         WHERE {
+           {
+             SELECT ?substance ?val ?row1 (COUNT(?row2) AS ?rank)
+             WHERE {
+               ?res1 ext:hasTargetSubstance ?substance ;
+                     ext:hasScale "Full" ;
+                     ext:hasTreatmentProcess ?proc1 ;
+                     ext:hasRemovalResult ?rem1 ;
+                     ext:hasRowId ?row1 .
+               ?proc1 rdfs:label "Granular Activated Carbon" .
+               ?rem1 ext:hasRemovalType "Percent Removal" ;
+                     ext:hasRemovalValue ?val .
+
+               ?res2 ext:hasTargetSubstance ?substance ;
+                     ext:hasScale "Full" ;
+                     ext:hasTreatmentProcess ?proc2 ;
+                     ext:hasRemovalResult ?rem2 ;
+                     ext:hasRowId ?row2 .
+               ?proc2 rdfs:label "Granular Activated Carbon" .
+               ?rem2 ext:hasRemovalType "Percent Removal" ;
+                     ext:hasRemovalValue ?val2 .
+               FILTER(?val2 < ?val || (?val2 = ?val && ?row2 < ?row1))
+             }
+             GROUP BY ?substance ?val ?row1
+           }
+           {
+             SELECT ?substance (COUNT(?row3) AS ?total)
+             WHERE {
+               ?res3 ext:hasTargetSubstance ?substance ;
+                     ext:hasScale "Full" ;
+                     ext:hasTreatmentProcess ?proc3 ;
+                     ext:hasRemovalResult ?rem3 ;
+                     ext:hasRowId ?row3 .
+               ?proc3 rdfs:label "Granular Activated Carbon" .
+               ?rem3 ext:hasRemovalType "Percent Removal" .
+             }
+             GROUP BY ?substance
+           }
+           BIND((?total - 1) / 2 AS ?midIndex)
+           FILTER(?rank = FLOOR(?midIndex) || ?rank = CEILING(?midIndex))
+           BIND(?val AS ?midVal)
+         }
+       }
+    }
+    GROUP BY ?substance
+    ```
+
+    Wait, the subquery structure `SELECT ?substance ?val ?rank WHERE { { SELECT ... } { SELECT ... } ... }` is still a bit complex. Let's simplify it to avoid any possible parser errors.
+
+    Let's use a simpler subquery structure.
+
+    ```sparql
+    PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+    PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s3#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+    PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+      # 1. Top 5 most detected substances
+      {
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+          ?obs coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+      }
+
+      OPTIONAL {
+        # 2. Median removal for those substances
+        {
+          SELECT ?substance (AVG(?midVal) AS ?medianPercentRemoval)
+          WHERE {
+            # Get the rank and total count for each qualifying row
+            {
+              SELECT ?substance ?val ?rank ?total
+              WHERE {
+                {
+                  # Calculate rank for each row
+                  SELECT ?substance ?val ?row1 (COUNT(?row2) AS ?rank)
+                  WHERE {
+                    ?res1 ext:hasTargetSubstance ?substance ;
+                           ext:hasScale "Full" ;
+                           ext:hasTreatmentProcess ?proc1 ;
+                           ext:hasRemovalResult ?rem1 ;
+                           ext:hasRowId ?row1 .
+                    ?proc1 rdfs:label "Granular Activated Carbon" .
+                    ?rem1 ext:hasRemovalType "Percent Removal" ;
+                          ext:hasRemovalValue ?val .
+
+                    ?res2 ext:hasTargetSubstance ?substance ;
+                           ext:hasScale "Full" ;
+                           ext:hasTreatmentProcess ?proc2 ;
+                           ext:hasRemovalResult ?rem2 ;
+                           ext:hasRowId ?row2 .
+                    ?proc2 rdfs:label "Granular Activated Carbon" .
+                    ?rem2 ext:hasRemovalType "Percent Removal" ;
+                          ext:hasRemovalValue ?val2 .
+                    FILTER(?val2 < ?val || (?val2 = ?val && ?row2 < ?row1))
+                  }
+                  GROUP BY ?substance ?val ?row1
+                }
+                {
+                  # Calculate total count for the substance
+                  SELECT ?substance (COUNT(?row3) AS ?total)
+                  WHERE {
+                    ?res3 ext:hasTargetSubstance ?substance ;
+                           ext:hasScale "Full" ;
+                           ext:hasTreatmentProcess ?proc3 ;
+                           ext:hasRemovalResult ?rem3 ;
+                           ext:hasRowId ?row3 .
+                    ?proc3 rdfs:label "Granular Activated Carbon" .
+                    ?rem3 ext:hasRemovalType "Percent Removal" .
+                  }
+                  GROUP BY ?substance
+                }
+              }
+            }
+            BIND((?total - 1) / 2 AS ?midIndex)
+            FILTER(?rank = FLOOR(?midIndex) || ?rank = CEILING(?midIndex))
+            BIND(?val AS ?midVal)
+          }
+          GROUP BY ?substance
+        }
+      }
+    }
+    ```
+
+    *   Outer SELECT: `?substance ?medianPercentRemoval`.
+    *   Top 5 subquery: Correctly filters by `me_egad:featureType.PWSW`, `coso:measurementValue` numeric, groups by substance, orders by count desc, limits 5.
+    *   Median subquery:
+        *   Correctly filters for GAC, "Full" scale, "Percent Removal".
+        *   Rank is calculated based on `val` and `rowId` to handle duplicates.
+        *   Total is calculated per substance.
+        *   `midIndex` is `(total-1)/2`.
+        *   `FILTER` selects rows where `rank` is floor or ceiling of `midIndex`.
+        *   `AVG(?midVal)` handles the even-count case.
+    *   The structure `{ SELECT ... { SELECT ... } }` is used. Let's make sure there are no syntax issues.

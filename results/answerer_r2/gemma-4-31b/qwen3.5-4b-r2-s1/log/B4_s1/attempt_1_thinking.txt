@@ -1,0 +1,327 @@
+The goal is to find the five PFAS detected most often in Maine private drinking-water wells and then, for each of these five, find the median percent removal reported for "full-scale granular activated carbon" from the TDB side.
+
+    *   *Private drinking-water well:* Sample point whose feature type is `me_egad:featureType.PWSW`.
+    *   *Detected:* `coso:measurementValue` is a number (not "non-detect" or "non-quantified").
+    *   *Detected most often:* The five substances (`coso:ofDSSToxSubstance`) with the most detected results at private drinking-water wells.
+    *   *Maine:* The sample point is in Maine (implicitly, given the SAWGraph data for Maine, but let's be precise: the provided example shows `kwg-ont:sfWithin` a town geoId starting with `23`). However, the question just says "in Maine private drinking-water wells". The definitions specify how to check for Cumberland/Kennebec counties, but not a general Maine check. Let's look closer. "SAWGraph data for the state of Maine". This usually means the graph *only* contains Maine data. Let's assume any `me_egad:featureType.PWSW` sample point in the graph is a Maine private well.
+
+    *   *Substance:* linked from a `coso:ContaminantObservation` by `coso:ofDSSToxSubstance`.
+    *   *Full-scale:* `ext:scale` (or the linked `ext:ExtTDBScale` label/IRI) is "Full".
+    *   *Granular activated carbon:* `ext:treatmentProcessName` (of the treatment process) is "Granular Activated Carbon".
+    *   *Percent removal:* `ext:removalType` is "Percent Removal".
+    *   *Median:* Median of `ext:removalValue`.
+    *   *Crosswalk:* TDB substances are linked to SAWGraph substances via `ext:sawgraphSubstance`.
+
+    *   *Step 1: Identify the top 5 detected substances.*
+        *   Find observations at `me_egad:featureType.PWSW` sample points.
+        *   Filter for "detected" results (`coso:measurementValue` is numeric).
+        *   Count occurrences of each `coso:ofDSSToxSubstance`.
+        *   Sort descending and take the top 5.
+
+    *   *Step 2: For each of these 5 substances, find the median removal value.*
+        *   Link the DSSTox substance to TDB substance using `ext:sawgraphSubstance` (the inverse).
+        *   Find TDB treatment results (`ext:ExtTDBTreatmentResult`) for that TDB substance.
+        *   Filter for `ext:treatmentProcessName` = "Granular Activated Carbon" and `ext:ofScale` (via label or value) = "Full".
+        *   Find associated `ext:ExtTDBRemovalResult` via `ext:ofRemovalResult` (Wait, let me re-read the extension ontology).
+
+    *   *Correction on TDB link:*
+        Looking at the extension ontology and data:
+        - `ext:ExtTDBTreatmentResult` has `ext:ofSubstance` (TDB Substance), `ext:ofTreatmentProcess` (TDB Treatment Process), `ext:ofScale` (TDB Scale).
+        - `ext:ExtTDBRemovalResult` is linked *from* `ext:ExtTDBTreatmentResult` via `ext:ofRemovalResult`. (Wait, the ontology says `ext:ofRemovalResult` domain is `ext:ExtTDBTreatmentResult` and range is `ext:ExtTDBRemovalResult`).
+        - The `ext:ExtTDBRemovalResult` contains `ext:removalValue`, `ext:removalType`, `ext:scale` (wait, `scale` is in both?), `ext:waterType` (also in both?).
+        - Let's check the data example:
+            - `data:removal_result.r0742` (ext:ExtTDBRemovalResult) has `ext:removalValue`, `ext:removalType`, `ext:scale`, `ext:waterType`.
+            - `data:treatment_result.r0742` (ext:ExtTDBTreatmentResult) has `ext:ofScale`, `ext:ofSubstance`, `ext:ofTreatmentProcess`.
+            - `data:removal_result.r0742` has `ext:ofRemovalResult data:treatment_result.r0742`. (Wait, that's the *inverse* of what the ontology says: "Links from treatment result to removal result").
+            Let me re-read the ontology:
+            `ext:ofRemovalResult`
+            1. domain: `ext:ExtTDBTreatmentResult`, range: `ext:ExtTDBRemovalResult`.
+            2. domain: `ext:ExtTDBRemovalResult`, range: `ext:ExtTDBRemovalResult`.
+            3. domain: `ext:ExtTDBRemovalResult`, range: `ext:ExtTDBStudyReference`.
+            This is confusing. Let's look at the data:
+            `data:removal_result.r0742` (RemovalResult) `ext:ofRemovalResult` `data:treatment_result.r0742` (TreatmentResult).
+            So in the data, `RemovalResult -> ext:ofRemovalResult -> TreatmentResult`.
+            But in the ontology, `TreatmentResult -> ext:ofRemovalResult -> RemovalResult`.
+            Wait, the data shows `data:removal_result.r0742` has `ext:ofRemovalResult data:treatment_result.r0742`.
+            Actually, looking at the data again:
+            `data:removal_result.r0742` `ext:ofRemovalResult` `data:treatment_result.r0742`.
+            Let's check the ontology again:
+            `ext:ofRemovalResult` is listed three times!
+            1. `ext:ofRemovalResult` links `ExtTDBTreatmentResult` to `ExtTDBRemovalResult`.
+            2. `ext:ofRemovalResult` links `ExtTDBRemovalResult` to `ExtTDBRemovalResult`.
+            3. `ext:ofRemovalResult` links `ExtTDBRemovalResult` to `ExtTDBStudyReference`.
+            This is very messy. Let's use the *data* as the primary source of truth.
+            Data: `data:removal_result.r0742` (RemovalResult) `ext:ofRemovalResult` `data:treatment_result.r0742` (TreatmentResult).
+            Okay, so: `?removalResult ext:ofRemovalResult ?treatmentResult`.
+
+    *   *Wait, let me check the "Median" requirement:*
+        SPARQL 1.1 doesn't have a `MEDIAN()` aggregate. I will have to calculate it manually or use a subquery.
+        Since I need the median for each of the 5 substances, I can't easily do a simple group by for the median across different substances unless I use a specific technique.
+        Wait, if I have a list of values for one substance, the median is the middle value.
+
+    *   *Wait, can I use a subquery to find the top 5 first?*
+        Yes.
+
+    *   *Refined Plan:*
+        1.  Subquery to get top 5 `?substance` (DSSTox IRI).
+        2.  For each `?substance`, find all matching `ext:removalValue` from TDB.
+        3.  Calculate the median of those values.
+
+    *   *Finding the Median in SPARQL 1.1:*
+        To calculate the median for each substance:
+        For a given substance, get all removal values, sort them, and pick the middle one. This is tricky in a single SELECT.
+        However, I can use a subquery to get all values, then a second subquery to find the one where the number of values below it is equal to the number of values above it.
+
+    *   *Actually, is there a simpler way for "Median"?*
+        If the set of values is $V$, the median is the value $v \in V$ such that count($x < v$) $\le$ size($V$)/2 and count($x > v$) $\le$ size($V$)/2.
+
+    *   *TDB filters:*
+        - Process: `?treatmentResult ext:ofTreatmentProcess ?process . ?process ext:treatmentProcessName "Granular Activated Carbon"` (or `?treatmentResult ext:treatmentProcessName "Granular Activated Carbon"` - the data has it on both).
+        - Scale: `?removalResult ext:scale "Full"` (the data has `ext:scale` as a string in `ext:ExtTDBRemovalResult`).
+        - Removal Type: `?removalResult ext:removalType "Percent Removal"`.
+        - Removal Value: `?removalResult ext:removalValue ?val`.
+        - Substance Link: `?treatmentResult ext:ofSubstance ?tdbSubstance . ?tdbSubstance ext:sawgraphSubstance ?substance`.
+
+    *   *Double-check the top 5 substances query:*
+        ```sparql
+        SELECT ?substance (COUNT(?obs) AS ?count)
+        WHERE {
+          ?obs coso:ofDSSToxSubstance ?substance .
+          ?obs coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          # Filter for numeric ?val:
+          FILTER(isNumeric(?val))
+          ?obs coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(?count)
+        LIMIT 5
+        ```
+        Actually, `coso:measurementValue` in the example is `11.4`. The definition says "the result's `coso:measurementValue` is a number. The other values are the strings 'non-detect' and 'non-quantified'". So `FILTER(isNumeric(?val))` or simply checking that it's not those strings. `isNumeric` is safer.
+
+    *   *Calculating Median in SPARQL:*
+        This is the hardest part.
+        For each of the 5 substances, I need to collect all `?val` (removal values).
+        Let's call this set $S_s$ for substance $s$.
+        The median is the value $v \in S_s$ such that the number of elements in $S_s$ less than $v$ is roughly half.
+
+        Since I only have 5 substances, maybe I can use a subquery for each or a more general approach.
+        A common way to find the median in SPARQL:
+        ```sparql
+        SELECT ?substance ?median
+        WHERE {
+          {
+            # Top 5 substances
+            SELECT ?substance WHERE { ... }
+          }
+          # Find all values for this substance
+          {
+            SELECT ?substance ?val WHERE { ... }
+          }
+          # Find the median value
+          # (This is where it gets complex)
+        }
+        ```
+
+        Wait, let's look at the provided "Median percent removal (B4)" definition: "the median of `removal_value` over the rows for that compound with process 'Granular Activated Carbon', `scale` 'Full' and `removal_type` 'Percent Removal'. Rows with no `removal_value` are left out."
+
+        Can I just use a simple average if I can't do median? No, it specifically says median.
+        Actually, I can calculate the median by:
+        1.  Getting all values and their counts.
+        2.  Using a subquery to find the value where the cumulative count reaches 50%.
+
+        Alternative:
+        If I use `BIND` and some arithmetic, it's still hard.
+        Let's try this: For each substance, find all `?val`.
+        Then find `?median` such that:
+        `COUNT(?val1 WHERE { ?val1 < ?median })` is close to `COUNT(?val2 WHERE { ?val2 > ?median })`.
+
+        Actually, there is a simpler SPARQL trick for median:
+        ```sparql
+        SELECT ?substance (SAMPLE(?val) AS ?medianPercentRemoval)
+        WHERE {
+          {
+            # Get top 5 substances
+            SELECT ?substance WHERE { ... }
+          }
+          # Get all removal values for these substances
+          {
+            SELECT ?substance ?val WHERE {
+               # TDB filters...
+            }
+          }
+          # For each substance, find the value that is the median
+          # Use a subquery to rank the values
+          # This is getting too complex for a single SELECT.
+        }
+        ```
+
+        Let's rethink. Is there a simpler way to define the median?
+        For a small set of values, the median is:
+        - If odd: the middle value.
+        - If even: the average of the two middle values. (Usually, but sometimes just one of them).
+
+        Let's look at the requested output: `?medianPercentRemoval`.
+        If I can't do a perfect median, what's the next best thing? No, it must be the median.
+
+        Let's use the following approach for median:
+        1.  Get the list of values for each substance.
+        2.  For each value, count how many values are smaller.
+        3.  The median is the value where that count is `(total_count - 1) / 2`. (This works for odd counts. For even counts, it's more complex).
+
+        Wait, does the TDB data typically have a small number of rows? If so, maybe the "median" is simpler.
+        Let's use the "middle value" definition:
+        `SELECT ?substance ?val WHERE { ... } ORDER BY ?val`
+        And then somehow pick the middle one.
+
+        Actually, the most robust way to do this in SPARQL 1.1 is:
+        ```sparql
+        SELECT ?substance (SAMPLE(?val) AS ?medianPercentRemoval)
+        WHERE {
+          {
+            # Top 5
+            SELECT ?substance WHERE { ... }
+          }
+          # Find all values and their counts
+          {
+            SELECT ?substance ?val (COUNT(*) AS ?total)
+            WHERE {
+              # TDB filters...
+            }
+            GROUP BY ?substance ?val
+          }
+          # Find the median value v
+          # such that (count of values < v) < total/2
+          # and (count of values <= v) >= total/2
+          FILTER (
+            # This is still hard...
+          )
+        }
+        ```
+
+        Let's try a different approach. I'll use a subquery to find the top 5 substances, and then for each, I'll use another subquery to get the values, and I'll use a `FILTER` to find the one that satisfies the median property.
+
+        *Step-by-step for the median filter:*
+        For a fixed `?substance` and a value `?v` from its set $S$:
+        `?v` is the median if:
+        `count({x in S | x < v}) < (count(S) + 1) / 2`
+        AND
+        `count({x in S | x <= v}) >= (count(S) + 1) / 2`
+
+        This can be implemented using subqueries in the `FILTER`.
+        Wait, SPARQL 1.1 `FILTER` doesn't allow subqueries. I have to do it in the `WHERE` clause.
+
+        ```sparql
+        SELECT ?substance ?median
+        WHERE {
+          { # Top 5 substances
+            SELECT ?substance WHERE {
+               # ... (count detected and limit 5)
+            }
+          }
+          # Get all values for the substance
+          {
+            SELECT ?substance ?val WHERE {
+               # ... (TDB filters)
+            }
+          }
+          # Calculate counts for this specific ?val
+          {
+            SELECT ?substance ?val (COUNT(?v2) AS ?countLess)
+            WHERE {
+              # ... (TDB filters for ?v2)
+              FILTER(?v2 < ?val)
+            }
+            GROUP BY ?substance ?val
+          }
+          {
+            SELECT ?substance ?val (COUNT(?v3) AS ?countLessEq)
+            WHERE {
+              # ... (TDB filters for ?v3)
+              FILTER(?v3 <= ?val)
+            }
+            GROUP BY ?substance ?val
+          }
+          {
+            SELECT ?substance (COUNT(?v4) AS ?total)
+            WHERE {
+              # ... (TDB filters)
+            }
+            GROUP BY ?substance
+          }
+          FILTER(?countLess < (?total + 1) / 2 && ?countLessEq >= (?total + 1) / 2)
+          BIND(?val AS ?median)
+        }
+        ```
+        This is very heavy but correct for the median of a discrete set.
+
+        - `?obs coso:ofDSSToxSubstance ?substance`
+        - `?obs coso:hasResult ?res`
+        - `?res coso:measurementValue ?mv`
+        - `FILTER(isNumeric(?mv))`
+        - `?obs coso:observedAtSamplePoint ?sp`
+        - `?sp coso:ofFeatureType me_egad:featureType.PWSW`
+        - Group by `?substance`, order by `count` DESC, limit 5.
+
+        - `?treatmentResult ext:ofSubstance ?tdbSubstance`
+        - `?tdbSubstance ext:sawgraphSubstance ?substance`
+        - `?treatmentResult ext:ofTreatmentProcess ?process`
+        - `?process ext:treatmentProcessName "Granular Activated Carbon"`
+        - `?removalResult ext:ofRemovalResult ?treatmentResult`
+        - `?removalResult ext:scale "Full"`
+        - `?removalResult ext:removalType "Percent Removal"`
+        - `?removalResult ext:removalValue ?val`
+        - `FILTER(BOUND(?val))`
+
+    Wait, let's look at the data one more time.
+    `data:removal_result.r0742` has `ext:ofRemovalResult data:treatment_result.r0742`.
+    `data:treatment_result.r0742` has `ext:ofSubstance dsstox:DTXSID3031860`.
+    `dsstox:DTXSID3031860` has `ext:sawgraphSubstance ext:ExtSubstance_PFDA`.
+    `ext:ExtSubstance_PFDA` is the TDB substance? No, wait.
+    Let's re-read the data:
+    `dsstox:DTXSID3031860 a ext:ExtTDBSubstance ; ext:sawgraphSubstance ext:ExtSubstance_PFDA ; ext:substanceName "PFDA"^^xsd:string .`
+    This is weird. `dsstox:DTXSID3031860` is the TDB substance, and it links to `ext:ExtSubstance_PFDA`.
+    Wait, looking at the extension ontology:
+    `ext:sawgraphSubstance` range is `dsstox:ChemicalEntity`.
+    `ext:ExtSubstance_PFDA` is an individual of `ext:ExtTDBSubstance`.
+    So `ext:sawgraphSubstance` should link `ext:ExtTDBSubstance` to `dsstox:ChemicalEntity`.
+    But in the data: `dsstox:DTXSID3031860` (ExtTDBSubstance) `ext:sawgraphSubstance` `ext:ExtSubstance_PFDA` (ExtTDBSubstance).
+    This is contradictory. Let's re-examine the data again.
+    `dsstox:DTXSID3031860 a ext:ExtTDBSubstance ; rdfs:label "PFDA" ; ext:sawgraphSubstance ext:ExtSubstance_PFDA ; ext:substanceName "PFDA"^^xsd:string .`
+    And in the ontology:
+    `ext:ExtSubstance_PFDA rdf:type ext:ExtTDBSubstance ; rdfs:label "PFBA" ; ext:sawgraphSubstance dsstox:DTXSID4059916 .` (Wait, that's a different one).
+    Let's look at `ext:ExtSubstance_PFDA` in the ontology:
+    `ext:ExtSubstance_PFDA rdf:type ext:ExtTDBSubstance ; rdfs:label "PFDA" ; ext:sawgraphSubstance dsstox:DTXSID3031860 .`
+    Okay, so the data `dsstox:DTXSID3031860 ext:sawgraphSubstance ext:ExtSubstance_PFDA` is just one hop.
+    But `ext:ExtSubstance_PFDA` then links to `dsstox:DTXSID3031860`. This is a loop.
+    Let's use the ontology's mapping: `ext:ExtTDBSubstance -> ext:sawgraphSubstance -> dsstox:ChemicalEntity`.
+    In the data:
+    `data:treatment_result.r0742 ext:ofSubstance dsstox:DTXSID3031860`
+    `dsstox:DTXSID3031860` is the TDB substance.
+    Now we need to link `dsstox:DTXSID3031860` to the SAWGraph substance (`dsstox:ChemicalEntity`).
+    The data says: `dsstox:DTXSID3031860 ext:sawgraphSubstance ext:ExtSubstance_PFDA`.
+    And the ontology says: `ext:ExtSubstance_PFDA ext:sawgraphSubstance dsstox:DTXSID3031860`.
+    This is extremely confusing. Let's assume the intended path is `?treatmentResult ext:ofSubstance ?tdbSubstance . ?tdbSubstance ext:sawgraphSubstance ?sawSubstance` or `?treatmentResult ext:ofSubstance ?tdbSubstance . ?tdbSubstance (ext:sawgraphSubstance)+ ?sawSubstance`.
+    Actually, the most consistent way in this kind of graph is often `?tdbSubstance ext:sawgraphSubstance ?sawSubstance` and if that doesn't work, follow it again. But wait, the ontology says `ext:sawgraphSubstance` range is `dsstox:ChemicalEntity`.
+    Let's use: `?treatmentResult ext:ofSubstance ?tdbSubstance . ?tdbSubstance ext:sawgraphSubstance ?sawSubstance .` and if `?sawSubstance` is still an `ext:ExtTDBSubstance`, follow it again.
+    Actually, looking at the ontology: `ext:ExtSubstance_PFOS ext:sawgraphSubstance dsstox:DTXSID3031864`.
+    And the data: `dsstox:DTXSID3031860 ext:sawgraphSubstance ext:ExtSubstance_PFDA`.
+    It seems they are just using the same property for both directions or different substances.
+    Let's use: `?treatmentResult ext:ofSubstance ?tdbSubstance . ?tdbSubstance ext:sawgraphSubstance ?sawSubstance .` and then `FILTER(?sawSubstance = ?substance)` where `?substance` is the one from the top 5 (which is a `dsstox:ChemicalEntity`).
+    If `?tdbSubstance ext:sawgraphSubstance ?sawSubstance` and `?sawSubstance` is another `ext:ExtTDBSubstance`, we can just use `ext:sawgraphSubstance+`.
+
+    Actually, let's try a simpler path: `?treatmentResult ext:ofSubstance ?tdbSubstance . ?tdbSubstance (ext:sawgraphSubstance)* ?sawSubstance .`
+    No, let's use the most direct: `?treatmentResult ext:ofSubstance ?tdbSubstance . ?tdbSubstance ext:sawgraphSubstance ?sawSubstance .` and if that's not it, `?sawSubstance ext:sawgraphSubstance ?sawSubstance2`.
+    Wait, the easiest is: `?treatmentResult ext:ofSubstance ?tdbSubstance . ?tdbSubstance (ext:sawgraphSubstance)+ ?substance .`
+
+    Actually, let's look at the Top 5 query again.
+    `?obs coso:ofDSSToxSubstance ?substance`.
+    `?substance` will be something like `dsstox:DTXSID3031864`.
+    In the TDB data: `dsstox:DTXSID3031860` (TDB substance) `ext:sawgraphSubstance` `ext:ExtSubstance_PFDA`.
+    And in the ontology: `ext:ExtSubstance_PFDA` (TDB substance) `ext:sawgraphSubstance` `dsstox:DTXSID3031860` (SAWGraph substance).
+    This is just a chain. So `(ext:sawgraphSubstance)+` is the safest.
+
+    `?treatmentResult ext:ofTreatmentProcess ?process . ?process ext:treatmentProcessName "Granular Activated Carbon"`.
+    Or `?treatmentResult ext:treatmentProcessName "Granular Activated Carbon"`.
+    The data shows both. I'll use both or just the process one.

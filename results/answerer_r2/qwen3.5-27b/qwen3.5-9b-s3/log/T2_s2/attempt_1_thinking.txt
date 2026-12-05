@@ -1,0 +1,454 @@
+The user wants a SPARQL query to find the highest percent removal reported for PFOA by ion exchange at full scale, and which study reported it.
+
+Let's break down the requirements:
+1.  **Compound**: PFOA. In SAWGraph, PFOA is `dsstox:DTXSID8031865`. In the TDB extension, substances are linked via `ext:correspondsToSubstance`. I need to find the `ext:FormOfContaminant` that corresponds to PFOA. Looking at the example data, `data:formOfContaminant.PFDA` corresponds to `dsstox:DTXSID3031860` and `dsstox:DTXSID40892481`. I need to find the one corresponding to `dsstox:DTXSID8031865`.
+2.  **Process**: Ion Exchange. In the extension ontology, `ext:IonExchange` is defined as an individual. However, the example data shows treatment processes like `data:treatmentProcess.Aeration_and_Air_Stripping`. I need to check if `ext:IonExchange` is used directly or if there are data instances. The definition says "Ion Exchange" is `ext:IonExchange`. But the example data uses `data:treatmentProcess.Aeration_and_Air_Stripping`. I should look for a treatment process that matches "Ion Exchange". The definition says `ext:IonExchange` is a NamedIndividual. It's likely the data uses URIs like `data:treatmentProcess.Ion_Exchange` or similar, or I should match the label. However, the prompt says "The PFAS rows of EPA's Drinking Water Treatability Database (TDB), loaded with the extension ontology given below." The example TDB rows show `ext:hasTreatmentProcess data:treatmentProcess.Aeration_and_Air_Stripping`. I need to find the specific URI for Ion Exchange. Usually, these are constructed from the name. Let's assume the URI is `data:treatmentProcess.Ion_Exchange` or I should filter by label "Ion Exchange". Given the specific ontology `ext:IonExchange` exists, maybe the data links to it? No, the example data links to `data:treatmentProcess.Aeration_and_Air_Stripping` which is a `ext:TreatmentProcess`. `ext:IonExchange` is also a `ext:TreatmentProcess`. It's possible the data instances are distinct from the ontology individuals, or they might be `owl:sameAs`. However, looking at the TDB row examples, the treatment processes are `data:treatmentProcess.*`. I should probably search for a treatment process where the label is "Ion Exchange" or the URI contains "Ion_Exchange". Let's look at the definitions again. "Ion Exchange" is listed under Individuals for Treatment Processes as `ext:IonExchange`. But the data rows use `data:treatmentProcess.*`. It is safer to match the label "Ion Exchange" on the treatment process resource, or assume the URI pattern. Given the prompt asks for "ion exchange", I will look for `ext:hasTreatmentProcess ?process` where `?process` has `rdfs:label "Ion Exchange"`. Or perhaps I should use `ext:IonExchange` directly if the data uses the ontology individuals. But the example data uses `data:treatmentProcess.Aeration_and_Air_Stripping`. This suggests the data creates its own individuals. I will filter by `rdfs:label "Ion Exchange"`.
+3.  **Scale**: Full scale. The definition says `scale` is "Full". In the example data: `ext:scale "Full"^^xsd:string`.
+4.  **Removal Type**: Percent Removal. Definition: `removal_type` is "Percent Removal". In data: `ext:removalType "Percent Removal"^^xsd:string`.
+5.  **Removal Value**: The query asks for the highest percent removal. I need `ext:removalValue`.
+6.  **Study**: The study is identified by `reference_number`. In data: `ext:referenceNumber`. I need to return `?maxRemoval` and `?referenceNumber`.
+7.  **PFOA Substance**: The definition says "PFOS / PFOA in SAWGraph: the substances `dsstox:DTXSID3031864` and `dsstox:DTXSID8031865`". So I need to match `dsstox:DTXSID8031865`.
+
+Plan:
+1.  Find `ext:FormOfContaminant` (`?form`) that corresponds to `dsstox:DTXSID8031865` via `ext:correspondsToSubstance`.
+2.  Find `ext:RemovalResult` (`?result`) that has this `?form` via `ext:hasFormOfContaminant`.
+3.  Filter `?result` for:
+    *   `ext:scale "Full"`
+    *   `ext:removalType "Percent Removal"`
+    *   `ext:hasTreatmentProcess ?process` where `?process` label is "Ion Exchange" (or matches the ontology individual `ext:IonExchange` if applicable, but label is safer based on data examples). Wait, checking the extension ontology, `ext:IonExchange` is a named individual. The data example uses `data:treatmentProcess.Aeration_and_Air_Stripping`. It is likely the data uses `data:treatmentProcess.Ion_Exchange`. I will check for `rdfs:label "Ion Exchange"`.
+    *   `ext:removalValue ?val` (must be a number).
+4.  Order by `?val` descending and limit 1 to get the highest.
+5.  Join with `ext:hasStudyReference` to get the study details, specifically `ext:referenceNumber`.
+
+Wait, the prompt asks "which study reported it". If multiple studies report the same highest value, I should return all of them ("one row per study"). So I should find the max value first, then select all rows with that value.
+
+Let's refine the query structure.
+Subquery to find the max value:
+```sparql
+SELECT (MAX(?val) AS ?maxRemoval)
+WHERE {
+  ... conditions ...
+  ?result ext:removalValue ?val .
+}
+```
+Then outer query to get the studies with that max value.
+Or use a standard SPARQL pattern for "top N" or "max". Since SPARQL 1.1 supports subqueries, I can do:
+```sparql
+SELECT ?maxRemoval ?referenceNumber
+WHERE {
+  {
+    SELECT (MAX(?val) AS ?maxRemoval)
+    WHERE {
+      ... filter for PFOA, Ion Exchange, Full Scale, Percent Removal ...
+      ?result ext:removalValue ?val .
+    }
+  }
+  ?result2 ext:removalValue ?maxRemoval .
+  ... same filters for ?result2 ...
+  ?result2 ext:hasStudyReference ?study .
+  ?study ext:referenceNumber ?referenceNumber .
+}
+```
+Actually, I can just select the max in a subquery and then match it in the outer query.
+
+Wait, looking at the TDB row examples:
+`data:removalResult.r0742` has `ext:scale "Full"`.
+`ext:removalType "Percent Removal"`.
+`ext:removalValue -33.0`.
+`ext:hasTreatmentProcess data:treatmentProcess.Aeration_and_Air_Stripping`.
+
+For Ion Exchange, I need to find the process. The ontology defines `ext:IonExchange`. The data defines `data:treatmentProcess.*`. I should assume the data uses `data:treatmentProcess.Ion_Exchange` or similar. I will filter by `rdfs:label "Ion Exchange"` on the treatment process node to be safe.
+
+PFOA substance: `dsstox:DTXSID8031865`.
+I need to find `?form` such that `?form ext:correspondsToSubstance dsstox:DTXSID8031865`.
+
+Let's draft the query.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?maxRemoval ?referenceNumber
+WHERE {
+  # Subquery to find the maximum removal value
+  {
+    SELECT (MAX(?val) AS ?maxRemoval)
+    WHERE {
+      ?form ext:correspondsToSubstance dsstox:DTXSID8031865 .
+      ?result ext:hasFormOfContaminant ?form .
+      ?result ext:hasTreatmentProcess ?process .
+      ?process rdfs:label "Ion Exchange" .
+      ?result ext:scale "Full" .
+      ?result ext:removalType "Percent Removal" .
+      ?result ext:removalValue ?val .
+    }
+  }
+  
+  # Main query to get the studies that reported this max value
+  ?form2 ext:correspondsToSubstance dsstox:DTXSID8031865 .
+  ?result2 ext:hasFormOfContaminant ?form2 .
+  ?result2 ext:hasTreatmentProcess ?process2 .
+  ?process2 rdfs:label "Ion Exchange" .
+  ?result2 ext:scale "Full" .
+  ?result2 ext:removalType "Percent Removal" .
+  ?result2 ext:removalValue ?maxRemoval .
+  
+  ?result2 ext:hasStudyReference ?study .
+  ?study ext:referenceNumber ?referenceNumber .
+}
+```
+
+Wait, `?maxRemoval` in the outer query binds to the result of the subquery. This is valid SPARQL 1.1.
+One detail: `dsstox:DTXSID8031865`. I should check the prefix. `dsstox:` is `http://w3id.org/DSSTox/v1/`. So `dsstox:DTXSID8031865` is correct.
+The definition says "PFOS / PFOA in SAWGraph: the substances `dsstox:DTXSID3031864` and `dsstox:DTXSID8031865`". PFOA is the second one.
+
+Is there any ambiguity about "Ion Exchange"? The ontology has `ext:IonExchange`. The data example has `data:treatmentProcess.Aeration_and_Air_Stripping`. The label is "Ion Exchange". I will use `rdfs:label "Ion Exchange"`.
+Also, the `ext:scale` is a string "Full".
+The `ext:removalType` is a string "Percent Removal".
+The `ext:removalValue` is a decimal.
+
+One edge case: What if there are no results? The query returns nothing. That's fine.
+What if `removalValue` is missing? The definition says "Reported removal result: a TDB row ... with a non-empty `removal_raw`". But for the value, "Median percent removal ... Rows with no `removal_value` are left out". So I should ensure `removalValue` exists. My query does `?result ext:removalValue ?val`.
+
+Wait, I need to check if `dsstox:DTXSID8031865` is the correct URI for PFOA.
+The prompt says: "PFOS / PFOA in SAWGraph: the substances `dsstox:DTXSID3031864` and `dsstox:DTXSID8031865`".
+Usually PFOS is 3031864 and PFOA is 8031865.
+Let's verify standard DSSTox IDs if possible, but I must follow the prompt.
+Prompt: "PFOS / PFOA ... `dsstox:DTXSID3031864` and `dsstox:DTXSID8031865`".
+It lists PFOS first, then PFOA. It lists 3031864 first, then 8031865.
+So PFOA = 8031865.
+
+Wait, looking at the SAWGraph example provided in the prompt:
+`dsstox:DTXSID3031864` has `rdfs:label "Perfluorooctanesulfonic acid"` and `skos:altLabel "PFOS"`.
+So 3031864 is PFOS.
+Therefore 8031865 is PFOA.
+
+I need to make sure I use the correct prefix for `dsstox`.
+The provided prefixes section includes:
+`PREFIX dsstox: <http://w3id.org/DSSTox/v1/>`
+So `dsstox:DTXSID8031865` is correct.
+
+I also need to ensure I declare all prefixes used.
+`ext:`, `rdfs:`, `xsd:`, `dsstox:`, `coso:` (maybe not needed if I don't use it, but good practice).
+The query uses `ext:`, `dsstox:`, `rdfs:`, `xsd:`.
+
+Wait, one detail about the subquery.
+In SPARQL 1.1, variables in a subquery are local to that subquery. `?maxRemoval` is bound in the subquery and available in the outer query.
+However, I need to be careful with variable names.
+In the outer query, I reuse `?form`, `?result`, `?process` etc. This is fine, they are distinct from the inner ones due to scope.
+Actually, to avoid confusion, I'll use `?form2`, `?result2`, `?process2` in the outer query as drafted.
+
+One check on "Ion Exchange".
+The ontology defines `ext:IonExchange`.
+The data example shows `data:treatmentProcess.Aeration_and_Air_Stripping`.
+It is highly likely the data uses `data:treatmentProcess.Ion_Exchange`.
+Using `rdfs:label "Ion Exchange"` is robust.
+However, `ext:IonExchange` is an individual. If the data uses `ext:IonExchange` directly instead of `data:...`, then `rdfs:label` might still work if it's inherited or set.
+But looking at the TDB rows, they use `data:treatmentProcess.*`.
+So `?process rdfs:label "Ion Exchange"` is the best bet.
+
+Wait, is there any case sensitivity? "Ion Exchange" vs "ion exchange".
+The definition says "ion exchange" in the question.
+The ontology individual `ext:IonExchange` has `rdfs:label "Ion Exchange"`.
+The example data `data:treatmentProcess.Aeration_and_Air_Stripping` has `rdfs:label "Aeration and Air Stripping"`.
+So I should match "Ion Exchange".
+
+Let's double check the `ext:removalValue`.
+In the example: `ext:removalValue -33.0`.
+In the question: "highest percent removal".
+So I need `MAX(?val)`.
+
+One more thing: The question asks "which study reported it".
+The definition of Study: "a TDB reference, identified by `reference_number`, with `author` and `year`."
+The output columns requested are `?maxRemoval` and `?referenceNumber`.
+So I don't need to output author/year, just the reference number.
+
+Wait, I need to check if `dsstox:DTXSID8031865` exists in the graph.
+The prompt says "The graph is one default graph with two parts...".
+The SAWGraph part contains `dsstox:DTXSID3031864` (PFOS).
+It doesn't explicitly show `dsstox:DTXSID8031865` in the example, but the definition says it's in SAWGraph.
+The TDB part links `ext:FormOfContaminant` to `coso:Substance` (which includes `dsstox` URIs).
+So the link `?form ext:correspondsToSubstance dsstox:DTXSID8031865` should work.
+
+Wait, looking at the TDB row 3 example:
+`data:formOfContaminant.PFPrS` ... `ext:correspondsToSubstance data:substance.PFPrS`.
+`data:substance.PFPrS` is `a coso:Substance`.
+It doesn't explicitly show a DSSTox URI there, but Row 1 shows:
+`data:formOfContaminant.PFDA` ... `ext:correspondsToSubstance <http://w3id.org/DSSTox/v1/DTXSID3031860>, <http://w3id.org/DSSTox/v1/DTXSID40892481>`.
+So some forms map to DSSTox URIs directly.
+So `?form ext:correspondsToSubstance dsstox:DTXSID8031865` should be correct.
+
+I will write the query now.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?maxRemoval ?referenceNumber
+WHERE {
+  {
+    SELECT (MAX(?val) AS ?maxRemoval)
+    WHERE {
+      ?form ext:correspondsToSubstance dsstox:DTXSID8031865 .
+      ?result ext:hasFormOfContaminant ?form .
+      ?result ext:hasTreatmentProcess ?process .
+      ?process rdfs:label "Ion Exchange" .
+      ?result ext:scale "Full" .
+      ?result ext:removalType "Percent Removal" .
+      ?result ext:removalValue ?val .
+    }
+  }
+  ?form2 ext:correspondsToSubstance dsstox:DTXSID8031865 .
+  ?result2 ext:hasFormOfContaminant ?form2 .
+  ?result2 ext:hasTreatmentProcess ?process2 .
+  ?process2 rdfs:label "Ion Exchange" .
+  ?result2 ext:scale "Full" .
+  ?result2 ext:removalType "Percent Removal" .
+  ?result2 ext:removalValue ?maxRemoval .
+  
+  ?result2 ext:hasStudyReference ?study .
+  ?study ext:referenceNumber ?referenceNumber .
+}
+```
+
+Wait, I should check if `dsstox:DTXSID8031865` is the right URI for PFOA.
+The definition says: "PFOS / PFOA in SAWGraph: the substances `dsstox:DTXSID3031864` and `dsstox:DTXSID8031865`".
+It lists PFOS then PFOA.
+It lists 3031864 then 8031865.
+So PFOA is 8031865.
+However, in the SAWGraph example, `dsstox:DTXSID3031864` is PFOS.
+I will use `dsstox:DTXSID8031865`.
+
+Wait, one detail on the prefixes.
+The prompt provides a list of prefixes in the "Prefixes" section.
+I should include them all or at least the ones I use.
+I will use the ones provided in the prompt's "Prefixes" section to be safe and consistent.
+The prompt says: "Declare every prefix the query uses."
+I will include the standard ones from the prompt's prefix list.
+
+One detail: `dsstox:` is defined in the prompt's prefix list as `http://w3id.org/DSSTox/v1/`.
+`ext:` is defined in the extension ontology as `http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#`.
+The prompt's "Prefixes" section does NOT include `ext:`.
+However, the "Extension ontology (extension.ttl)" defines `ext:`.
+And the "Three TDB rows as loaded" section uses `ext:`.
+So I must declare `ext:` in my query.
+The prompt's "Prefixes" section lists many prefixes but not `ext:`.
+I should add `PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>` to my query.
+Also `data:` is used in the TDB rows (`data:removalResult...`). I don't need to use `data:` explicitly if I use variables, but the URIs for treatment processes might be under `data:`.
+Actually, in the query I use `?process rdfs:label "Ion Exchange"`. I don't need `data:` prefix.
+I do need `ext:`.
+
+Let's check the prefixes provided in the prompt's "Prefixes" block.
+It includes `coso`, `dcterms`, `dsstox`, `edam`, `geo`, `kwg-ont`, `me_egad`, `me_egad_data`, `owl`, `prov`, `qudt`, `rdfs`, `skos`, `sosa`, `spatial`, `stad`, `unit`, `xsd`, `rdf`, `kwgr`, `frs`, `fio`, `naics`, `hyf`.
+It does NOT include `ext`.
+So I must add `PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>`.
+
+Wait, looking at the "Extension ontology" block:
+`@prefix ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#> .`
+So I will use that.
+
+One more check: "Full scale".
+Definition: "`scale` is 'Full'".
+In data: `ext:scale "Full"^^xsd:string`.
+My query: `?result ext:scale "Full"`. This matches.
+
+"Percent Removal".
+Definition: "`removal_type` is 'Percent Removal'".
+In data: `ext:removalType "Percent Removal"^^xsd:string`.
+My query: `?result ext:removalType "Percent Removal"`. This matches.
+
+"ion exchange".
+Definition: "Ion Exchange".
+In ontology: `ext:IonExchange` with label "Ion Exchange".
+In data: `data:treatmentProcess.*` with label.
+My query: `?process rdfs:label "Ion Exchange"`. This matches.
+
+"PFOA".
+Definition: `dsstox:DTXSID8031865`.
+My query: `dsstox:DTXSID8031865`.
+
+One detail: `dsstox:DTXSID8031865` might not be in the graph if the TDB data doesn't link to it.
+But the definition says "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+And the definition of PFOA is given as `dsstox:DTXSID8031865`.
+So I assume the link exists.
+
+Final check on column names: `?maxRemoval`, `?referenceNumber`.
+The query returns exactly these.
+
+One optimization: I can avoid the subquery if I just use `ORDER BY DESC(?val) LIMIT 1`.
+But the question asks "which study reported it". If multiple studies report the same highest value, I need all of them.
+`ORDER BY DESC(?val) LIMIT 1` would only return one row.
+So I must find the max value first, then retrieve all rows with that value.
+The subquery approach is correct for this.
+
+Wait, is there any risk that `MAX` returns a blank if no results?
+If no results, the subquery returns no rows (or one row with NULL max).
+If NULL, the outer query won't match `?result2 ext:removalValue ?maxRemoval` (since `?maxRemoval` would be unbound or null).
+So it returns empty, which is correct.
+
+I'll write the query now.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+
+SELECT ?maxRemoval ?referenceNumber
+WHERE {
+  {
+    SELECT (MAX(?val) AS ?maxRemoval)
+    WHERE {
+      ?form ext:correspondsToSubstance dsstox:DTXSID8031865 .
+      ?result ext:hasFormOfContaminant ?form .
+      ?result ext:hasTreatmentProcess ?process .
+      ?process rdfs:label "Ion Exchange" .
+      ?result ext:scale "Full" .
+      ?result ext:removalType "Percent Removal" .
+      ?result ext:removalValue ?val .
+    }
+  }
+  
+  ?form2 ext:correspondsToSubstance dsstox:DTXSID8031865 .
+  ?result2 ext:hasFormOfContaminant ?form2 .
+  ?result2 ext:hasTreatmentProcess ?process2 .
+  ?process2 rdfs:label "Ion Exchange" .
+  ?result2 ext:scale "Full" .
+  ?result2 ext:removalType "Percent Removal" .
+  ?result2 ext:removalValue ?maxRemoval .
+  
+  ?result2 ext:hasStudyReference ?study .
+  ?study ext:referenceNumber ?referenceNumber .
+}
+```
+
+Wait, I should check if I need to include all the prefixes from the prompt's "Prefixes" section.
+The instruction says "Declare every prefix the query uses."
+I am using `coso`, `dsstox`, `ext`, `rdfs`, `xsd`.
+I don't need to declare the others (`dcterms`, `edam`, etc.) if I don't use them.
+However, to be safe and consistent with the provided prefix list, I can include them, but it's not strictly necessary if I only use the ones I need.
+The instruction says "Declare every prefix the query uses."
+So I will only declare the ones I use.
+Wait, `dsstox` is used. `ext` is used. `rdfs` is used. `xsd` is used.
+I will include these.
+Wait, `coso` is not used in my query (I use `dsstox` URI directly).
+So I will remove `coso` from my prefix list if not used.
+Actually, `dsstox:DTXSID8031865` uses `dsstox`.
+`ext:...` uses `ext`.
+`rdfs:label` uses `rdfs`.
+`xsd:string` is not used in the query (literals are strings).
+Wait, `?val` is `xsd:decimal` implicitly. I don't need `xsd` prefix unless I use `xsd:decimal` or similar in the query.
+But I'll include `xsd` just in case.
+I'll include `ext` and `dsstox` and `rdfs`.
+
+Wait, I should check if `dsstox:DTXSID8031865` is the exact URI.
+In the SAWGraph example: `dsstox:DTXSID3031864`.
+So `dsstox:DTXSID8031865` is the correct pattern.
+
+One small thing: "Ion Exchange".
+In the extension ontology, `ext:IonExchange` has `rdfs:label "Ion Exchange"`.
+In the data, `data:treatmentProcess.Aeration_and_Air_Stripping` has `rdfs:label "Aeration and Air Stripping"`.
+So `rdfs:label "Ion Exchange"` should match the data node for Ion Exchange.
+If the data node is `data:treatmentProcess.Ion_Exchange`, it should have that label.
+If the data node is `ext:IonExchange`, it should have that label.
+So the query is robust.
+
+One more check: "highest percent removal".
+If there are multiple results with the same max value, `MAX` returns that value.
+The outer query matches all `?result2` with that `?maxRemoval`.
+Then it gets all `?study` for those results.
+Then it gets `?referenceNumber`.
+So if multiple studies report the same max value, all are returned.
+This matches "one row per study".
+
+I will finalize the query.
+I will include the prefixes from the prompt's list that I use, plus `ext`.
+Actually, I'll just include the ones I need to keep it clean, as per "Declare every prefix the query uses".
+
+Wait, I should check if `dsstox` is in the provided prefix list.
+Yes, `PREFIX dsstox: <http://w3id.org/DSSTox/v1/>`.
+`ext` is not in the provided prefix list, but it is in the extension ontology.
+I must declare it.
+
+Final check on variable names: `?maxRemoval`, `?referenceNumber`.
+Matches the requirement.
+
+One detail: `?maxRemoval` might be a decimal.
+The requirement says `?maxRemoval`: the highest percent removal.
+So returning the number is correct.
+
+I will assemble the query.
+
+```sparql
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+
+SELECT ?maxRemoval ?referenceNumber
+WHERE {
+  {
+    SELECT (MAX(?val) AS ?maxRemoval)
+    WHERE {
+      ?form ext:correspondsToSubstance dsstox:DTXSID8031865 .
+      ?result ext:hasFormOfContaminant ?form .
+      ?result ext:hasTreatmentProcess ?process .
+      ?process rdfs:label "Ion Exchange" .
+      ?result ext:scale "Full" .
+      ?result ext:removalType "Percent Removal" .
+      ?result ext:removalValue ?val .
+    }
+  }
+  ?form2 ext:correspondsToSubstance dsstox:DTXSID8031865 .
+  ?result2 ext:hasFormOfContaminant ?form2 .
+  ?result2 ext:hasTreatmentProcess ?process2 .
+  ?process2 rdfs:label "Ion Exchange" .
+  ?result2 ext:scale "Full" .
+  ?result2 ext:removalType "Percent Removal" .
+  ?result2 ext:removalValue ?maxRemoval .
+  
+  ?result2 ext:hasStudyReference ?study .
+  ?study ext:referenceNumber ?referenceNumber .
+}
+```
+This looks correct. I will add the other prefixes from the prompt just in case, but the instruction says "Declare every prefix the query uses". So minimal is better. I'll stick to minimal.
+Wait, I should check if I need `xsd`. I don't use it in the query text (literals are untyped or typed by the data).
+I'll leave it out.
+Actually, I'll include the standard ones from the prompt's prefix list that are commonly used, but `ext` is the critical one missing from that list.
+I will use the prefixes provided in the prompt's "Prefixes" section for `dsstox` and `rdfs`.
+And add `ext`.
+
+Wait, one more check: `dsstox:DTXSID8031865`.
+Is it possible the TDB data uses a different URI for PFOA?
+The definition says: "Treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+And "PFOS / PFOA in SAWGraph: the substances `dsstox:DTXSID3031864` and `dsstox:DTXSID8031865`".
+So the link should be to `dsstox:DTXSID8031865`.
+So my query is correct.
+
+I will write the query.
