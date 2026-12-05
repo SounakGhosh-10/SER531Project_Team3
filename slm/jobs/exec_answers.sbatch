@@ -3,14 +3,14 @@
 #SBATCH -p public
 #SBATCH -q public
 #SBATCH -J exec-answers
-#SBATCH -c 12
-#SBATCH --mem=128G
+#SBATCH -c 8
+#SBATCH --mem=96G
 #SBATCH -t 0-06:00
 #SBATCH -o /scratch/sghos104/SER531Project/SER531Project_Team3/slm/jobs/logs/exec_answers_%j.log
 # Run and score queries on the combined graph of one or more builds (CPU only).
 #   sbatch slm/jobs/exec_answers.sbatch answerer human qwen3.5-27b-r2-s1     # method C, both answerers
 #   sbatch slm/jobs/exec_answers.sbatch ported qwen3.5-27b-r2-s1             # method B
-# One time limit for every query: 900 s (slm/exec_answers.py). 128 GB and at most six queries at a time, so
+# One time limit for every query: 900 s (slm/exec_answers.py). 96 GB and at most four queries at a time, so
 # that the graph store stays in memory (with 32 GB and nine at a time every query ran about five times slower).
 # Optional: WORKERS=n (queries at a time), TAG=name (trial run into results/work_r2/exec_trials/), REDO=1
 # (answerer mode: score again runs that already have a score).

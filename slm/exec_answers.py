@@ -29,7 +29,7 @@ a time; each has its own process and opens the graph read-only.
 Run conditions matter for the time limit. The first human-to-human control (job 3196001: 32 GB,
 nine queries at once) read 168 GB from disk and ran every query about five times slower than the
 gold runs, so three queries hit the limit: the graph store did not stay in memory. The job script
-therefore asks for 128 GB and runs at most six queries at a time.
+therefore asks for 96 GB and runs at most four queries at a time (a 128 GB request was given a start time two hours away, so it was withdrawn).
 
 Two consequences of the rules, both shown in results/COMPARISON_r2.md: the gold answer of B5 is
 empty, so a B5 query that fails or times out (no answer) scores 1, which is why B5 is reported
@@ -153,7 +153,7 @@ def main():
     ap.add_argument("mode", choices=["answerer", "ported"])
     ap.add_argument("--graph", required=True)
     ap.add_argument("--answerers", nargs="*")
-    ap.add_argument("--workers", type=int, default=6)
+    ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--timeout", type=int, default=TIMEOUT_S)
     ap.add_argument("--redo", action="store_true", help="answerer mode: score again runs that have a score")
     ap.add_argument("--require-exact", action="store_true",
