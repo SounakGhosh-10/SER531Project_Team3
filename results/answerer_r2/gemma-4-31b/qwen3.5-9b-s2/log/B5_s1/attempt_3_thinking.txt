@@ -1,0 +1,423 @@
+*   Question: "For the private drinking-water well with the most distinct PFAS detected, which treatment processes have a full-scale study reporting at least 90% removal for each of those PFAS?"
+    *   `private drinking-water well`: `coso:ofFeatureType me_egad:featureType.PWSW`.
+    *   `Detected`: `coso:measurementValue` is a number.
+    *   `Distinct PFAS`: distinct substances linked by `coso:ofDSSToxSubstance`.
+    *   `Full-scale study`: `ext:scale "Full"`.
+    *   `At least 90% removal`: `ext:removalValue >= 90` and `ext:removalType "Percent Removal"`.
+    *   `Each of those PFAS`: The treatment process must be effective for *all* distinct PFAS detected at the target well.
+
+    *   The parser error "expected ENCODE_FOR_URI" usually occurs when the SPARQL parser encounters something it thinks is a URI but isn't correctly formatted or when there's a syntax error in a BIND, FILTER, or variable usage.
+    *   Looking at the previous query:
+        ```sparql
+        {
+          SELECT (COUNT(DISTINCT ?s_target_count) AS ?totalTarget)
+          WHERE {
+            {
+              SELECT ?well
+              WHERE {
+                {
+                  SELECT (MAX(?c) AS ?maxC)
+                  WHERE {
+                    SELECT ?w (COUNT(DISTINCT ?s_i) AS ?c)
+                    ...
+                  }
+                }
+                ...
+              }
+            }
+            ...
+          }
+        }
+        ```
+    *   Wait, there is a nested subquery issue. In SPARQL 1.1, subqueries are evaluated once.
+    *   Specifically, the syntax `SELECT (MAX(?c) AS ?maxC) WHERE { SELECT ?w (COUNT(DISTINCT ?s_i) AS ?c) ... }` is valid, but if `?maxC` is meant to be used in a filter inside the same scope, it might be tricky.
+    *   Looking closer at: `SELECT ?well WHERE { { SELECT (MAX(?c) AS ?maxC) ... } { SELECT ?w (COUNT(DISTINCT ?s_m) AS ?c_m) ... } FILTER(?c_m = ?maxC) ... }`.
+    *   Is `?maxC` being treated as a variable from a subquery? Yes.
+    *   Is there any other weird character?
+    *   Maybe the issue is the `?well` variable mapping?
+    *   Let's try to simplify the structure to avoid overly deep nesting and ensure variables are bound correctly.
+
+    1.  Identify the well(s) with the maximum number of distinct detected PFAS.
+    2.  Get the set of distinct detected PFAS for those well(s).
+    3.  Find treatment processes that have a full-scale study reporting $\ge 90\%$ removal for *every* substance in that set.
+
+    *Step 1 & 2: Find the substances of the top well(s)*
+    ```sparql
+    {
+      SELECT ?s_top (COUNT(DISTINCT ?s_top) AS ?total_top)
+      WHERE {
+        {
+          SELECT ?well (COUNT(DISTINCT ?s_inner) AS ?cnt)
+          WHERE {
+            ?well coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs coso:observedAtSamplePoint ?well ;
+                  coso:ofDSSToxSubstance ?s_inner ;
+                  coso:hasResult ?res .
+            ?res coso:measurementValue ?val .
+            FILTER(isNumber(?val))
+          }
+          GROUP BY ?well
+        }
+        {
+          SELECT (MAX(?cnt_max) AS ?max_cnt)
+          WHERE {
+            {
+              SELECT ?well_max (COUNT(DISTINCT ?s_max) AS ?cnt_max)
+              WHERE {
+                ?well_max coso:ofFeatureType me_egad:featureType.PWSW .
+                ?obs_max coso:observedAtSamplePoint ?well_max ;
+                        coso:ofDSSToxSubstance ?s_max ;
+                        coso:hasResult ?res_max .
+                ?res_max coso:measurementValue ?val_max .
+                FILTER(isNumber(?val_max))
+              }
+              GROUP BY ?well_max
+            }
+          }
+        }
+        FILTER(?cnt = ?max_cnt)
+        # Now get the substances for this well
+        ?obs_top coso:observedAtSamplePoint ?well ;
+                 coso:ofDSSToxSubstance ?s_top ;
+                 coso:hasResult ?res_top .
+        ?res_top coso:measurementValue ?val_top .
+        FILTER(isNumber(?val_top))
+      }
+    }
+    ```
+    *Wait*, the `COUNT(DISTINCT ?s_top) AS ?total_top` in the outer SELECT of the block above doesn't work if `?s_top` is also in the SELECT list. It should be a separate subquery or a grouping.
+
+    *Correct approach for Top Well Substances:*
+    ```sparql
+    {
+      SELECT ?s_top
+      WHERE {
+        {
+          SELECT ?well
+          WHERE {
+            {
+              SELECT ?well (COUNT(DISTINCT ?s_inner) AS ?cnt)
+              WHERE {
+                ?well coso:ofFeatureType me_egad:featureType.PWSW .
+                ?obs coso:observedAtSamplePoint ?well ;
+                      coso:ofDSSToxSubstance ?s_inner ;
+                      coso:hasResult ?res .
+                ?res coso:measurementValue ?val .
+                FILTER(isNumber(?val))
+              }
+              GROUP BY ?well
+            }
+            {
+              SELECT (MAX(?cnt_max) AS ?max_cnt)
+              WHERE {
+                {
+                  SELECT ?well_max (COUNT(DISTINCT ?s_max) AS ?cnt_max)
+                  WHERE {
+                    ?well_max coso:ofFeatureType me_egad:featureType.PWSW .
+                    ?obs_max coso:observedAtSamplePoint ?well_max ;
+                            coso:ofDSSToxSubstance ?s_max ;
+                            coso:hasResult ?res_max .
+                    ?res_max coso:measurementValue ?val_max .
+                    FILTER(isNumber(?val_max))
+                  }
+                  GROUP BY ?well_max
+                }
+              }
+            }
+            FILTER(?cnt = ?max_cnt)
+          }
+        }
+        ?obs_top coso:observedAtSamplePoint ?well ;
+                 coso:ofDSSToxSubstance ?s_top ;
+                 coso:hasResult ?res_top .
+        ?res_top coso:measurementValue ?val_top .
+        FILTER(isNumber(?val_top))
+      }
+    }
+    ```
+
+    *Now, combining it with the treatability part:*
+    We need to find the count of these `?s_top` first to use in `HAVING`.
+
+    ```sparql
+    SELECT ?processName
+    WHERE {
+       # 1. Count of target substances
+       {
+         SELECT (COUNT(DISTINCT ?s_top) AS ?totalTarget)
+         WHERE {
+            # ... (inner logic to find substances of max well) ...
+         }
+       }
+       # 2. Find processes and substances they remove
+       ?study ext:hasSubstance ?s_process ;
+              ext:hasTreatmentProcess ?process ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+       FILTER(?rv >= 90)
+       ?process rdfs:label ?processName .
+
+       # 3. Ensure the substance is in the target set
+       {
+         SELECT DISTINCT ?s_top
+         WHERE {
+           # ... (inner logic to find substances of max well) ...
+         }
+       }
+       FILTER(?s_process = ?s_top)
+    }
+    GROUP BY ?process ?processName
+    HAVING (COUNT(DISTINCT ?s_process) = ?totalTarget)
+    ```
+
+    The "expected ENCODE_FOR_URI" error is very specific. It usually happens when the parser sees a token that looks like a URI but starts incorrectly, or a variable that is not preceded by `?`.
+    In the previous queries, I had:
+    `SELECT (COUNT(DISTINCT ?s_target_count) AS ?totalTarget)`
+    `SELECT ?well WHERE { { SELECT (MAX(?c) AS ?maxC) ... } ... }`
+    Looking at the previous code:
+    `?o_i coso:observedAtSamplePoint ?w ;`
+    `coso:ofDSSToxSubstance ?s_i ;`
+    Wait, maybe the issue is with the nested subqueries within the WHERE clause. In some SPARQL engines, the subquery must be the very first thing or carefully scoped.
+
+    Let's try to use a cleaner structure.
+
+    ```sparql
+    PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+    PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+    PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s2#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+    SELECT ?processName
+    WHERE {
+      # First, find the set of PFAS for the well with the most distinct detected PFAS.
+      {
+        SELECT (COUNT(DISTINCT ?s_top) AS ?totalTarget)
+        WHERE {
+          {
+            SELECT ?well
+            WHERE {
+              {
+                SELECT ?well (COUNT(DISTINCT ?s_inner) AS ?cnt)
+                WHERE {
+                  ?well coso:ofFeatureType me_egad:featureType.PWSW .
+                  ?obs coso:observedAtSamplePoint ?well ;
+                        coso:ofDSSToxSubstance ?s_inner ;
+                        coso:hasResult ?res .
+                  ?res coso:measurementValue ?val .
+                  FILTER(isNumber(?val))
+                }
+                GROUP BY ?well
+              }
+              {
+                SELECT (MAX(?cnt_max) AS ?max_cnt)
+                WHERE {
+                  {
+                    SELECT (COUNT(DISTINCT ?s_max) AS ?cnt_max)
+                    WHERE {
+                      ?well_max coso:ofFeatureType me_egad:featureType.PWSW .
+                      ?obs_max coso:observedAtSamplePoint ?well_max ;
+                              coso:ofDSSToxSubstance ?s_max ;
+                              coso:hasResult ?res_max .
+                      ?res_max coso:measurementValue ?val_max .
+                      FILTER(isNumber(?val_max))
+                    }
+                    GROUP BY ?well_max
+                  }
+                }
+              }
+              FILTER(?cnt = ?max_cnt)
+            }
+          }
+          ?obs_top coso:observedAtSamplePoint ?well ;
+                   coso:ofDSSToxSubstance ?s_top ;
+                   coso:hasResult ?res_top .
+          ?res_top coso:measurementValue ?val_top .
+          FILTER(isNumber(?val_top))
+        }
+      }
+
+      # Now find treatability results.
+      ?study ext:hasSubstance ?s_process ;
+             ext:hasTreatmentProcess ?process ;
+             ext:scale "Full" ;
+             ext:removalType "Percent Removal" ;
+             ext:removalValue ?rv .
+      FILTER(?rv >= 90)
+      ?process rdfs:label ?processName .
+
+      # The substance must be one of the PFAS from the top well.
+      {
+        SELECT DISTINCT ?s_top
+        WHERE {
+          {
+            SELECT ?well
+            WHERE {
+              {
+                SELECT ?well (COUNT(DISTINCT ?s_inner) AS ?cnt)
+                WHERE {
+                  ?well coso:ofFeatureType me_egad:featureType.PWSW .
+                  ?obs coso:observedAtSamplePoint ?well ;
+                        coso:ofDSSToxSubstance ?s_inner ;
+                        coso:hasResult ?res .
+                  ?res coso:measurementValue ?val .
+                  FILTER(isNumber(?val))
+                }
+                GROUP BY ?well
+              }
+              {
+                SELECT (MAX(?cnt_max) AS ?max_cnt)
+                WHERE {
+                  {
+                    SELECT (COUNT(DISTINCT ?s_max) AS ?cnt_max)
+                    WHERE {
+                      ?well_max coso:ofFeatureType me_egad:featureType.PWSW .
+                      ?obs_max coso:observedAtSamplePoint ?well_max ;
+                              coso:ofDSSToxSubstance ?s_max ;
+                              coso:hasResult ?res_max .
+                      ?res_max coso:measurementValue ?val_max .
+                      FILTER(isNumber(?val_max))
+                    }
+                    GROUP BY ?well_max
+                  }
+                }
+              }
+              FILTER(?cnt = ?max_cnt)
+            }
+          }
+          ?obs_top coso:observedAtSamplePoint ?well ;
+                   coso:ofDSSToxSubstance ?s_top ;
+                   coso:hasResult ?res_top .
+          ?res_top coso:measurementValue ?val_top .
+          FILTER(isNumber(?val_top))
+        }
+      }
+      FILTER(?s_process = ?s_top)
+    }
+    GROUP BY ?process ?processName
+    HAVING (COUNT(DISTINCT ?s_process) = ?totalTarget)
+    ```
+
+    Actually, looking at the error again: `error at 26:38: expected ENCODE_FOR_URI`.
+    Wait, let's check line 26 of the previous query.
+    Line 26: `?o_m coso:observedAtSamplePoint ?w ;` (approx)
+    Could the parser be failing on the semicolon or the way variables are named?
+    Or maybe it's the `BIND(?w AS ?well)`?
+
+    Let's try to avoid `BIND` and deep nesting of `SELECT` statements.
+
+    1. Get `?max_cnt`.
+    2. Get `?well` where `cnt = ?max_cnt`.
+    3. Get `?s_top` for that `?well`.
+    4. Filter `?s_process` against `?s_top`.
+
+    Wait, a simpler way to get the substances of the top well is to use a single subquery to define the set.
+
+    ```sparql
+    SELECT ?processName
+    WHERE {
+      {
+        SELECT (COUNT(DISTINCT ?s_top) AS ?totalTarget)
+        WHERE {
+          {
+            SELECT ?well (COUNT(DISTINCT ?s_inner) AS ?cnt)
+            WHERE {
+              ?well coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs coso:observedAtSamplePoint ?well ;
+                    coso:ofDSSToxSubstance ?s_inner ;
+                    coso:hasResult ?res .
+              ?res coso:measurementValue ?val .
+              FILTER(isNumber(?val))
+            }
+            GROUP BY ?well
+          }
+          {
+            SELECT (MAX(?cnt_max) AS ?max_cnt)
+            WHERE {
+              {
+                SELECT (COUNT(DISTINCT ?s_max) AS ?cnt_max)
+                WHERE {
+                  ?well_max coso:ofFeatureType me_egad:featureType.PWSW .
+                  ?obs_max coso:observedAtSamplePoint ?well_max ;
+                          coso:ofDSSToxSubstance ?s_max ;
+                          coso:hasResult ?res_max .
+                  ?res_max coso:measurementValue ?val_max .
+                  FILTER(isNumber(?val_max))
+                }
+                GROUP BY ?well_max
+              }
+            }
+          }
+          FILTER(?cnt = ?max_cnt)
+          ?obs_top coso:observedAtSamplePoint ?well ;
+                   coso:ofDSSToxSubstance ?s_top ;
+                   coso:hasResult ?res_top .
+          ?res_top coso:measurementValue ?val_top .
+          FILTER(isNumber(?val_top))
+        }
+      }
+      ?study ext:hasSubstance ?s_process ;
+             ext:hasTreatmentProcess ?process ;
+             ext:scale "Full" ;
+             ext:removalType "Percent Removal" ;
+             ext:removalValue ?rv .
+      FILTER(?rv >= 90)
+      ?process rdfs:label ?processName .
+      {
+        SELECT DISTINCT ?s_top
+        WHERE {
+          {
+            SELECT ?well (COUNT(DISTINCT ?s_inner) AS ?cnt)
+            WHERE {
+              ?well coso:ofFeatureType me_egad:featureType.PWSW .
+              ?obs coso:observedAtSamplePoint ?well ;
+                    coso:ofDSSToxSubstance ?s_inner ;
+                    coso:hasResult ?res .
+              ?res coso:measurementValue ?val .
+              FILTER(isNumber(?val))
+            }
+            GROUP BY ?well
+          }
+          {
+            SELECT (MAX(?cnt_max) AS ?max_cnt)
+            WHERE {
+              {
+                SELECT (COUNT(DISTINCT ?s_max) AS ?cnt_max)
+                WHERE {
+                  ?well_max coso:ofFeatureType me_egad:featureType.PWSW .
+                  ?obs_max coso:observedAtSamplePoint ?well_max ;
+                          coso:ofDSSToxSubstance ?s_max ;
+                          coso:hasResult ?res_max .
+                  ?res_max coso:measurementValue ?val_max .
+                  FILTER(isNumber(?val_max))
+                }
+                GROUP BY ?well_max
+              }
+            }
+          }
+          FILTER(?cnt = ?max_cnt)
+          ?obs_top coso:observedAtSamplePoint ?well ;
+                   coso:ofDSSToxSubstance ?s_top ;
+                   coso:hasResult ?res_top .
+          ?res_top coso:measurementValue ?val_top .
+          FILTER(isNumber(?val_top))
+        }
+      }
+      FILTER(?s_process = ?s_top)
+    }
+    GROUP BY ?process ?processName
+    HAVING (COUNT(DISTINCT ?s_process) = ?totalTarget)
+    ```
+
+    Wait, I noticed something. The `MAX(?cnt_max)` subquery might be the issue.
+    `SELECT (MAX(?cnt_max) AS ?max_cnt) WHERE { { SELECT (COUNT(DISTINCT ?s_max) AS ?cnt_max) ... GROUP BY ?well_max } }`
+    In some SPARQL environments, the inner `SELECT` in `SELECT (MAX(?cnt_max) AS ?max_cnt) WHERE { ... }` must be a basic graph pattern or the structure must be slightly different.
+
+    Let's try this structure:
+    `{ SELECT (MAX(?cnt) AS ?max_cnt) WHERE { { SELECT (COUNT(DISTINCT ?s) AS ?cnt) { ... } GROUP BY ?well } } }`
+    This is standard.
+
+    Wait, looking at the "expected ENCODE_FOR_URI" error again.
+    Could it be the prefix? No.
+    Could it be the variable names? No.

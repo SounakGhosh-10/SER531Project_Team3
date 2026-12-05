@@ -1,0 +1,496 @@
+The error "expected ENCODE_FOR_URI" often occurs when a SPARQL parser encounters something it interprets as an invalid URI or a malformed expression where it expects a URI, such as inside a `SELECT` or `FILTER` if not handled correctly, or more commonly, when it doesn't like certain nested subquery structures or variable placements in specific SPARQL implementations.
+
+    Wait, looking at the query:
+    Line 41: `SELECT ?well (COUNT(DISTINCT ?s_well) AS ?totalWellCount)`
+    Actually, the previous error was at 44:36, and this one is at 41:32.
+    Looking closely at the structure:
+    ```sparql
+    {
+      SELECT ?well (COUNT(DISTINCT ?s_well) AS ?totalWellCount)
+      WHERE {
+        ...
+      }
+      GROUP BY ?well
+    }
+    ```
+    Standard SPARQL 1.1 allows this. However, some parsers are picky about subqueries and variable bindings.
+
+    Let's review the logic:
+    1. Find `?maxCnt` (the maximum number of distinct detected PFAS across all PWSW wells).
+    2. Find wells that have `?maxCnt` distinct detected PFAS.
+    3. For each such well, find processes that remove 90%+ of every substance detected in that well.
+
+    Wait, I see a potential issue.
+    In step 3:
+    ```sparql
+    {
+      SELECT ?well ?process (COUNT(DISTINCT ?s_det) AS ?detCount)
+      WHERE {
+        ?well coso:ofFeatureType me_egad:featureType.PWSW .
+        ?o_det coso:observedAtSamplePoint ?well ;
+                coso:ofDSSToxSubstance ?s_det ;
+                coso:hasResult ?r_det .
+        ?r_det coso:measurementValue ?v_det .
+        FILTER(isNumber(?v_det))
+        ...
+      }
+      GROUP BY ?well ?process
+    }
+    ```
+    If a substance is detected in the well but is NOT in the TDB (or doesn't have a 90% removal result for that process), it won't be counted in `?detCount`.
+    If `?detCount` equals `?totalWellCount`, then the process must have a 90% removal result for every substance detected in that well. This logic is sound.
+
+    Why the "ENCODE_FOR_URI" error?
+    Maybe the parser is struggling with the nested subqueries inside the `WHERE` clause without an explicit `JOIN` or simply the way variables are being passed.
+    Let's try to simplify the subquery structure. Instead of three separate subquery blocks inside the `WHERE`, let's use a more linear approach or `BIND`.
+
+    Alternative approach to find the max:
+    Instead of a subquery to find `?maxCnt`, then another to find `?well`, let's try to use a single subquery to get all wells and their counts, and then filter for the max.
+
+    Refining the query:
+    1. Get all wells and their counts of distinct PFAS.
+    2. Get the max of those counts.
+    3. Filter the wells.
+    4. For the filtered wells, check the processes.
+
+    Let's avoid the `SELECT (MAX(?cnt) AS ?maxCnt)` if it's causing issues.
+    Wait, `SELECT (MAX(?cnt) AS ?maxCnt) WHERE { ... }` is a common pattern.
+    The error "expected ENCODE_FOR_URI" is very specific. It usually happens when the parser thinks a variable or a token is part of a URI.
+
+    Let's check for any weird characters or syntax.
+    Is it possible the parser dislikes `(COUNT(DISTINCT ?s_inner) AS ?cnt)` in the first subquery's SELECT?
+    Some parsers prefer `SELECT ?var (COUNT(?other) AS ?count)`.
+
+    Let's try to flatten the query.
+
+    Step-by-step:
+    - Subquery A: Get all PWSW wells and the count of distinct substances detected.
+    - Use a `HAVING` clause or a `FILTER` in the main query to keep only those with the max count.
+    - To get the max count, we might need a subquery.
+
+    Let's try to structure the query as:
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      {
+        SELECT ?well ?totalWellCount
+        WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?o coso:observedAtSamplePoint ?well ;
+                coso:ofDSSToxSubstance ?s ;
+                coso:hasResult ?r .
+          ?r coso:measurementValue ?v .
+          FILTER(isNumber(?v))
+        }
+        GROUP BY ?well
+        # How to get only the ones with the max count here?
+        # We can't easily without another subquery.
+      }
+      # Now filter for max count
+      FILTER(?totalWellCount = (
+        SELECT (MAX(?cnt) AS ?max)
+        WHERE {
+          SELECT (COUNT(DISTINCT ?s2) AS ?cnt)
+          WHERE {
+            ?w2 coso:ofFeatureType me_egad:featureType.PWSW .
+            ?o2 coso:observedAtSamplePoint ?w2 ;
+                   coso:ofDSSToxSubstance ?s2 ;
+                   coso:hasResult ?r2 .
+            ?r2 coso:measurementValue ?v2 .
+            FILTER(isNumber(?v2))
+          }
+          GROUP BY ?w2
+        }
+      ))
+      ...
+    }
+    ```
+    Wait, the `FILTER(?var = (SELECT ...))` syntax is not standard SPARQL 1.1. Subqueries must be in the `WHERE` clause.
+
+    Let's try a different strategy to find the well(s) with the most substances.
+    We can use a subquery to get all wells and counts, then use that in the main query, and use a `FILTER NOT EXISTS` to ensure no other well has a higher count.
+
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      # Find wells and their substance counts
+      {
+        SELECT ?well (COUNT(DISTINCT ?s) AS ?totalWellCount)
+        WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?o coso:observedAtSamplePoint ?well ;
+                coso:ofDSSToxSubstance ?s ;
+                coso:hasResult ?r .
+          ?r coso:measurementValue ?v .
+          FILTER(isNumber(?v))
+        }
+        GROUP BY ?well
+      }
+      # Filter for the well(s) with the absolute maximum count
+      FILTER NOT EXISTS {
+        SELECT ?well2
+        WHERE {
+          ?well2 coso:ofFeatureType me_egad:featureType.PWSW .
+          ?o2 coso:observedAtSamplePoint ?well2 ;
+                 coso:ofDSSToxSubstance ?s2 ;
+                 coso:hasResult ?r2 .
+          ?r2 coso:measurementValue ?v2 .
+          FILTER(isNumber(?v2))
+        }
+        GROUP BY ?well2
+        HAVING (COUNT(DISTINCT ?s2) > ?totalWellCount)
+      }
+      # For this well, find processes that remove >= 90% of ALL its substances
+      # We need to count how many substances of the well are removed by the process
+      {
+        SELECT ?well ?process (COUNT(DISTINCT ?s_rem) AS ?remCount)
+        WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?o_rem coso:observedAtSamplePoint ?well ;
+                  coso:ofDSSToxSubstance ?s_rem ;
+                  coso:hasResult ?r_rem .
+          ?r_rem coso:measurementValue ?v_rem .
+          FILTER(isNumber(?v_rem))
+
+          ?form ext:correspondsToSubstance ?s_rem .
+          ?res ext:hasFormOfContaminant ?form ;
+               ext:hasTreatmentProcess ?process ;
+               ext:scale "Full" ;
+               ext:removalType "Percent Removal" ;
+               ext:removalValue ?val .
+          FILTER(?val >= 90)
+        }
+        GROUP BY ?well ?process
+      }
+      FILTER(?remCount = ?totalWellCount)
+      ?process rdfs:label ?processName .
+    }
+    ```
+
+    Let's look at the "expected ENCODE_FOR_URI" error again. This error is sometimes thrown by the Jena parser when it sees a subquery `SELECT` that doesn't seem to fit the grammar, or when it's confused by the placement of `GROUP BY` and `HAVING` in certain contexts.
+
+    Actually, let's try to make the query as simple as possible.
+    Maybe avoiding the `FILTER NOT EXISTS` subquery and using a simple `SELECT MAX` subquery in the `WHERE` block.
+
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      # 1. Get the max count
+      {
+        SELECT (MAX(?cnt) AS ?maxCnt)
+        WHERE {
+          {
+            SELECT (COUNT(DISTINCT ?s1) AS ?cnt)
+            WHERE {
+              ?w1 coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o1 coso:observedAtSamplePoint ?w1 ;
+                     coso:ofDSSToxSubstance ?s1 ;
+                     coso:hasResult ?r1 .
+              ?r1 coso:measurementValue ?v1 .
+              FILTER(isNumber(?v1))
+            }
+            GROUP BY ?w1
+          }
+        }
+      }
+      # 2. Find wells that have this max count
+      {
+        SELECT ?well (COUNT(DISTINCT ?s2) AS ?totalWellCount)
+        WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?o2 coso:observedAtSamplePoint ?well ;
+                coso:ofDSSToxSubstance ?s2 ;
+                coso:hasResult ?r2 .
+          ?r2 coso:measurementValue ?v2 .
+          FILTER(isNumber(?v2))
+        }
+        GROUP BY ?well
+      }
+      FILTER(?totalWellCount = ?maxCnt)
+      # 3. For those wells, find processes that remove all their PFAS
+      # To avoid another subquery, we can use the variables from above.
+      ?o_all coso:observedAtSamplePoint ?well ;
+             coso:ofDSSToxSubstance ?s_all ;
+             coso:hasResult ?r_all .
+      ?r_all coso:measurementValue ?v_all .
+      FILTER(isNumber(?v_all))
+      # Now we need to make sure for EVERY ?s_all, the ?process has a 90% removal.
+      # This is a universal quantifier problem.
+      # We can solve it by counting: count of (substances in well) == count of (substances in well removed by process)
+      {
+        SELECT ?well ?process (COUNT(DISTINCT ?s_match) AS ?matchCnt)
+        WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?o_match coso:observedAtSamplePoint ?well ;
+                    coso:ofDSSToxSubstance ?s_match ;
+                    coso:hasResult ?r_match .
+          ?r_match coso:measurementValue ?v_match .
+          FILTER(isNumber(?v_match))
+          ?form ext:correspondsToSubstance ?s_match .
+          ?res ext:hasFormOfContaminant ?form ;
+               ext:hasTreatmentProcess ?process ;
+               ext:scale "Full" ;
+               ext:removalType "Percent Removal" ;
+               ext:removalValue ?val .
+          FILTER(?val >= 90)
+        }
+        GROUP BY ?well ?process
+      }
+      FILTER(?matchCnt = ?totalWellCount)
+      ?process rdfs:label ?processName .
+    }
+    ```
+
+    Wait, the `?o_all` part is redundant because `?matchCnt = ?totalWellCount` already handles it.
+
+    Let's try to be extremely careful with the syntax to avoid "ENCODE_FOR_URI".
+    Some parsers dislike `SELECT (MAX(?cnt) AS ?maxCnt)`. Let's try `SELECT ?maxCnt` and then `BIND` or just put the aggregation in a separate block.
+
+    Actually, the most robust way to get a max value in SPARQL is:
+    ```sparql
+    {
+      SELECT (MAX(?cnt) AS ?maxCnt)
+      WHERE {
+        {
+          SELECT (COUNT(DISTINCT ?s) AS ?cnt)
+          WHERE {
+            ...
+          }
+          GROUP BY ?w
+        }
+      }
+    }
+    ```
+    If this is failing, maybe the error "expected ENCODE_FOR_URI" is related to the `?well` variable being used in both a subquery and the main block? No, that's standard.
+
+    Could it be the `me_egad:featureType.PWSW`? That is a URI (with a prefix). It should be fine.
+
+    Wait! I see a possible issue:
+    In the previous query:
+    ```sparql
+    {
+      SELECT ?well (COUNT(DISTINCT ?s_well) AS ?totalWellCount)
+      ...
+    }
+    ```
+    The parser might be confused by the `?well` before the `(COUNT...)`.
+    Let's try `SELECT (COUNT(DISTINCT ?s_well) AS ?totalWellCount) ?well`. No, usually it's `SELECT ?well (COUNT...`.
+
+    Let's try putting the subqueries in a more standard form.
+
+    Correcting the "ENCODE_FOR_URI" error:
+    Looking at the error again: `error at 41:32: expected ENCODE_FOR_URI`.
+    Line 41 in the previous response: `SELECT ?well (COUNT(DISTINCT ?s_well) AS ?totalWellCount)`
+    Position 32 is right around the start of the `(COUNT...)` part.
+    Maybe it wants `SELECT ?well ?totalWellCount` and the aggregation to be inside the `WHERE`? No, that's not how SPARQL works.
+    Wait... maybe it doesn't like the `DISTINCT` inside the `COUNT`? `COUNT(DISTINCT ?var)` is standard SPARQL 1.1.
+
+    Let's try a different approach. Maybe the parser is very old? But the instructions say SPARQL 1.1.
+    What if I use `GROUP BY` in the main query instead of so many subqueries?
+
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      # Find all wells and their substance counts
+      {
+        SELECT ?well (COUNT(DISTINCT ?s) AS ?totalWellCount)
+        WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?o coso:observedAtSamplePoint ?well ;
+                coso:ofDSSToxSubstance ?s ;
+                coso:hasResult ?r .
+          ?r coso:measurementValue ?v .
+          FILTER(isNumber(?v))
+        }
+        GROUP BY ?well
+      }
+      # Filter for those with the maximum count
+      FILTER NOT EXISTS {
+        SELECT ?w2
+        WHERE {
+          ?w2 coso:ofFeatureType me_egad:featureType.PWSW .
+          ?o2 coso:observedAtSamplePoint ?w2 ;
+                 coso:ofDSSToxSubstance ?s2 ;
+                 coso:hasResult ?r2 .
+          ?r2 coso:measurementValue ?v2 .
+          FILTER(isNumber(?v2))
+        }
+        GROUP BY ?w2
+        HAVING (COUNT(DISTINCT ?s2) > ?totalWellCount)
+      }
+      # Now find the processes
+      ?o_well coso:observedAtSamplePoint ?well ;
+              coso:ofDSSToxSubstance ?s_well ;
+              coso:hasResult ?r_well .
+      ?r_well coso:measurementValue ?v_well .
+      FILTER(isNumber(?v_well))
+      
+      # This part is tricky: the process must cover ALL substances of the well.
+      # We can use a subquery for the process count.
+      {
+        SELECT ?well ?process (COUNT(DISTINCT ?s_match) AS ?matchCnt)
+        WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?o_match coso:observedAtSamplePoint ?well ;
+                    coso:ofDSSToxSubstance ?s_match ;
+                    coso:hasResult ?r_match .
+          ?r_match coso:measurementValue ?v_match .
+          FILTER(isNumber(?v_match))
+          ?form ext:correspondsToSubstance ?s_match .
+          ?res ext:hasFormOfContaminant ?form ;
+               ext:hasTreatmentProcess ?process ;
+               ext:scale "Full" ;
+               ext:removalType "Percent Removal" ;
+               ext:removalValue ?val .
+          FILTER(?val >= 90)
+        }
+        GROUP BY ?well ?process
+      }
+      FILTER(?matchCnt = ?totalWellCount)
+      ?process rdfs:label ?processName .
+    }
+    ```
+
+    Still has subqueries. Let's try to avoid any `SELECT` in the `FILTER NOT EXISTS` if possible, or simplify it.
+    Wait, `HAVING` is only allowed in a `SELECT` block.
+
+    Let's try this:
+    1. Subquery to get `?well` and `?totalWellCount`.
+    2. Subquery to get `?well` and `?process` and `?matchCnt`.
+    3. Main query joins them and filters `?matchCnt = ?totalWellCount`.
+    4. Then, one more filter to ensure `?totalWellCount` is the maximum.
+
+    Wait, the "ENCODE_FOR_URI" error might actually be related to the `me_egad:featureType.PWSW` if the parser is confused about the dot in the URI? No, that's a standard prefix.
+
+    Wait! I just noticed something.
+    `me_egad:featureType.PWSW`
+    In some SPARQL environments, if the prefix is not defined or the URI is interpreted as a path, it might fail. But the prefix is defined.
+    Could it be the `(COUNT(DISTINCT ?s_well) AS ?totalWellCount)`?
+    Let's try removing the `DISTINCT` inside the `COUNT` to see if that's the problem, although it's necessary for "distinct PFAS".
+    Actually, let's try using a different variable name, maybe `?count` instead of `?totalWellCount`.
+
+    Let's try to structure the query to be very "safe".
+
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      # Get the well(s) with the most substances
+      {
+        SELECT ?well (COUNT(DISTINCT ?s) AS ?count)
+        WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?o coso:observedAtSamplePoint ?well ;
+                coso:ofDSSToxSubstance ?s ;
+                coso:hasResult ?r .
+          ?r coso:measurementValue ?v .
+          FILTER(isNumber(?v))
+        }
+        GROUP BY ?well
+      }
+      # Ensure it is the max
+      FILTER NOT EXISTS {
+        SELECT ?w2
+        WHERE {
+          ?w2 coso:ofFeatureType me_egad:featureType.PWSW .
+          ?o2 coso:observedAtSamplePoint ?w2 ;
+                 coso:ofDSSToxSubstance ?s2 ;
+                 coso:hasResult ?r2 .
+          ?r2 coso:measurementValue ?v2 .
+          FILTER(isNumber(?v2))
+        }
+        GROUP BY ?w2
+        HAVING (COUNT(DISTINCT ?s2) > ?count)
+      }
+      # Find processes that remove all those substances
+      {
+        SELECT ?well ?process (COUNT(DISTINCT ?s_match) AS ?matchCount)
+        WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?o_match coso:observedAtSamplePoint ?well ;
+                    coso:ofDSSToxSubstance ?s_match ;
+                    coso:hasResult ?r_match .
+          ?r_match coso:measurementValue ?v_match .
+          FILTER(isNumber(?v_match))
+          ?form ext:correspondsToSubstance ?s_match .
+          ?res ext:hasFormOfContaminant ?form ;
+               ext:hasTreatmentProcess ?process ;
+               ext:scale "Full" ;
+               ext:removalType "Percent Removal" ;
+               ext:removalValue ?val .
+          FILTER(?val >= 90)
+        }
+        GROUP BY ?well ?process
+      }
+      FILTER(?matchCount = ?count)
+      ?process rdfs:label ?processName .
+    }
+    ```
+
+    One last check on the "ENCODE_FOR_URI" error.
+    If it's not the `COUNT(DISTINCT ...)` and not the subqueries, could it be the prefix definitions? No, those look standard.
+    Could it be the way the `HAVING` clause is used?
+    Let's try replacing the `FILTER NOT EXISTS` block with a simpler `SELECT MAX` subquery.
+
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      {
+        SELECT (MAX(?cnt) AS ?maxCnt)
+        WHERE {
+          {
+            SELECT (COUNT(DISTINCT ?s1) AS ?cnt)
+            WHERE {
+              ?w1 coso:ofFeatureType me_egad:featureType.PWSW .
+              ?o1 coso:observedAtSamplePoint ?w1 ;
+                     coso:ofDSSToxSubstance ?s1 ;
+                     coso:hasResult ?r1 .
+              ?r1 coso:measurementValue ?v1 .
+              FILTER(isNumber(?v1))
+            }
+            GROUP BY ?w1
+          }
+        }
+      }
+      {
+        SELECT ?well (COUNT(DISTINCT ?s2) AS ?totalWellCount)
+        WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?o2 coso:observedAtSamplePoint ?well ;
+                coso:ofDSSToxSubstance ?s2 ;
+                coso:hasResult ?r2 .
+          ?r2 coso:measurementValue ?v2 .
+          FILTER(isNumber(?v2))
+        }
+        GROUP BY ?well
+      }
+      FILTER(?totalWellCount = ?maxCnt)
+      {
+        SELECT ?well ?process (COUNT(DISTINCT ?s_match) AS ?matchCnt)
+        WHERE {
+          ?well coso:ofFeatureType me_egad:featureType.PWSW .
+          ?o_match coso:observedAtSamplePoint ?well ;
+                    coso:ofDSSToxSubstance ?s_match ;
+                    coso:hasResult ?r_match .
+          ?r_match coso:measurementValue ?v_match .
+          FILTER(isNumber(?v_match))
+          ?form ext:correspondsToSubstance ?s_match .
+          ?res ext:hasFormOfContaminant ?form ;
+               ext:hasTreatmentProcess ?process ;
+               ext:scale "Full" ;
+               ext:removalType "Percent Removal" ;
+               ext:removalValue ?val .
+          FILTER(?val >= 90)
+        }
+        GROUP BY ?well ?process
+      }
+      FILTER(?matchCnt = ?totalWellCount)
+      ?process rdfs:label ?processName .
+    }
+    ```
+
+    Final check on the logic:
+    - "private drinking-water well with the most distinct PFAS detected": Correctly handled by finding the max count of `coso:ofDSSToxSubstance` among wells with `me_egad:featureType.PWSW`.
+    - "treatment processes have a full-scale study reporting at least 90% removal for each of those PFAS": Correctly handled by counting the substances of that well that have a TDB row with `scale "Full"`, `removalType "Percent Removal"`, and `removalValue >= 90`, and checking if this count equals the total number of distinct substances detected in the well.
+
+    One more thought: Could `?maxCnt` be the problem? Let's name it `?maxValue`.
+    And let's make sure the `MAX` subquery is as simple as possible.

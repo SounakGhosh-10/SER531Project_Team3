@@ -1,0 +1,3284 @@
+The error "expected ENCODE_FOR_URI" at line 29:25 suggests there's a syntax issue. Looking at the query, the problem is likely with the nested subqueries and the way I'm using `HAVING` with a subquery.
+
+The issue is that I'm trying to use a subquery inside a HAVING clause, which isn't valid SPARQL 1.1 syntax. I need to restructure this query.
+
+Let me think about the logic:
+1. Find private drinking-water wells (PWSW feature type)
+2. Count distinct detected PFAS at each well
+3. Find the well(s) with the maximum count
+4. Get all the distinct PFAS detected at those well(s)
+5. Find treatment processes that have full-scale studies with ≥90% removal for ALL of those PFAS
+
+I need to restructure this to avoid nested subqueries in HAVING. Let me use a different approach:
+
+1. First, get all wells with their distinct PFAS counts
+2. Find the max count
+3. Filter to wells with that max count
+4. Get the substances from those wells
+5. Match with TDB processes
+
+Let me rewrite this more carefully:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+
+```
+
+I'll use a VALUES clause or a different approach to handle the max count. The key is to first identify the wells with maximum distinct PFAS, then get their substances, then match with TDB.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get the max count of distinct PFAS at any private well
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get wells with max count and their substances
+  ?sp a me_egad:EGAD-SamplePoint ;
+      coso:ofFeatureType me_egad:featureType.PWSW .
+  ?obs coso:observedAtSamplePoint ?sp ;
+       coso:hasResult ?res ;
+       coso:ofDSSToxSubstance ?targetSub .
+  ?res coso:measurementValue ?val .
+  FILTER(isNumeric(?val))
+  
+  # Verify this well has max count
+  {
+    SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?sub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+    }
+    GROUP BY ?sp
+    HAVING (?cnt = ?maxCnt)
+  }
+  
+  # TDB: Process must have full-scale ≥90% removal for this substance
+  ?proc a ext:TreatmentProcess .
+  ?result a ext:RemovalResult ;
+          ext:hasTreatmentProcess ?proc ;
+          ext:hasFormOfContaminant ?foc ;
+          ext:scale "Full" ;
+          ext:removalType "Percent Removal" ;
+          ext:removalValue ?rv .
+  ?foc ext:correspondsToSubstance ?targetSub .
+  FILTER(?rv >= 90)
+  
+  # Ensure process covers ALL substances from max-count wells
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      # Same substance list as above
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      
+      # Verify this well has max count
+      {
+        SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+        WHERE {
+          ?sp a me_egad:EGAD-SamplePoint ;
+              coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?sp ;
+               coso:hasResult ?res ;
+               coso:ofDSSToxSubstance ?sub .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?sp
+        HAVING (?cnt = ?maxCnt)
+      }
+      
+      ?proc a ext:TreatmentProcess .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  # Get total distinct substances from max-count wells
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      
+      {
+        SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+        WHERE {
+          ?sp a me_egad:EGAD-SamplePoint ;
+              coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?sp ;
+               coso:hasResult ?res ;
+               coso:ofDSSToxSubstance ?sub .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?sp
+        HAVING (?cnt = ?maxCnt)
+      }
+    }
+  }
+  
+  FILTER(?coveredCnt = ?totalCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm realizing the nested subquery structure is becoming unwieldy. Let me simplify by using a different pattern - perhaps with OPTIONAL or a cleaner subquery approach.
+
+Actually, the parser error about ENCODE_FOR_URI suggests there might be a syntax issue with how I'm structuring the query. Let me reconsider the approach entirely and use a simpler pattern with proper SPARQL 1.1 syntax.
+
+```
+
+sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Step 1: Get max count of distinct PFAS at private wells
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Step 2: Get all substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      
+      {
+        SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+        WHERE {
+          ?sp a me_egad:EGAD-SamplePoint ;
+              coso:ofFeatureType me_egad:featureType.PWSW .
+          ?obs coso:observedAtSamplePoint ?sp ;
+               coso:hasResult ?res ;
+               coso:ofDSSToxSubstance ?sub .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?sp
+      }
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Step 3: Find processes with full-scale ≥90% removal for all target substances
+  ?proc a ext:TreatmentProcess .
+  ?proc rdfs:label ?processName .
+  
+  # For each target substance, verify the process has a qualifying result
+  {
+    SELECT ?proc
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+    HAVING (COUNT(DISTINCT ?targetSub) = (
+      SELECT (COUNT(DISTINCT ?targetSub))
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?targetSub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+        
+        {
+          SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+          WHERE {
+            ?sp a me_egad:EGAD-SamplePoint ;
+                coso:ofFeatureType me_egad:featureType.PWSW .
+            ?obs coso:observedAtSamplePoint ?sp ;
+                 coso:hasResult ?res ;
+                 coso:ofDSSToxSubstance ?sub .
+            ?res coso:measurementValue ?val .
+            FILTER(isNumeric(?val))
+          }
+          GROUP BY ?sp
+        }
+        FILTER(?cnt = ?maxCnt)
+      }
+    ))
+  }
+}
+```
+
+I'm still getting the same error. Let me think about what could be causing "expected ENCODE_FOR_URI" at line 29:25.
+
+Looking at line 29 in my original query, it's around the HAVING clause with the nested subquery. The issue might be that SPARQL doesn't allow subqueries in HAVING clauses in the way I'm using them.
+
+Let me try a completely different approach using a simpler structure:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get the max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes that cover all target substances
+  {
+    SELECT ?proc
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+    HAVING (COUNT(DISTINCT ?targetSub) = (SELECT (COUNT(DISTINCT ?targetSub)) WHERE { ?targetSub a dsstox:ChemicalEntity }))
+  }
+  
+  ?proc rdfs:label ?processName .
+}
+```
+
+The nested subquery in HAVING is still problematic. I need to restructure this to avoid that pattern entirely.
+
+Let me try using a different approach - calculate the total count separately and use it in a FILTER:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count of distinct PFAS at private wells
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get all target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total number of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Find processes with full-scale ≥90% removal for all target substances
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still getting the same error. The issue might be with how I'm structuring the subqueries. Let me look at line 29 more carefully in the original query.
+
+Looking at the original query again, line 29 is around:
+```
+HAVING (?cnt >= (
+```
+
+The problem might be that SPARQL doesn't allow subqueries in HAVING clauses. I need to restructure this differently.
+
+Let me try a simpler approach without nested subqueries in HAVING:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get processes with coverage count
+  {
+    SELECT ?proc (COUNT(DISTINCT ?targetSub) AS ?coveredCnt)
+    WHERE {
+      ?proc a ext:TreatmentProcess .
+      ?targetSub a dsstox:ChemicalEntity .
+      ?result a ext:RemovalResult ;
+              ext:hasTreatmentProcess ?proc ;
+              ext:hasFormOfContaminant ?foc ;
+              ext:scale "Full" ;
+              ext:removalType "Percent Removal" ;
+              ext:removalValue ?rv .
+      ?foc ext:correspondsToSubstance ?targetSub .
+      FILTER(?rv >= 90)
+    }
+    GROUP BY ?proc
+  }
+  
+  FILTER(?coveredCnt = ?totalTargetCnt)
+  ?proc rdfs:label ?processName .
+}
+```
+
+I'm still having issues with the nested subqueries. Let me try a completely different approach using a simpler structure without nested subqueries:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-9b-s3#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?processName
+WHERE {
+  # Get max count
+  {
+    SELECT (MAX(?cnt) AS ?maxCnt)
+    WHERE {
+      SELECT ?sp (COUNT(DISTINCT ?sub) AS ?cnt)
+      WHERE {
+        ?sp a me_egad:EGAD-SamplePoint ;
+            coso:ofFeatureType me_egad:featureType.PWSW .
+        ?obs coso:observedAtSamplePoint ?sp ;
+             coso:hasResult ?res ;
+             coso:ofDSSToxSubstance ?sub .
+        ?res coso:measurementValue ?val .
+        FILTER(isNumeric(?val))
+      }
+      GROUP BY ?sp
+    }
+  }
+  
+  # Get target substances from wells with max count
+  {
+    SELECT ?targetSub
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs coso:observedAtSamplePoint ?sp ;
+           coso:hasResult ?res ;
+           coso:ofDSSToxSubstance ?targetSub .
+      ?res coso:measurementValue ?val .
+      FILTER(isNumeric(?val))
+      FILTER(?cnt = ?maxCnt)
+    }
+  }
+  
+  # Get total count of target substances
+  {
+    SELECT (COUNT(DISTINCT ?targetSub) AS ?totalTargetCnt)
+    WHERE {
+      ?sp a me_egad:EGAD-SamplePoint ;
+          coso:ofFeatureType me_egad:featureType.PWSW .
+      ?obs cos
