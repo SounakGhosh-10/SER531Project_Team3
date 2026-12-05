@@ -2,7 +2,7 @@
 
 Running log for the SLM side of the build experiment (`prompts/sol_slm_builds.md`). A fresh session should read this file first and resume from "Status".
 
-**Round 2 (twelve questions, 29 Nov 2026) is logged at the end of this file under "Round 2". Resume from "Round 2 status".** The round 2 prompt allows commits and pushes to `origin slm-builds-r2` without asking; the instructions below still hold for every other branch, and nothing is deleted without asking.
+**The newest work is at the very end of this file: "Round 2, part 2: every Qwen build against the human build" (5 Dec 2026). Resume from "Part 2: next session, start here".** Round 2 (twelve questions, 29 Nov 2026) is logged before it under "Round 2". The round 2 prompt allows commits and pushes to `origin slm-builds-r2` without asking; the instructions below still hold for every other branch, and nothing is deleted without asking.
 
 ## Standing instructions from the user
 
@@ -148,6 +148,8 @@ Prompt: `prompts/sol_slm_builds_round2.md` (pasted by the user on 29 Nov 2026, 0
 
 ## Next session: start here
 
+**Superseded on 5 Dec 2026, 05:20 MST by the plan at the end of this file ("Round 2, part 2"). The items listed below as open were decided there.**
+
 Updated on 5 Dec 2026 at 04:25 MST. Deliverable 3 is due Sunday 6 Dec 2026.
 
 **Where things stand.** Round 2 is finished: the twelve round 2 builds, the twelve round 1 builds and the round 2 human build are all scored on twelve questions, with OOPS! filled in where the service could scan. Branch `slm-builds-r2`, everything pushed to `origin/slm-builds-r2`. No pull request, no merge.
@@ -277,3 +279,59 @@ Room for five attempts in the 131,072-token context: attempt 5 keeps its full 32
 | 3192102 | Round 2 evaluation of the human build (`origin/human-build-v2` at `39a55ce`) on `sc050`, 5 Dec 2026 | completed 04:15–04:17 |
 
 If a build job dies: `sbatch slm/jobs/qwen3.5-<size>-r2.sbatch` (finished builds are skipped, unfinished ones resume from their logged attempts).
+
+---
+
+# Round 2, part 2: every Qwen build against the human build (5 Dec 2026)
+
+Prompt: `prompts/sol_round2_vs_human.md` (pasted by the user on 5 Dec 2026, about 05:20 MST; copied from the session transcript, unchanged, with the Deliverable 3 text at its end). **Everything is due today, Saturday 5 Dec; Deliverable 3 is due Sunday 6 Dec.** A fresh session reads this section first.
+
+## Part 2: next session, start here
+
+Updated 5 Dec 2026, 05:35 MST. The VS Code job of the session that wrote this (3191881, `sc001`) ends at about 06:03 MST, so the session stopped early in the plan.
+
+**First commands:**
+
+```
+hostname; cd /scratch/sghos104/SER531Project/SER531Project_Team3; git status -sb; git log --oneline -3
+squeue -u $USER; sacct -j 3193935,3193971 --format=JobID,JobName,State,Elapsed,NodeList
+tail -5 slm/jobs/logs/download_answerer_3193935.log; tail -30 slm/jobs/logs/gemma-4-31b-check_3193971.log
+cat slm/jobs/logs/serve_check_gemma-4-31b_3193971_answers.json     # content and reasoning, with and without special tokens
+git -C /scratch/sghos104/human-build-v2 log --oneline -1            # ground truth worktree, expect 39a55ce
+```
+
+**Rules (the same as before, restated in the prompt):** commit and push to `origin slm-builds-r2` without asking, after each step; no pull request, no merge; delete nothing; never edit a build's files; no writes to `builds/human/`, the human branches, `main` or `d3-round2`; inference and heavy work only in sbatch jobs under `grp_bshettah`. Numbers only, no conclusions about the research questions.
+
+**One-off go-ahead (5 Dec):** change `qwen3.5-9b-s1`, `qwen3.5-9b-s3` and `qwen3.5-27b-s3` to `n/a` in the OOPS! columns of `results/RESULTS.md` and of the table in `prompts/paper_writing.md`, recompute the 9B and 27B medians without them, add one line saying why. Those two round 1 files may be edited for this only.
+
+**The human build is now the ground truth, not a contestant.** Three comparisons for every Qwen build that loads (round 2 and round 1 ids): A alignment, B rewritten gold query, C LLM answerer (the human graph is run in C too, as the control).
+
+## Part 2 checklist
+
+- [x] Plan saved: `prompts/sol_round2_vs_human.md`. Deliverable 3 text saved unchanged: `docs/deliverable3_requirements.md` (Step 8, done early so it cannot be lost).
+- [ ] **Step 0, answerer model.** `slm/answerers.json` written (Gemma 31B primary, Qwen3.5-27B second, Gemma 26B-A4B fallback, all with pinned commits). Download job **3193935** submitted 05:27 (`slm/jobs/download_answerer.sbatch gemma-4-31b`, CPU, plain HTTPS). Serving check job **3193971** queued behind it (`slm/jobs/gemma-4-31b-check.sbatch` calls `slm/jobs/serve_check.sh gemma-4-31b 2`: two A100 80 GB, tensor parallel 2, `--dtype bfloat16 --language-model-only --reasoning-parser gemma4`, 131072 context, thinking on). **To do:** read its log. If it says `SERVE CHECK OK`, Step 0 is done. If it fails, fix and try once more (two attempts in all); after two failures download and use `gemma-4-26b-a4b` on one A100 (`sbatch slm/jobs/download_answerer.sbatch gemma-4-26b-a4b`) and say so.
+- [ ] **OOPS! correction of round 1** (the one-off go-ahead above). Not started.
+- [ ] **Step 1.** `results/RESULTS_r2.md`: take the `human` row out of the ranking and summary tables, add a section "Reference build (ground truth)" with the checks that show it is fit to be one (edit `slm/make_results_r2.py` and `results/results_header_r2.md`, regenerate). Keep `results/metrics_r2/human.json`. Not started.
+- [ ] **Step 2.** Run the twelve gold queries of `/scratch/sghos104/human-build-v2/builds/human/queries/*.rq` unchanged on the human combined graph in pyoxigraph (not rdflib), write `results/gold_r2/<ID>.csv` and `results/gold_r2/README.md` (agreement with the `expected` block of `results/metrics_r2/human.json`), corrected queries if needed in `results/gold_r2/proposed/<ID>.rq`, then `slm/answer_keys.json` (written once, before anything is scored). Known points: T2 returns the same row twice; `B3.rq` has a comment about the IRI of NAICS 322; B5 should return nothing. Not started.
+- [ ] **Step 3.** Method C, answerer jobs (Gemma and Qwen3.5-27B, seeds 1 to 3, twelve questions, the human graph and every loading Qwen build; at most three attempts, parser errors only as feedback; CPU job executes the final queries with one timeout; scores into `results/answerer_r2/<answerer>/<graph>/<ID>_s<seed>.json`). Not started.
+- [ ] **Step 4.** Method B, `slm/port_query.py`, ported gold queries in `results/sparql_r2/<builder>/<ID>.rq`, numbers in `results/vs_human_r2/<builder>.json`, hand-written ones listed in `results/sparql_r2/REVIEW.md`. Not started.
+- [ ] **Step 5.** Method A, alignment. Not started.
+- [ ] **Step 6.** `results/COMPARISON_r2.md`. Not started.
+- [ ] **Step 7.** `results/KG_STATS_r2.md`. Not started.
+- [ ] **Step 8.** Round 2 ontologies into `submission/owl/` (nothing removed), `results/AI_USE_r2.md`, `docs/deliverable3_checklist.md`. Not started (the requirements text is saved).
+
+If time runs short: Steps 2, 3 and 4 first, the 27B round 2 builds before 9B, 4B and the round 1 builds.
+
+## Part 2 facts found so far
+
+- `google/gemma-4-31B-it`: commit `842da3794eaa0b77d5f08bae87a17459d91ff475`, Apache 2.0, **not gated**, 62.6 GB, `Gemma4ForConditionalGeneration`, weights in bfloat16, context 262144. Its `generation_config.json` has temperature 1.0, top_p 0.95, top_k 64 (the values the prompt names).
+- `google/gemma-4-26B-A4B-it` (fallback only): commit `4d7ae4984b7db7de8f8457170b3f1a419ee76d52`, Apache 2.0, not gated, 51.6 GB. Not downloaded.
+- Gemma's chat template switches thinking on with the same request field as Qwen: `chat_template_kwargs: {"enable_thinking": true}` (default is off). vLLM 0.33.0 in the project environment has the model code (`gemma4*.py`) and a reasoning parser registered as `gemma4`.
+- The serving check sends each request twice, once with `skip_special_tokens: false`, because it is not yet known which one separates Gemma's thinking from its answer cleanly.
+
+## Part 2 jobs
+
+| Job | What | Submitted (MST) | Result |
+|---|---|---|---|
+| 3193935 | download `google/gemma-4-31B-it` (CPU, `sc028`) | 5 Dec 05:27 | running at 05:35 |
+| 3193971 | Gemma serving check, two A100s, after 3193935 | 5 Dec 05:29 | pending (dependency) |
