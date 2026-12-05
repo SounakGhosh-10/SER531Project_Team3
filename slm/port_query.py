@@ -482,12 +482,14 @@ ORDER BY DESC(?detections)
 def q_B5(p):
     text = read(GOLD_FILE["B5"])
     a = text.index("SELECT DISTINCT ?well ?substance")
-    wells = cut(text[a:], "# --- the highest number of distinct detected PFAS", "?anyRow a ext:RemovalResult")
-    wells = "\n".join(line[8:] if line.startswith("        ") else line for line in wells.splitlines()) + "\n"
+    wells = cut(text[a:], "# --- the highest number of distinct detected PFAS", "# --- ... that has TDB rows ---")
+    wells = wells[:wells.rstrip().rfind("}", 0, wells.rstrip().rfind("}"))]        # drop the two closing braces of the inner select
+    wells = "\n".join(line[12:] if line.startswith("            ") else line for line in wells.rstrip().splitlines()) + "\n"
 
     def sub(indent):
-        body = wells + p.row("t", "  ", [("join", "substance", "?substance")])
-        block = "SELECT DISTINCT ?well ?substance\nWHERE {\n" + body + "}"
+        block = ("SELECT DISTINCT ?well ?substance\nWHERE {\n  {\n    SELECT DISTINCT ?well ?substance\n    WHERE {\n"
+                 + "\n".join("    " + line if line else line for line in wells.splitlines()) + "\n    }\n  }\n"
+                 "  # --- ... that has TDB rows ---\n  FILTER EXISTS {\n" + p.row("t", "    ", [("join", "substance", "?substance")]) + "  }\n}")
         return "\n".join(indent + line if line else line for line in block.splitlines())
 
     return f"""SELECT DISTINCT ?well ?processName ?covered ?needed

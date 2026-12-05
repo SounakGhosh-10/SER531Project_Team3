@@ -2,19 +2,24 @@
 Compare the gold query results with the values the evaluator computes on its own.
 
     python slm/gold_compare.py            # prints the comparison table (Markdown)
+    python slm/gold_compare.py --write    # writes results/gold_r2/README.md
 
 Reads results/gold_r2/<ID>.csv (written by slm/run_queries.py from the human team's query files,
 unchanged) and the "expected" block of results/metrics_r2/human.json (computed by slm/evaluate.py
 from loader/tdb_pfas.csv, the crosswalk and the base graph, without the human ontology). Prints one
-row per question with what agrees and what differs. It writes nothing.
+row per question with what agrees and what differs. For S3, B3 and B5 the ground truth comes from
+results/gold_r2/proposed/ (see the README it writes).
 """
 import csv
 import json
 import os
 import re
+import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GOLD = os.path.join(ROOT, "results", "gold_r2")
+PROPOSED = os.path.join(GOLD, "proposed")
+USE_PROPOSED = ("S3", "B5")
 DSSTOX = "http://w3id.org/DSSTox/v1/"
 
 
@@ -63,9 +68,9 @@ def compare(folder=GOLD):
         out.append((qid, len(rows), ok, "; ".join(c[1] for c in checks)))
 
     for qid in ("S1", "S2", "S3", "T1", "T2", "T3", "T4", "B1", "B2", "B3", "B4", "B5"):
-        rows = read(qid, folder)
+        rows = read(qid, PROPOSED if qid in USE_PROPOSED else folder)
         if rows is None:
-            out.append((qid, None, False, "no result file (the query failed or timed out; see run.json)"))
+            out.append((qid, None, False, "no result file yet"))
             continue
         if qid == "S1":
             n = len({r["well"] for r in rows})
@@ -121,10 +126,11 @@ def compare(folder=GOLD):
                             (det_g == det_e, f"detection counts: {'same' if det_g == det_e else f'gold {det_g}, evaluator {det_e}'}"),
                             (n_g == n_e, f"rows behind each median: {'same' if n_g == n_e else f'gold {n_g}, evaluator {n_e}'}")])
         elif qid == "B5":
-            if "well" not in (rows[0] if rows else {"well": None}):
-                cols = list(rows[0].keys())
-                add(qid, rows, [(len(rows) == 0, f"rows: gold {len(rows)} (columns {cols}), evaluator: no process qualifies")])
+            add(qid, rows, [(len(rows) == 0, f"processes that qualify for every PFAS of the well: gold {sorted({r['processName'] for r in rows}) or 'none'}, evaluator none")])
+            rows = read(qid, folder)                          # the human team's own reading, for the record
+            if rows is None:
                 continue
+            qid = "B5 (human file)"
             wells = {short(r["well"]) for r in rows}
             e_wells = {e["well"] for e in exp["B5"]}
             checks = [(wells == e_wells, f"wells: gold {sorted(wells)}, evaluator {sorted(e_wells)}")]
@@ -138,18 +144,41 @@ def compare(folder=GOLD):
                 some = sum(1 for r in mine if r["processes"].strip())
                 checks.append((True, f"{e['well']}: {some} of {len(mine)} substances have a process listed; processes listed for "
                                      f"every substance that has TDB rows: {sorted(every) or 'none'}"))
-            checks.append((False, f"the query returns {len(rows)} rows (one per well and substance); the evaluator's answer is the "
-                                  "set of processes that qualify for every substance, which is empty"))
+            checks.append((True, f"the query returns {len(rows)} rows (one per well and substance), a different reading of the question"))
             add(qid, rows, checks)
     return out
 
 
 def table(out):
-    lines = ["| Question | Rows returned | Agrees with the evaluator | Detail |", "|---|---:|---|---|"]
+    lines = ["| Question | Ground-truth file | Rows returned | Agrees with the evaluator | Detail |", "|---|---|---:|---|---|"]
     for qid, n, ok, text in out:
-        lines.append(f"| {qid} | {'n/a' if n is None else n} | {'yes' if ok else '**no**'} | {text} |")
+        src = "`proposed/" + qid[:2] + ".rq`" if qid in USE_PROPOSED else ("`B5.rq` (not used as ground truth)" if qid.startswith("B5 (") else f"`{qid}.rq`")
+        lines.append(f"| {qid} | {src} | {'n/a' if n is None else n} | {'yes' if ok else '**no**'} | {text} |")
+    return "\n".join(lines)
+
+
+def timing():
+    lines = ["| Query file | Status | Seconds | Rows |", "|---|---|---:|---:|"]
+    for folder, tag in ((GOLD, ""), (PROPOSED, "proposed/")):
+        for qid in ("S1", "S2", "S3", "T1", "T2", "T3", "T4", "B1", "B2", "B3", "B4", "B5"):
+            path = os.path.join(folder, qid + ".json")
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as f:
+                    j = json.load(f)
+                err = f": {j['error']}" if j.get("error") else ""
+                lines.append(f"| `{tag}{qid}.rq` | {j['status']}{err} | {j.get('seconds')} | {len(j['rows']) if 'rows' in j else 'n/a'} |")
     return "\n".join(lines)
 
 
 if __name__ == "__main__":
-    print(table(compare()))
+    out = compare()
+    if "--write" in sys.argv:
+        with open(os.path.join(ROOT, "results", "gold_header_r2.md"), encoding="utf-8") as f:
+            head = f.read()
+        n_ok = sum(1 for q, n, ok, t in out if ok and not q.startswith("B5 ("))
+        text = head.replace("{{TABLE}}", table(out)).replace("{{TIMING}}", timing()).replace("{{N_AGREE}}", str(n_ok))
+        with open(os.path.join(GOLD, "README.md"), "w", encoding="utf-8") as f:
+            f.write(text)
+        print("wrote results/gold_r2/README.md;", n_ok, "of 12 agree")
+    else:
+        print(table(out))

@@ -116,6 +116,11 @@ def cmd_ported(args, store_dir, scorer):
     doc["B_rewritten_gold_queries"] = {"timeout_s": args.timeout, "questions": results}
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(doc, f, indent=1)
+    if args.require_exact:
+        wrong = [q for q in qids if results[q]["score"]["exact"] != 1]
+        print(f"== positive control for {args.graph}: " + ("every answer reproduced" if not wrong else f"NOT reproduced: {wrong}"), flush=True)
+        if wrong:
+            sys.exit(3)
 
 
 def main():
@@ -126,6 +131,8 @@ def main():
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--timeout", type=int, default=TIMEOUT_S)
     ap.add_argument("--redo", action="store_true", help="answerer mode: score again runs that have a score")
+    ap.add_argument("--require-exact", action="store_true",
+                    help="ported mode: exit with code 3 unless every question is answered exactly (the human-to-human control)")
     ap.add_argument("--store-root", default=os.path.join("/tmp", os.environ.get("USER", "user") + "_kg"))
     args = ap.parse_args()
     work = os.path.join(ROOT, "results", "work_r2", args.graph, args.graph)
