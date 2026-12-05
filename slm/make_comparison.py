@@ -374,7 +374,13 @@ def section_c(graphs, never, runs):
                  "Executed ok", "Hit the 900 s limit in the first run", "of these: finished in the second run §",
                  "of these: hit the limit again", "of these: second run not made yet",
                  "Error", "No query", "Columns not usable", "Median output tokens per run"], fact_rows), "",
-          "\"Executed ok\" includes the runs that finished in their second run. A run that hit the limit twice counts as no answer.", ""]
+          "\"Executed ok\" includes the runs that finished in their second run. A run that hit the limit twice counts as no answer.", "",
+          "The Qwen answerer's runs were made by two jobs working through the graphs from opposite ends (3194354 and 3196667). They "
+          "met on `qwen3.5-27b-s2`: eight of its runs (B3 seeds 1 to 3, B4 seeds 1 and 2, T2 seeds 1 and 2, T4 seed 1) were made by "
+          "both jobs with the same prompt and seed, and the files hold the copy that finished last. For two more (B5 seeds 1 and 2) a "
+          "second copy was still being generated when all 576 runs existed and the jobs were stopped (11:47 MST): the run file and "
+          "its query are from the copy that finished, and the `attempt_1` files in that run's `log/` folder are from the unfinished "
+          "copy.", ""]
     return P, marks
 
 

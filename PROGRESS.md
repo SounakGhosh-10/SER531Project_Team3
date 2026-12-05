@@ -288,7 +288,11 @@ Prompt: `prompts/sol_round2_vs_human.md` (pasted by the user on 5 Dec 2026, abou
 
 ## Part 2: next session, start here
 
-Updated 5 Dec 2026, 09:22 MST (VS Code job 3199057 on `sc001`, started 09:09, eight hours). Earlier sessions of the day: 3191881 (ended about 06:03), 3194689 (ended about 09:04).
+Updated 5 Dec 2026, 11:52 MST (VS Code job 3199057 on `sc001`, started 09:09, eight hours). Earlier sessions of the day: 3191881 (ended about 06:03), 3194689 (ended about 09:04).
+
+**State at 11:52.** Qwen answerer: all 576 runs made by 11:37. The two jobs (3194354, 3196667) then only held duplicate requests (one each, about 27 tokens a second, up to 32,768 tokens per attempt), so I cancelled both at 11:47; all 576 run files were checked readable. Overlap of the two jobs, all on `qwen3.5-27b-s2`: eight runs made by both (B3 s1 to s3, B4 s1 and s2, T2 s1 and s2, T4 s1; files hold the copy that finished last) and two (B5 s1, s2) where the unfinished second copy overwrote the `attempt_1` log files; the run file and its query are from the finished copy. Scoring stage 2 (`3198416` to `3198431`) started at 11:48 on all 16 graphs; it also makes the second runs of answerer timeouts. Finisher 2 (`3198432`) regenerates and pushes after it.
+
+Method B second runs finished at 10:55 and were recorded and pushed by finisher `3199186` (`9be3b01`): only B3 of 27b-r2-s1 counts (223 s). T4 and B2 of 27b-s1 and 27b-s2, B2 of 27b-s3 and 9b-s3 hit the 7,200 s limit too; B5 of 27b-s3 and 9b-s3 finished in 3,422 s and 3,447 s (no rows), over 900 s, so they stay timeouts. Method C second runs on the human graph and the three 27B round 2 graphs (jobs 3199182 to 3199185, pushed in `ba40351`): 18 runs, 17 hit the limit again, 1 finished (Gemma, B5 on 27b-r2-s1).
 
 **State at 09:22: second runs of queries that hit the time limit (decided with the user at 09:15).** The first supplementary job (3198820) finished B3 of `qwen3.5-27b-r2-s1` in 223 s on node `scc003`; the first run had hit the 900 s limit on node `sc100`. Timing depends on the node. Rule now applied to B and C alike: a query that hit the limit is run once more with the same text; the second run counts if it finishes within the same 900 s, the cell is marked `§`, and the first run is kept in the result file. A query over 900 s twice stays a timeout (0).
 
@@ -436,9 +440,9 @@ If time runs short: Steps 2, 3 and 4 first, the 27B round 2 builds before 9B, 4B
 | 3197421 | finisher 2 | 5 Dec 08:03 | pending |
 | 3197424 to 3197427 | answerer scoring: human, 27B round 2 graphs; eight queries at a time | 5 Dec 08:04 | done by 08:39 (the Qwen runs made later are scored in stage 2) |
 | 3197364 to 3197379, 3197387 to 3197421 | (update) chain on `public` | | 3197364 and 3197365 ran; the rest was cancelled at 08:25 while pending (start times 09:02 to 10:34) and resubmitted on `htc` |
-| 3199182 to 3199185 | method C: second run of the answerer queries that hit the limit, on human and the three 27B round 2 graphs, `htc` | 5 Dec 09:18 | submitted |
-| 3199186 | finisher after 3198821 to 3198824: records the method B second runs, regenerates, commits, pushes | 5 Dec 09:18 | waiting |
-| 3198820 to 3198824 | supplementary: rewritten queries of 27b-r2-s1, 27b-s1, 27b-s2, 27b-s3, 9b-s3 with a 7,200 s limit (`TAG=limit2h`), `htc`, three hours each | 5 Dec 08:50 | submitted |
+| 3199182 to 3199185 | method C: second run of the answerer queries that hit the limit, on human and the three 27B round 2 graphs, `htc` | 5 Dec 09:18 | done 09:38: 17 of 18 hit the limit again |
+| 3199186 | finisher after 3198821 to 3198824: records the method B second runs, regenerates, commits, pushes | 5 Dec 09:18 | done 10:59, pushed `9be3b01` |
+| 3198820 to 3198824 | supplementary: rewritten queries of 27b-r2-s1, 27b-s1, 27b-s2, 27b-s3, 9b-s3 with a 7,200 s limit (`TAG=limit2h`), `htc`, three hours each | 5 Dec 08:50 | done by 10:55 |
 | 3198389 to 3198402 | per-build method B jobs (13 builds) and S1 to S3 once, `htc`, one hour each | 5 Dec 08:26 | all done by 08:43 |
 | 3198403 to 3198414 | answerer scoring stage 1 (12 graphs), `htc`, after the Gemma job | 5 Dec 08:26 | pending |
 | 3198415 | finisher 1, `htc` | 5 Dec 08:26 | pending |
