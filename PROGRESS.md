@@ -288,9 +288,15 @@ Prompt: `prompts/sol_round2_vs_human.md` (pasted by the user on 5 Dec 2026, abou
 
 ## Part 2: next session, start here
 
-Updated 5 Dec 2026, 11:52 MST (VS Code job 3199057 on `sc001`, started 09:09, eight hours). Earlier sessions of the day: 3191881 (ended about 06:03), 3194689 (ended about 09:04).
+Updated 5 Dec 2026, 12:42 MST (VS Code job 3199057 on `sc001`, started 09:09, eight hours). Earlier sessions of the day: 3191881 (ended about 06:03), 3194689 (ended about 09:04).
 
-**State at 11:52.** Qwen answerer: all 576 runs made by 11:37. The two jobs (3194354, 3196667) then only held duplicate requests (one each, about 27 tokens a second, up to 32,768 tokens per attempt), so I cancelled both at 11:47; all 576 run files were checked readable. Overlap of the two jobs, all on `qwen3.5-27b-s2`: eight runs made by both (B3 s1 to s3, B4 s1 and s2, T2 s1 and s2, T4 s1; files hold the copy that finished last) and two (B5 s1, s2) where the unfinished second copy overwrote the `attempt_1` log files; the run file and its query are from the finished copy. Scoring stage 2 (`3198416` to `3198431`) started at 11:48 on all 16 graphs; it also makes the second runs of answerer timeouts. Finisher 2 (`3198432`) regenerates and pushes after it.
+**Final state, 12:40 MST: round 2 part 2 is complete and pushed.** Finisher 2 (job 3198432) ran at 12:36: `python slm/make_comparison.py` prints `complete: True` (method A 15 of 15 builds, method B 15 of 15, method C 576 of 576 runs scored for each answerer, no second run pending), commit `1e5bb7c` pushed, `HEAD` = `origin/slm-builds-r2`. No job is running or pending. Nothing is left to run for Steps 0 to 8.
+
+- Second runs in method C over all 16 graphs: Gemma 30 runs hit the 900 s limit, 1 finished in its second run (B5 on 27b-r2-s1); Qwen answerer 25 hit it, none finished in the second run. No cell of the eleven-question tables changed through a second run. In method B one cell changed (B3 of 27b-r2-s1).
+- Still open, for people: the report PDF, the UI screenshots and the video (`docs/deliverable3_checklist.md`); sending the proposed `S3.rq` and `B5.rq` to their owners (`results/gold_r2/README.md`).
+- An untracked file named `0` (2 bytes, written 07:53 on 5 Dec, most likely by a mistyped redirect in a session command) sits at the repo root. It is not committed and was left alone because nothing is deleted without go-ahead.
+
+**State at 11:49.** Qwen answerer: all 576 runs made by 11:37. The two jobs (3194354, 3196667) then only held duplicate requests (one each, about 27 tokens a second, up to 32,768 tokens per attempt), so I cancelled both at 11:47; all 576 run files were checked readable. Overlap of the two jobs, all on `qwen3.5-27b-s2`: eight runs made by both (B3 s1 to s3, B4 s1 and s2, T2 s1 and s2, T4 s1; files hold the copy that finished last) and two (B5 s1, s2) where the unfinished second copy overwrote the `attempt_1` log files; the run file and its query are from the finished copy. Scoring stage 2 (`3198416` to `3198431`) started at 11:48 on all 16 graphs; it also makes the second runs of answerer timeouts. Finisher 2 (`3198432`) regenerates and pushes after it.
 
 Method B second runs finished at 10:55 and were recorded and pushed by finisher `3199186` (`9be3b01`): only B3 of 27b-r2-s1 counts (223 s). T4 and B2 of 27b-s1 and 27b-s2, B2 of 27b-s3 and 9b-s3 hit the 7,200 s limit too; B5 of 27b-s3 and 9b-s3 finished in 3,422 s and 3,447 s (no rows), over 900 s, so they stay timeouts. Method C second runs on the human graph and the three 27B round 2 graphs (jobs 3199182 to 3199185, pushed in `ba40351`): 18 runs, 17 hit the limit again, 1 finished (Gemma, B5 on 27b-r2-s1).
 
@@ -348,10 +354,10 @@ python slm/make_comparison.py | tail -1                        # complete: True 
 - [x] **OOPS! correction of round 1** (`08879aa`).
 - [x] **Step 1.** `results/RESULTS_r2.md` has the section "Reference build (ground truth)" with the checks; the human row is out of the summary and per-run tables; the round 1 OOPS! line is reworded (`90e7d2e`). The row "Positive control of the query rewriting" appears there once `results/vs_human_r2/human.json` exists: rerun `python slm/make_results_r2.py`.
 - [x] **Step 2.** `results/gold_r2/` and its `README.md`: 12 of 12 agree with the evaluator. Ground truth files: the human team's for S1, S2, T1 to T4, B1, B2, B3 (B3 with a two-hour limit: 4,793 s), B4; `proposed/S3.rq` (pyoxigraph cannot parse the prefixed county IRI) and `proposed/B5.rq` (the reading "qualifies for every PFAS"; empty answer). `slm/answer_keys.json` was written before any scoring; its B3 gold file was first `proposed/B3.csv` and then `B3.csv` (byte-identical rows), nothing else changed.
-- [ ] **Step 3.** Method C. Generation running: Gemma job 3195649 (32 requests at a time), Qwen jobs 3194354 and 3196667 (the second works through the graphs from the other end; same model, settings and driver). **To do:** scoring (item 2 above).
+- [x] **Step 3.** Method C: both answerers, 576 of 576 runs each, all executed and scored by 12:36 (Gemma job 3195649; Qwen jobs 3194354 and 3196667, cancelled at 11:47 when all runs existed; scoring jobs 3197424 to 3197427, 3198403 to 3198414, 3198416 to 3198431; second runs of timeouts also in 3199182 to 3199185).
 - [x] **Step 4.** Method B (all 15 builds run by 08:43; S1 to S3 once on `qwen3.5-27b-r2-s3`: exact). `slm/port_query.py --all` wrote 110 queries, none by hand; labels and review points in `results/sparql_r2/REVIEW.md`. Control passed (third try, after the query form was corrected). **To do:** check the 15 per-build results arrived (`results/vs_human_r2/<builder>.json` has `B_rewritten_gold_queries`). S1 to S3 run once on `qwen3.5-27b-r2-s3` (`SAWGRAPH_ONLY=1`).
 - [x] **Step 5.** Method A: `slm/align.py`, numbers in `results/vs_human_r2/<builder>.json` (`A_alignment`). A counterpart may be a reused term (for example `coso:ofDSSToxSubstance`).
-- [ ] **Step 6.** `results/COMPARISON_r2.md`: generator and header written (`slm/make_comparison.py`, `results/comparison_header_r2.md`); final once B and C are complete.
+- [x] **Step 6.** `results/COMPARISON_r2.md`, final at 12:37 (`slm/make_comparison.py`, `results/comparison_header_r2.md`): `complete: True`, commit `1e5bb7c`.
 - [x] **Step 7.** `results/KG_STATS_r2.md` (`slm/kg_stats.py`, job 3196703, 96 seconds). Two earlier jobs were cancelled: a count of distinct triples over the whole graph and an `EXISTS` per substance did not finish in 21 and 17 minutes; both were replaced by cheaper queries.
 - [x] **Step 8.** Round 2 ontologies in `submission/owl/` (`slm/make_submission_r2.py`; 23 files added, nothing removed; section added to `submission/README.md`), `results/AI_USE_r2.md`, `docs/deliverable3_checklist.md`.
 
@@ -424,7 +430,7 @@ If time runs short: Steps 2, 3 and 4 first, the 27B round 2 builds before 9B, 4B
 | 3196560 to 3196574 | per-build method B jobs (`port-<builder>`), start if 3196558 exits 0 | 5 Dec 07:35 | pending |
 | 3196575 | S1 to S3 once, on `qwen3.5-27b-r2-s1`, behind 3196558 | 5 Dec 07:35 | pending |
 | 3196617 | duplicate control on the `htc` partition | 5 Dec 07:39 | cancelled at start |
-| 3196667 | second Qwen answerer job, graphs in reverse order (`sg002`) | 5 Dec 07:43 | running since 07:45 |
+| 3196667 | second Qwen answerer job, graphs in reverse order (`sg002`) | 5 Dec 07:43 | ran from 07:45; cancelled 11:47 together with 3194354, when all 576 runs existed and only duplicate requests were left |
 | 3196476 | (update) sequential trial | | cancelled at 07:58 (no result; the cause was the query form) |
 | 3196558 | (update) control 2 | | **failed** at 07:57 with the same timings as control 1 |
 | 3196560 to 3196575 | (update) | | cancelled, never ran |
@@ -446,5 +452,5 @@ If time runs short: Steps 2, 3 and 4 first, the 27B round 2 builds before 9B, 4B
 | 3198389 to 3198402 | per-build method B jobs (13 builds) and S1 to S3 once, `htc`, one hour each | 5 Dec 08:26 | all done by 08:43 |
 | 3198403 to 3198414 | answerer scoring stage 1 (12 graphs), `htc`, after the Gemma job | 5 Dec 08:26 | pending |
 | 3198415 | finisher 1, `htc` | 5 Dec 08:26 | pending |
-| 3198416 to 3198431 | answerer scoring stage 2 (16 graphs), `htc`, after both Qwen jobs | 5 Dec 08:26 | pending |
-| 3198432 | finisher 2, `htc` | 5 Dec 08:26 | pending |
+| 3198416 to 3198431 | answerer scoring stage 2 (16 graphs), `htc`, after both Qwen jobs | 5 Dec 08:26 | ran 11:48 to 12:35, all exit 0 |
+| 3198432 | finisher 2, `htc` | 5 Dec 08:26 | done 12:38: `complete: True`, pushed `1e5bb7c` |
