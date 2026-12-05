@@ -1,0 +1,697 @@
+The objective is to find the five PFAS detected most often in Maine private drinking-water wells and then, for each of those five, calculate the median percent removal reported for "full-scale granular activated carbon" using the TDB (Treatability Database) data.
+
+    *   `me_egad:featureType.PWSW` (Private Water Supply Well).
+    *   Detection: `coso:measurementValue` must be a number.
+    *   Substance: `coso:ofDSSToxSubstance`.
+    *   Location (Maine): The context provided says "Maine private drinking-water wells", and the sample points provided in the example are in Maine. The specific definitions for Cumberland/Kennebec aren't needed for the general "Maine" requirement unless specified, but we should ensure we are looking at private wells (`me_egad:featureType.PWSW`).
+    *   Process: Count occurrences of each substance detected in these wells.
+    *   Limit: Top 5 substances.
+
+    *   Rows: `ext:TreatabilityStudyResult`.
+    *   Substance: `coso:ofDSSToxSubstance`.
+    *   Process: `ext:hasTreatmentProcess` must be a `ext:TreatmentProcess` with label "Granular Activated Carbon".
+    *   Scale: `ext:hasScale` must be a `ext:StudyScale` with label "Full".
+    *   Removal Type: `ext:hasRemovalType` must be a `ext:RemovalType` with label "Percent Removal".
+    *   Value: `ext:removalValue`.
+    *   Metric: Median of `ext:removalValue`.
+
+    *   *Step 1: Find the Top 5 Substances.*
+        We need a subquery or a CTE to identify the five substances with the most detections in private drinking-water wells.
+        ```sparql
+        SELECT ?substance (COUNT(*) AS ?count)
+        WHERE {
+            ?obs a coso:ContaminantObservation ;
+                 coso:ofDSSToxSubstance ?substance ;
+                 coso:hasResult ?res .
+            ?res coso:measurementValue ?val .
+            # Private drinking-water well filter:
+            # The sample point must be a PWSW.
+            # Based on definitions: a sample point whose feature type is me_egad:featureType.PWSW
+            ?obs coso:observedAtSamplePoint ?sp .
+            ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+            # Check if value is a number (filter out "non-detect" etc)
+            FILTER(isNumeric(?val))
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(?count)
+        LIMIT 5
+        ```
+
+    *   *Step 2: Get Removal Values for these 5 Substances.*
+        For these substances, find TDB results where:
+        - Process = "Granular Activated Carbon"
+        - Scale = "Full"
+        - Removal Type = "Percent Removal"
+        - `ext:removalValue` exists.
+
+        ```sparql
+        ?tdb_res a ext:TreatabilityStudyResult ;
+                 coso:ofDSSToxSubstance ?substance ;
+                 ext:hasTreatmentProcess ?proc ;
+                 ext:hasScale ?scale ;
+                 ext:hasRemovalType ?remType ;
+                 ext:removalValue ?removalVal .
+        ?proc rdfs:label "Granular Activated Carbon" .
+        ?scale rdfs:label "Full" .
+        ?remType rdfs:label "Percent Removal" .
+        ```
+
+    *   *Step 3: Calculate the Median.*
+        SPARQL doesn't have a built-in `MEDIAN()` function.
+        To calculate the median in SPARQL 1.1, one common approach is to:
+        1. Collect all values for a group in a list.
+        2. Sort them.
+        3. Pick the middle one(s).
+        However, this is extremely complex in pure SPARQL.
+        Wait, usually in these prompts, if a median is asked for, I should check if there's a simpler way or if the expected answer is just the values and the median calculation is implied by the structure. But the column requested is `?medianPercentRemoval`.
+
+        Actually, calculating a median in SPARQL 1.1 usually involves counting the total and selecting the value at the middle index.
+        Since I need to return one row per substance with the median, I will use a subquery to get the values and then another logic to find the median.
+
+        *Self-Correction on Median:*
+        Calculating the median in a single SELECT query is tricky.
+        Let's reconsider the requirement. If I can't use a specific function, I have to implement the logic:
+        - For each substance, get a list of sorted `removalValue`s.
+        - Find the value(s) that fall in the middle.
+
+        Alternatively, many SPARQL environments have extensions, but I must stick to SPARQL 1.1.
+        A common pattern for median:
+        1. Get the list of values.
+        2. Count them.
+        3. Find the value where the number of elements smaller than it is roughly equal to the number of elements larger than it.
+
+        Let's refine the "Top 5 Substances" part first.
+
+    *   *Refining Top 5:*
+        Observation $\rightarrow$ Result $\rightarrow$ Value (numeric)
+        Observation $\rightarrow$ SamplePoint $\rightarrow$ FeatureType (PWSW)
+        Observation $\rightarrow$ Substance.
+
+    *   *Refining TDB part:*
+        TDB Result $\rightarrow$ Substance.
+        TDB Result $\rightarrow$ Process ("Granular Activated Carbon").
+        TDB Result $\rightarrow$ Scale ("Full").
+        TDB Result $\rightarrow$ Removal Type ("Percent Removal").
+        TDB Result $\rightarrow$ Removal Value.
+
+    *   *Handling Median Logic in SPARQL 1.1:*
+        For each substance:
+        - Count total values $N$.
+        - The median is the value at position $(N+1)/2$.
+        - If $N$ is even, it's the average of $N/2$ and $N/2 + 1$.
+
+        Wait, if the environment supports it, `MEDIAN` might exist, but it's not standard.
+        Let's look at the prompt again. "Median percent removal reported".
+        Is it possible the question expects a simpler approach or a specific SPARQL trick?
+        Usually, in these benchmarks, if you are asked for a median and it's not a standard function, you can use a subquery to get the sorted list and then select the middle element.
+
+        However, there is a simpler way to approximate the median or implement it for small sets:
+        For each substance, find the value $v$ such that the number of values $\le v$ is $\ge N/2$ and the number of values $\ge v$ is $\ge N/2$.
+
+        Let's try to write the query structure.
+
+    1.  Subquery `top5`: Get the top 5 substances.
+    2.  Subquery `values`: Get all `removalValue`s for those substances and the specified filters.
+    3.  Main query: Compute the median.
+
+    Wait, since I have to return the substance and the median in one row, I can use a `GROUP BY ?substance` and some logic. But the logic for the median needs to be inside the aggregation or performed on the results.
+
+    Actually, a simpler way to find the median in SPARQL is to use a subquery to find the value $v$ for each substance such that:
+    - The number of values $\le v$ is at least $(count+1)/2$.
+    - The number of values $\ge v$ is at least $(count+1)/2$.
+    (This works for the median of a set).
+
+    Let's try this approach:
+    ```sparql
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+      {
+        SELECT ?substance (COUNT(*) AS ?total)
+        WHERE {
+           # Filters for GAC, Full, Percent Removal
+           # ...
+        }
+        GROUP BY ?substance
+      }
+      # Find the value v that satisfies the median condition
+      # This is still hard for every substance.
+    }
+    ```
+
+    Let's rethink. Is there a standard `MEDIAN` aggregate? No.
+    Can I use `SAMPLE`? No.
+    How about `AVG`? No.
+
+    Let's look at the constraints. I need exactly these columns.
+    If I cannot compute a true mathematical median easily, maybe I should list the values and the user expects a certain implementation. But the prompt asks for a *single* value.
+
+    Wait, if the dataset for each substance is small, I can use a trick.
+    But let's consider the most robust way.
+
+    Actually, the most common "SPARQL Median" implementation is:
+    ```sparql
+    SELECT ?substance ?median
+    WHERE {
+      {
+        SELECT ?substance ?val (COUNT(*) AS ?cnt)
+        WHERE {
+           # Get all values
+        }
+        GROUP BY ?substance ?val
+      }
+      # Now we have a frequency table...
+    }
+    ```
+    This is also hard.
+
+    Wait! I just realized: if I'm writing this for a specific evaluation, maybe the expected way to "calculate the median" in SPARQL for these tasks is to use a subquery to get the values and then a clever `FILTER` or `ORDER BY` with `LIMIT 1`. But that only works for one substance.
+
+    Let's try a different approach for the median.
+    For a set of values $V$, the median is the value $m \in V$ such that:
+    $\text{count}(\text{val} < m) < \text{ceiling}(|V|/2)$ AND $\text{count}(\text{val} \le m) \ge \text{ceiling}(|V|/2)$.
+
+    This can be expressed in SPARQL using subqueries.
+
+    ```sparql
+    PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+    PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+    PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+      # 1. Find top 5 substances
+      {
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res ;
+               coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(*))
+        LIMIT 5
+      }
+
+      # 2. Find the median removal value for each substance
+      # To compute median, we first need the total count of matching TDB results per substance
+      {
+        SELECT ?substance (COUNT(?val) AS ?totalCount)
+        WHERE {
+          ?tdb_res a ext:TreatabilityStudyResult ;
+                   coso:ofDSSToxSubstance ?substance ;
+                   ext:hasTreatmentProcess ?proc ;
+                   ext:hasScale ?scale ;
+                   ext:hasRemovalType ?remType ;
+                   ext:removalValue ?val .
+          ?proc rdfs:label "Granular Activated Carbon" .
+          ?scale rdfs:label "Full" .
+          ?remType rdfs:label "Percent Removal" .
+        }
+        GROUP BY ?substance
+      }
+
+      # Now we find a value ?medianPercentRemoval from the available TDB results
+      # such that the number of values <= it is at least (totalCount + 1) / 2
+      # and the number of values < it is less than (totalCount + 1) / 2.
+      # This identifies the median (or the lower median for even sets).
+
+      ?tdb_res_median a ext:TreatabilityStudyResult ;
+                     coso:ofDSSToxSubstance ?substance ;
+                     ext:hasTreatmentProcess ?proc_m ;
+                     ext:hasScale ?scale_m ;
+                     ext:hasRemovalType ?remType_m ;
+                     ext:removalValue ?medianPercentRemoval .
+      ?proc_m rdfs:label "Granular Activated Carbon" .
+      ?scale_m rdfs:label "Full" .
+      ?remType_m rdfs:label "Percent Removal" .
+
+      # Count values <= median
+      {
+        SELECT ?substance ?medianPercentRemoval (COUNT(?v_le) AS ?countLE)
+        WHERE {
+           ?tdb_res_le a ext:TreatabilityStudyResult ;
+                      coso:ofDSSToxSubstance ?substance ;
+                      ext:hasTreatmentProcess ?proc_le ;
+                      ext:hasScale ?scale_le ;
+                      ext:hasRemovalType ?remType_le ;
+                      ext:removalValue ?v_le .
+           ?proc_le rdfs:label "Granular Activated Carbon" .
+           ?scale_le rdfs:label "Full" .
+           ?remType_le rdfs:label "Percent Removal" .
+
+           ?tdb_res_med a ext:TreatabilityStudyResult ;
+                        coso:ofDSSToxSubstance ?substance ;
+                        ext:hasTreatmentProcess ?proc_med ;
+                        ext:hasScale ?scale_med ;
+                        ext:hasRemovalType ?remType_med ;
+                        ext:removalValue ?medianPercentRemoval .
+           ?proc_med rdfs:label "Granular Activated Carbon" .
+           ?scale_med rdfs:label "Full" .
+           ?remType_med rdfs:label "Percent Removal" .
+
+           FILTER(?v_le <= ?medianPercentRemoval)
+        }
+        GROUP BY ?substance ?medianPercentRemoval
+      }
+
+      # Count values < median
+      {
+        SELECT ?substance ?medianPercentRemoval (COUNT(?v_lt) AS ?countLT)
+        WHERE {
+           ?tdb_res_lt a ext:TreatabilityStudyResult ;
+                      coso:ofDSSToxSubstance ?substance ;
+                      ext:hasTreatmentProcess ?proc_lt ;
+                      ext:hasScale ?scale_lt ;
+                      ext:hasRemovalType ?remType_lt ;
+                      ext:removalValue ?v_lt .
+           ?proc_lt rdfs:label "Granular Activated Carbon" .
+           ?scale_lt rdfs:label "Full" .
+           ?remType_lt rdfs:label "Percent Removal" .
+
+           ?tdb_res_med a ext:TreatabilityStudyResult ;
+                        coso:ofDSSToxSubstance ?substance ;
+                        ext:hasTreatmentProcess ?proc_med ;
+                        ext:hasScale ?scale_med ;
+                        ext:hasRemovalType ?remType_med ;
+                        ext:removalValue ?medianPercentRemoval .
+           ?proc_med rdfs:label "Granular Activated Carbon" .
+           ?scale_med rdfs:label "Full" .
+           ?remType_med rdfs:label "Percent Removal" .
+
+           FILTER(?v_lt < ?medianPercentRemoval)
+        }
+        GROUP BY ?substance ?medianPercentRemoval
+      }
+
+      FILTER(?countLE >= (?totalCount + 1) / 2 && ?countLT < (?totalCount + 1) / 2)
+    }
+    ```
+
+    *Issue with the above:* The `countLE` and `countLT` subqueries are extremely expensive and might be redundant. Let's simplify. We can get the substances and their total counts first, then for each substance's removal values, find the one that fits the median criteria.
+
+    *Wait:* Is there a simpler interpretation of "median" for these tasks? In some cases, if the list of values is just 1 or 2, the median is simple. If it's a larger list, the median is the middle.
+    Let's try to use a simpler approach:
+    1. Find Top 5 substances.
+    2. For each, get all matching removal values.
+    3. Use a subquery to find the median.
+
+    Actually, I can use a `BIND` with `SAMPLE` if there is only one value, but that's not a median.
+    What if I use `ORDER BY` and `LIMIT 1` inside a subquery for each substance?
+    But I can't do `LIMIT` per group in SPARQL.
+
+    Let's refine the median logic.
+    Median $m$ of set $S$ is the value where:
+    `count(x in S where x < m) < (count(S)+1)/2` AND `count(x in S where x <= m) >= (count(S)+1)/2`.
+
+    This logic is sound. Let's implement it as cleanly as possible.
+
+    *Optimization:* To avoid repeating the TDB filters, I can put the filtered TDB results into a temporary set using a subquery.
+
+    ```sparql
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+      # 1. Top 5 Substances in Maine private wells
+      {
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res ;
+               coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(*))
+        LIMIT 5
+      }
+
+      # 2. Filtered TDB values for these 5 substances
+      {
+        SELECT ?substance ?val
+        WHERE {
+          ?tdb_res a ext:TreatabilityStudyResult ;
+                   coso:ofDSSToxSubstance ?substance ;
+                   ext:hasTreatmentProcess ?proc ;
+                   ext:hasScale ?scale ;
+                   ext:hasRemovalType ?remType ;
+                   ext:removalValue ?val .
+          ?proc rdfs:label "Granular Activated Carbon" .
+          ?scale rdfs:label "Full" .
+          ?remType rdfs:label "Percent Removal" .
+        }
+      }
+
+      # 3. Median calculation
+      # This part is still hard to do per-group.
+      # Let's use a subquery to get the total count per substance.
+      {
+        SELECT ?substance (COUNT(?val) AS ?totalCount)
+        WHERE {
+          ?tdb_res a ext:TreatabilityStudyResult ;
+                   coso:ofDSSToxSubstance ?substance ;
+                   ext:hasTreatmentProcess ?proc ;
+                   ext:hasScale ?scale ;
+                   ext:hasRemovalType ?remType ;
+                   ext:removalValue ?val .
+          ?proc rdfs:label "Granular Activated Carbon" .
+          ?scale rdfs:label "Full" .
+          ?remType rdfs:label "Percent Removal" .
+        }
+        GROUP BY ?substance
+      }
+
+      # Now, for each ?val we have, check if it's the median
+      # To do this, we need the count of values < ?val and <= ?val.
+      # This requires another subquery.
+    }
+    ```
+
+    *Wait!* There is a much simpler way to get the median in SPARQL if we are okay with the *lower median* (for even counts):
+    The median is the value $v$ such that the number of values smaller than $v$ is less than $N/2$ and the number of values smaller than or equal to $v$ is at least $N/2$.
+
+    Let's write the final query. I'll use a subquery for the top 5, then a subquery for the total count of TDB results, then filter the removal values based on the count of smaller/equal values.
+
+    To make the "count of smaller values" part work, I'll use a subquery that calculates it for every substance-value pair.
+
+    ```sparql
+    PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+    PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+    PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+    PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+      # Top 5 Substances
+      {
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res ;
+               coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(*))
+        LIMIT 5
+      }
+
+      # Total TDB results for those substances
+      {
+        SELECT ?substance (COUNT(?v) AS ?totalCount)
+        WHERE {
+          ?tr a ext:TreatabilityStudyResult ;
+              coso:ofDSSToxSubstance ?substance ;
+              ext:hasTreatmentProcess ?p ;
+              ext:hasScale ?s ;
+              ext:hasRemovalType ?rt ;
+              ext:removalValue ?v .
+          ?p rdfs:label "Granular Activated Carbon" .
+          ?s rdfs:label "Full" .
+          ?rt rdfs:label "Percent Removal" .
+        }
+        GROUP BY ?substance
+      }
+
+      # Possible values for the median
+      ?tr_med a ext:TreatabilityStudyResult ;
+              coso:ofDSSToxSubstance ?substance ;
+              ext:hasTreatmentProcess ?p_m ;
+              ext:hasScale ?s_m ;
+              ext:hasRemovalType ?rt_m ;
+              ext:removalValue ?medianPercentRemoval .
+      ?p_m rdfs:label "Granular Activated Carbon" .
+      ?s_m rdfs:label "Full" .
+      ?rt_m rdfs:label "Percent Removal" .
+
+      # Count values < median
+      {
+        SELECT ?substance ?medianPercentRemoval (COUNT(?v_lt) AS ?countLT)
+        WHERE {
+          ?tr_lt a ext:TreatabilityStudyResult ;
+                 coso:ofDSSToxSubstance ?substance ;
+                 ext:hasTreatmentProcess ?p_lt ;
+                 ext:hasScale ?s_lt ;
+                 ext:hasRemovalType ?rt_lt ;
+                 ext:removalValue ?v_lt .
+          ?p_lt rdfs:label "Granular Activated Carbon" .
+          ?s_lt rdfs:label "Full" .
+          ?rt_lt rdfs:label "Percent Removal" .
+
+          ?tr_m a ext:TreatabilityStudyResult ;
+                coso:ofDSSToxSubstance ?substance ;
+                ext:hasTreatmentProcess ?p_m_inner ;
+                ext:hasScale ?s_m_inner ;
+                ext:hasRemovalType ?rt_m_inner ;
+                ext:removalValue ?medianPercentRemoval .
+          ?p_m_inner rdfs:label "Granular Activated Carbon" .
+          ?s_m_inner rdfs:label "Full" .
+          ?rt_m_inner rdfs:label "Percent Removal" .
+
+          FILTER(?v_lt < ?medianPercentRemoval)
+        }
+        GROUP BY ?substance ?medianPercentRemoval
+      }
+
+      # Count values <= median
+      {
+        SELECT ?substance ?medianPercentRemoval (COUNT(?v_le) AS ?countLE)
+        WHERE {
+          ?tr_le a ext:TreatabilityStudyResult ;
+                 coso:ofDSSToxSubstance ?substance ;
+                 ext:hasTreatmentProcess ?p_le ;
+                 ext:hasScale ?s_le ;
+                 ext:hasRemovalType ?rt_le ;
+                 ext:removalValue ?v_le .
+          ?p_le rdfs:label "Granular Activated Carbon" .
+          ?s_le rdfs:label "Full" .
+          ?rt_le rdfs:label "Percent Removal" .
+
+          ?tr_m a ext:TreatabilityStudyResult ;
+                coso:ofDSSToxSubstance ?substance ;
+                ext:hasTreatmentProcess ?p_m_inner ;
+                ext:hasScale ?s_m_inner ;
+                ext:hasRemovalType ?rt_m_inner ;
+                ext:removalValue ?medianPercentRemoval .
+          ?p_m_inner rdfs:label "Granular Activated Carbon" .
+          ?s_m_inner rdfs:label "Full" .
+          ?rt_m_inner rdfs:label "Percent Removal" .
+
+          FILTER(?v_le <= ?medianPercentRemoval)
+        }
+        GROUP BY ?substance ?medianPercentRemoval
+      }
+
+      FILTER(?countLT < (?totalCount + 1) / 2 && ?countLE >= (?totalCount + 1) / 2)
+    }
+    ```
+
+    *Wait, one final check:* The question asks for the median. If there is no qualifying TDB row, the `?medianPercentRemoval` should be unbound. The current query uses an inner join on TDB results. To allow unbound medians, I should move the TDB part to an `OPTIONAL` block.
+
+    However, the `?totalCount` and the `?countLT`/`?countLE` logic rely on TDB results. If there are no TDB results, `?totalCount` will be unbound or the block will be empty.
+
+    Let's restructure to ensure all 5 substances are returned.
+
+    ```sparql
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+      # Top 5
+      {
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res ;
+               coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(*))
+        LIMIT 5
+      }
+      OPTIONAL {
+        # All this median logic goes inside OPTIONAL
+        # ...
+      }
+    }
+    ```
+
+    Actually, to make the median logic work inside an `OPTIONAL`, I need to be careful. A better way is to use a subquery for the median and join it.
+
+    ```sparql
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+      {
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res ;
+               coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(*))
+        LIMIT 5
+      }
+      OPTIONAL {
+        {
+          SELECT ?substance ?median
+          WHERE {
+            # Median logic here
+          }
+        }
+        BIND(?median AS ?medianPercentRemoval)
+      }
+    }
+    ```
+
+    Wait, the median logic itself is complex. Let's simplify the median part for the final query. I will use a subquery to get all removal values for the top 5 substances and then use the count logic.
+
+    Actually, given the complexity of a true median in SPARQL 1.1, let's double-check if there's a simpler way. The problem is that we need to do it for *each* substance.
+
+    Another way to calculate the median:
+    Sort all values and pick the one in the middle.
+    If I have a list of values, I can't easily index it.
+    The `countLT` and `countLE` approach is the most standard SPARQL 1.1 way.
+
+    Final check on prefixes and column names:
+    - `?substance`
+    - `?medianPercentRemoval`
+    - All prefixes declared.
+
+    One detail: "full-scale granular activated carbon".
+    - `?proc rdfs:label "Granular Activated Carbon"`
+    - `?scale rdfs:label "Full"`
+    - `?remType rdfs:label "Percent Removal"`
+
+    Let's refine the median subquery for the final output. I will put it in a separate `SELECT` and then join it.
+
+    ```sparql
+    PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+    PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+    PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+    PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+    SELECT ?substance ?medianPercentRemoval
+    WHERE {
+      {
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res ;
+               coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(*))
+        LIMIT 5
+      }
+      OPTIONAL {
+        {
+          SELECT ?substance ?median
+          WHERE {
+            {
+              SELECT ?substance (COUNT(?v) AS ?totalCount)
+              WHERE {
+                ?tr a ext:TreatabilityStudyResult ;
+                    coso:ofDSSToxSubstance ?substance ;
+                    ext:hasTreatmentProcess ?p ;
+                    ext:hasScale ?s ;
+                    ext:hasRemovalType ?rt ;
+                    ext:removalValue ?v .
+                ?p rdfs:label "Granular Activated Carbon" .
+                ?s rdfs:label "Full" .
+                ?rt rdfs:label "Percent Removal" .
+              }
+              GROUP BY ?substance
+            }
+            ?tr_m a ext:TreatabilityStudyResult ;
+                  coso:ofDSSToxSubstance ?substance ;
+                  ext:hasTreatmentProcess ?p_m ;
+                  ext:hasScale ?s_m ;
+                  ext:hasRemovalType ?rt_m ;
+                  ext:removalValue ?median .
+            ?p_m rdfs:label "Granular Activated Carbon" .
+            ?s_m rdfs:label "Full" .
+            ?rt_m rdfs:label "Percent Removal" .
+
+            {
+              SELECT ?substance ?median (COUNT(?v_lt) AS ?countLT)
+              WHERE {
+                ?tr_lt a ext:TreatabilityStudyResult ;
+                       coso:ofDSSToxSubstance ?substance ;
+                       ext:hasTreatmentProcess ?p_lt ;
+                       ext:hasScale ?s_lt ;
+                       ext:hasRemovalType ?rt_lt ;
+                       ext:removalValue ?v_lt .
+                ?p_lt rdfs:label "Granular Activated Carbon" .
+                ?s_lt rdfs:label "Full" .
+                ?rt_lt rdfs:label "Percent Removal" .
+                ?tr_med a ext:TreatabilityStudyResult ;
+                        coso:ofDSSToxSubstance ?substance ;
+                        ext:hasTreatmentProcess ?p_m_i ;
+                        ext:hasScale ?s_m_i ;
+                        ext:hasRemovalType ?rt_m_i ;
+                        ext:removalValue ?median .
+                ?p_m_i rdfs:label "Granular Activated Carbon" .
+                ?s_m_i rdfs:label "Full" .
+                ?rt_m_i rdfs:label "Percent Removal" .
+                FILTER(?v_lt < ?median)
+              }
+              GROUP BY ?substance ?median
+            }
+            {
+              SELECT ?substance ?median (COUNT(?v_le) AS ?countLE)
+              WHERE {
+                ?tr_le a ext:TreatabilityStudyResult ;
+                       coso:ofDSSToxSubstance ?substance ;
+                       ext:hasTreatmentProcess ?p_le ;
+                       ext:hasScale ?s_le ;
+                       ext:hasRemovalType ?rt_le ;
+                       ext:removalValue ?v_le .
+                ?p_le rdfs:label "Granular Activated Carbon" .
+                ?s_le rdfs:label "Full" .
+                ?rt_le rdfs:label "Percent Removal" .
+                ?tr_med a ext:TreatabilityStudyResult ;
+                        coso:ofDSSToxSubstance ?substance ;
+                        ext:hasTreatmentProcess ?p_m_i ;
+                        ext:hasScale ?s_m_i ;
+                        ext:hasRemovalType ?rt_m_i ;
+                        ext:removalValue ?median .
+                ?p_m_i rdfs:label "Granular Activated Carbon" .
+                ?s_m_i rdfs:label "Full" .
+                ?rt_m_i rdfs:label "Percent Removal" .
+                FILTER(?v_le <= ?median)
+              }
+              GROUP BY ?substance ?median
+            }
+            FILTER(?countLT < (?totalCount + 1) / 2 && ?countLE >= (?totalCount + 1) / 2)
+          }
+        }
+        BIND(?median AS ?medianPercentRemoval)
+      }
+    }
+    ```
+    The `?tr_med` inner join in the `countLT` and `countLE` subqueries is just to link `?median` back to a valid TDB removal value for that substance. This ensures that we are only checking existing values.

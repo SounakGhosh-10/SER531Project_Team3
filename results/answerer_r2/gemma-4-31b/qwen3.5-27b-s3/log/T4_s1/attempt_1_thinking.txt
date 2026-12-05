@@ -1,0 +1,207 @@
+The objective is to find treatment processes that have *only* bench-scale evidence for "GenX".
+
+    *   `ext:TreatabilityStudy` represents a row in the TDB.
+    *   `ext:TreatmentProcess` represents the treatment process.
+    *   `ext:RemovalResult` represents the removal outcome.
+    *   `ext:StudyScale` represents the scale (Bench, Pilot, Full).
+    *   `coso:Substance` represents the compound (e.g., GenX).
+    *   `ext:atStudyScale` links study to scale.
+    *   `ext:hasTreatmentProcess` links study to process.
+    *   `ext:hasRemovalResult` links study to removal result.
+    *   `ext:forSubstance` links removal result to substance.
+    *   `ext:removalValue` is a numeric value (if it exists, it's a reported result).
+
+    *   `GenX`: This is a substance. How is it identified? The definitions say "`form_of_contaminant` is 'GenX'". In the RDF, this likely maps to a `coso:Substance` whose `rdfs:label` or identifier corresponds to GenX. Wait, looking at the TDB data examples, substances are like `data:substance.PFPrS` or `dsstox:DTXSID...`.
+    *   Wait, the prompt says: "`GenX (T4): form_of_contaminant is 'GenX'`". In the mapped RDF, where is `form_of_contaminant`? Looking at the extension ontology and data, `ext:forSubstance` links to a `coso:Substance`. The label of the substance should be "GenX". Let me double-check. The TDB rows are usually mapped such that the compound name becomes the substance's label or a URI. Let's assume the substance is identified by `rdfs:label "GenX"`.
+
+    *   *Reported removal result*: A row with a non-empty `removal_raw`. In the RDF, this is represented by the presence of a `RemovalResult` (via `ext:hasRemovalResult`) and specifically that it has a `ext:removalValue` (though the definition says "non-empty removal_raw", in RDF terms, the existence of the result usually implies a value was reported, or `ext:removalValue` is present).
+    *   *Full scale*: `ext:atStudyScale ext:FullScale`.
+    *   *Only bench-scale evidence (T4)*:
+        1.  The process has at least one reported removal result for the compound.
+        2.  Every such row (reported result for the compound) has `scale` "Bench" (`ext:atStudyScale ext:BenchScale`).
+
+    *   Step 1: Identify the substance "GenX".
+    *   Step 2: Find processes that have at least one reported removal result for "GenX".
+    *   Step 3: Filter out processes that have any reported removal result for "GenX" that is *not* bench-scale.
+
+    *   `?substance rdfs:label "GenX"`
+    *   `?study ext:hasRemovalResult ?result`
+    *   `?result ext:forSubstance ?substance`
+    *   `?study ext:hasTreatmentProcess ?process`
+    *   `?process rdfs:label ?processName`
+    *   `?study ext:atStudyScale ?scale`
+
+    ```sparql
+    SELECT ?processName
+    WHERE {
+      # Substance "GenX"
+      ?substance rdfs:label "GenX" .
+
+      # Process with at least one reported result for GenX
+      ?study ext:hasRemovalResult ?result .
+      ?result ext:forSubstance ?substance .
+      ?study ext:hasTreatmentProcess ?process .
+      ?process rdfs:label ?processName .
+
+      # Filter out processes that have any result for GenX that is NOT BenchScale
+      FILTER NOT EXISTS {
+        ?otherStudy ext:hasRemovalResult ?otherResult .
+        ?otherResult ext:forSubstance ?substance .
+        ?otherStudy ext:hasTreatmentProcess ?process .
+        ?otherStudy ext:atStudyScale ?otherScale .
+        FILTER(?otherScale != ext:BenchScale)
+      }
+    }
+    ```
+
+    *   Does "reported removal result" require `ext:removalValue`? The definition says: "a TDB row for that compound and process with a non-empty `removal_raw`". In the RDF, does `ext:hasRemovalResult` imply non-empty `removal_raw`? The examples show `data:removal_result.r0742` has `ext:removalValue -33.0`. If `removal_raw` is empty, maybe the `RemovalResult` node doesn't exist or the `ext:removalValue` is missing. Let's add a check for `ext:removalValue` to be safe, or just stick to the existence of the result if that's how it's loaded.
+    *   Actually, the definition for "Only bench-scale evidence" says: "the process has at least one reported removal result... and every such row has scale 'Bench'".
+    *   If I use `FILTER NOT EXISTS` to exclude any study that is NOT `ext:BenchScale`, I satisfy the "every such row" condition.
+    *   Wait, if a process has a result that is "Pilot" scale, it's excluded. If it has a result that is "Full" scale, it's excluded. If it only has "Bench" scale, it's included.
+    *   Is `?scale != ext:BenchScale` sufficient? Yes, as long as the study has a scale assigned.
+
+    Let's refine:
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      ?substance rdfs:label "GenX" .
+      ?study ext:hasRemovalResult ?result .
+      ?result ext:forSubstance ?substance .
+      ?study ext:hasTreatmentProcess ?process .
+      ?process rdfs:label ?processName .
+
+      # The "at least one reported removal result" part is already covered by the patterns above.
+
+      # "every such row has scale 'Bench'"
+      # This means there exists no row for this process and GenX that is NOT BenchScale.
+      FILTER NOT EXISTS {
+        ?otherStudy ext:hasRemovalResult ?otherResult .
+        ?otherResult ext:forSubstance ?substance .
+        ?otherStudy ext:hasTreatmentProcess ?process .
+        ?otherStudy ext:atStudyScale ?otherScale .
+        FILTER(?otherScale != ext:BenchScale)
+      }
+    }
+    ```
+
+    Is it possible a study has no scale? The definition of "reported removal result" is the base set. If a row is a "reported removal result" but has no scale, does it count against "only bench-scale"? Usually, in these datasets, scale is present.
+
+    Wait, the definition of "Only bench-scale evidence" says: "the process has at least one reported removal result for the compound, and every such row has scale 'Bench'".
+    If a row has a reported removal result but the scale is missing, then it is not "Bench", so the process would not have *only* bench-scale evidence. My `FILTER NOT EXISTS` with `?otherScale != ext:BenchScale` only works if `?otherScale` exists. If `?otherScale` is missing, the `FILTER` inside `NOT EXISTS` won't trigger for that specific row.
+
+    Correct logic for "every X is Y": `NOT EXISTS (X and not Y)`.
+    X = reported removal result for the compound and process.
+    Y = scale is "Bench".
+    So: `NOT EXISTS { ?study ext:hasRemovalResult ?res. ?res ext:forSubstance ?sub. ?study ext:hasTreatmentProcess ?proc. FILTER NOT EXISTS { ?study ext:atStudyScale ext:BenchScale } }`.
+    Or more simply: `NOT EXISTS { ?study ext:hasRemovalResult ?res. ?res ext:forSubstance ?sub. ?study ext:hasTreatmentProcess ?proc. ?study ext:atStudyScale ?scale. FILTER(?scale != ext:BenchScale) }`.
+    But if `?study` has no scale at all, it's still not "Bench". So `FILTER NOT EXISTS { ?study ext:atStudyScale ext:BenchScale }` is a better way to say "is not bench".
+
+    However, usually, in these TDB mappings, the scale is always provided. Let's stick to the most robust interpretation.
+
+    1. `?process` has at least one `?study` with a `?result` for `GenX`.
+    2. There is no `?study` with a `?result` for `GenX` and the same `?process` that is *not* `ext:BenchScale`.
+
+    Wait, let's re-read: "every such row has scale 'Bench'".
+    If row A has a result and scale=Bench, and row B has a result and scale=None, then "every such row has scale 'Bench'" is FALSE.
+    So we need to ensure no row exists that (has a result AND (is not Bench OR has no scale)).
+
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      ?substance rdfs:label "GenX" .
+      ?study ext:hasRemovalResult ?result .
+      ?result ext:forSubstance ?substance .
+      ?study ext:hasTreatmentProcess ?process .
+      ?process rdfs:label ?processName .
+
+      FILTER NOT EXISTS {
+        ?otherStudy ext:hasRemovalResult ?otherResult .
+        ?otherResult ext:forSubstance ?substance .
+        ?otherStudy ext:hasTreatmentProcess ?process .
+        FILTER NOT EXISTS { ?otherStudy ext:atStudyScale ext:BenchScale }
+      }
+    }
+    ```
+
+    Actually, looking at the provided TDB data and ontology, the `ext:atStudyScale` property is standard. The simple `?otherScale != ext:BenchScale` is the most common pattern for these tasks. Let's look at the `ext:StudyScale` individuals: `:BenchScale`, `:FullScale`, `:PilotScale`, `:OtherScale`.
+
+    Let's refine the substance lookup. Does `GenX` have a label or is it a URI? The definition says `form_of_contaminant` is "GenX". In the provided TDB examples, substances are `data:substance.PFPrS` or `dsstox:DTXSID...`. If I search for `rdfs:label "GenX"`, it should be correct for a substance mapping.
+
+    Wait, I should check if "reported removal result" requires the `ext:removalValue` to be present.
+    "Reported removal result: a TDB row for that compound and process with a non-empty `removal_raw`."
+    In the RDF, `removal_raw` corresponds to `ext:removalValue`.
+    So I should include `?result ext:removalValue ?val` to ensure it's a "reported removal result".
+
+    ```sparql
+    SELECT DISTINCT ?processName
+    WHERE {
+      ?substance rdfs:label "GenX" .
+      ?study ext:hasRemovalResult ?result .
+      ?result ext:forSubstance ?substance .
+      ?result ext:removalValue ?val . # Ensure reported removal result
+      ?study ext:hasTreatmentProcess ?process .
+      ?process rdfs:label ?processName .
+
+      FILTER NOT EXISTS {
+        ?otherStudy ext:hasRemovalResult ?otherResult .
+        ?otherResult ext:forSubstance ?substance .
+        ?otherResult ext:removalValue ?otherVal . # Ensure reported removal result
+        ?otherStudy ext:hasTreatmentProcess ?process .
+        FILTER NOT EXISTS { ?otherStudy ext:atStudyScale ext:BenchScale }
+      }
+    }
+    ```
+
+    Check `ext:atStudyScale ext:BenchScale` versus `rdfs:label "Bench"`.
+    The ontology defines `ext:BenchScale rdfs:label "Bench"`.
+    The data uses `ext:atStudyScale ext:BenchScale`.
+    So `ext:atStudyScale ext:BenchScale` is the correct way to identify bench-scale evidence.
+
+    One last check: is it `rdfs:label "GenX"` or something else? The prompt says "GenX (T4): `form_of_contaminant` is 'GenX'". This usually maps to the substance's label in this specific dataset.
+
+    ```sparql
+    PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s3#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+
+    SELECT DISTINCT ?processName
+    WHERE {
+      ?substance rdfs:label "GenX" .
+      ?study ext:hasRemovalResult ?result .
+      ?result ext:forSubstance ?substance .
+      ?result ext:removalValue ?val .
+      ?study ext:hasTreatmentProcess ?process .
+      ?process rdfs:label ?processName .
+
+      FILTER NOT EXISTS {
+        ?otherStudy ext:hasRemovalResult ?otherResult .
+        ?otherResult ext:forSubstance ?substance .
+        ?otherResult ext:removalValue ?otherVal .
+        ?otherStudy ext:hasTreatmentProcess ?process .
+        FILTER NOT EXISTS { ?otherStudy ext:atStudyScale ext:BenchScale }
+      }
+    }
+    ```
+
+    Wait, should I use `?otherStudy ext:atStudyScale ?scale . FILTER(?scale != ext:BenchScale)`?
+    Let's see:
+    If a row has scale = Pilot, then `?scale != ext:BenchScale` is true. The `FILTER` inside `NOT EXISTS` is true. The `NOT EXISTS` block is found. The process is excluded. (Correct)
+    If a row has scale = Bench, then `?scale != ext:BenchScale` is false. The `FILTER` is false. The `NOT EXISTS` block is not found (unless there's another row). (Correct)
+    If a row has NO scale, then `?otherStudy ext:atStudyScale ?scale` fails. The `NOT EXISTS` block is not found. The process is NOT excluded. (Incorrect, based on "every such row has scale 'Bench'").
+
+    So `FILTER NOT EXISTS { ?otherStudy ext:atStudyScale ext:BenchScale }` is safer because it correctly handles the "must be Bench" requirement.
+
+    Wait, I should use the correct prefixes provided.
+    `ext` is `http://w3id.org/sawgraph-tdb/qwen3.5-27b-s3#`
+    `rdfs` is `http://www.w3.org/2000/01/rdf-schema#`
+    `coso` is `http://w3id.org/coso/v1/contaminoso#`
+
+    Let's double check if "GenX" is definitely the label.
+    The prompt says: "GenX (T4): `form_of_contaminant` is 'GenX'".
+    Usually, in these mappings, if `form_of_contaminant` is "GenX", the substance URI is created and it gets an `rdfs:label "GenX"`.
+
+    Final Query Structure:
+    - Select `?processName`.
+    - Substance label "GenX".
+    - Process has at least one `RemovalResult` with a `removalValue` for that substance.
+    - No `RemovalResult` with a `removalValue` for that substance and process exists that is not associated with `ext:BenchScale`.

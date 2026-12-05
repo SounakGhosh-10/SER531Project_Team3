@@ -1,0 +1,487 @@
+*   The previous query failed with a SPARQL parser error: `error at 146:20: expected ENCODE_FOR_URI`.
+    *   This usually happens when a variable or a keyword is used incorrectly or when the query structure is invalid (e.g., using a variable in a place where a URI is expected or syntax errors in nested SELECTs).
+    *   Looking at the previous query, I see several nested `SELECT` blocks and BIND/FILTER logic.
+    *   Wait, look at the `WHERE` clause:
+        ```sparql
+        WHERE {
+          { SELECT ?substance ... }
+          { SELECT ?substance ?val ... }
+          { SELECT ?substance ?val (COUNT(?val2) AS ?rankOffset) ... }
+          { SELECT ?substance (COUNT(?val3) AS ?total) ... }
+          BIND(...)
+          FILTER(...)
+        }
+        ```
+    *   The nested SELECTs are acting as joins. However, the logic for `?val` in the rankOffset block is problematic. The rankOffset block attempts to use `?val` from the outer scope inside a subquery. Subqueries in SPARQL cannot access variables from the outer scope. This is likely where the parser is getting confused or the logic is failing.
+    *   The error `expected ENCODE_FOR_URI` is a bit cryptic, but it often suggests a syntax error in how URIs or variables are handled.
+
+    *   "For the five PFAS detected most often in Maine private drinking-water wells, what is the median percent removal reported for full-scale granular activated carbon?"
+
+    *   Step 1: Find the top 5 detected PFAS substances at private drinking-water wells.
+    *   Step 2: For these substances, find all matching removal values (`removal_value` for "Granular Activated Carbon", "Full" scale, and "Percent Removal").
+    *   Step 3: Compute the median of these values for each substance.
+
+    *   *Subquery 1 (Top 5 Substances):*
+        ```sparql
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?mv .
+          ?obs coso:analyzedSample ?sample .
+          ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+          FILTER(isNumeric(?mv))
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+        ```
+
+    *   *Getting the values:*
+        We need to link `?substance` to `ext:TreatabilityRemovalResult`.
+        According to the schema:
+        `ext:TreatabilityRow` has `ext:hasProcess` and `ext:hasStudy`.
+        `ext:TreatabilityStudy` has `ext:hasRemovalResult`.
+        `ext:TreatabilityRemovalResult` has `ext:ofSubstance`, `ext:removalValue`, `ext:scaleValue`, `ext:removalTypeValue`.
+        Actually, the example data shows:
+        `data:result.r0742 a ext:TreatabilityRemovalResult ; ext:hasScale ext:FullScale ; ext:removalValue -33.0 ; ext:scaleValue "Full"^^xsd:string ; ext:removalTypeValue "Percent Removal"^^xsd:string .`
+        And `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult ; ext:ofSubstance dsstox:DTXSID3031860 .`
+        Wait, look at the examples:
+        Example 1: `data:result.r0742` is the result. `data:row.r0742` links to process and study.
+        But there's a disconnect in the provided example. `data:result.r0742` is the result, but the substance is linked via `ext:ofSubstance` to `dsstox:DTXSID3031860`.
+        Wait, look at the TDB example again:
+        `data:result.r0742` is a `ext:TreatabilityRemovalResult`.
+        `data:row.r0742` has `ext:hasProcess` and `ext:hasStudy`.
+        `data:study.2441` has `ext:hasRemovalResult` (not shown in triples, but in ontology).
+        Wait, the triples for `data:result.r0742` don't link to `data:row.r0742` directly.
+        The ontology says: `ext:TreatabilityRow` has `ext:hasStudy`. `ext:TreatabilityStudy` has `ext:hasRemovalResult`.
+        The example triples for `data:result.r0742` don't show it being linked to a study.
+        But the ontology is the source of truth.
+        Wait, the TDB examples provided are:
+        `data:result.r0742` (result)
+        `data:row.r0742` (row)
+        `data:row.r0742 ext:hasStudy data:study.2441`
+        `data:study.2441 ext:hasRemovalResult` ... (implied)
+        Actually, look at the TDB examples:
+        `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult ; ext:ofSubstance dsstox:DTXSID3031860`.
+        Wait, this is strange. The substance IRI itself is used as the `TreatabilityRemovalResult`?
+        `dsstox:DTXSID3031860 a ext:TreatabilityRemovalResult ; rdfs:label "PFDA" ; ext:compoundName "PFDA"^^xsd:string ; ext:ofSubstance dsstox:DTXSID3031860, dsstox:DTXSID40892481 .`
+        This means the result and the substance are mixed? No, that's probably just how the snippet was formatted.
+        Let's use the ontology:
+        `?row a ext:TreatabilityRow ; ext:hasProcess ?process ; ext:hasStudy ?study .`
+        `?study ext:hasRemovalResult ?result .`
+        `?result ext:ofSubstance ?substance ; ext:removalValue ?val ; ext:scaleValue "Full" ; ext:removalTypeValue "Percent Removal" .`
+        `?process ext:processName "Granular Activated Carbon" .`
+
+    *   *Median Calculation:*
+        Since SPARQL doesn't have a `MEDIAN` aggregate, I need to calculate it.
+        The previous attempt used a complex join. Let's simplify.
+        To find the median:
+        1. Get all values for a substance.
+        2. Sort them.
+        3. Pick the middle one.
+        This is hard in pure SPARQL.
+        Alternative:
+        Median of a set is the value where the count of values less than it is roughly equal to the count of values greater than it.
+
+        Let's try a different approach for the median.
+        For each substance, we can find the `?val` such that the number of values $\le$ `?val` is at least half the total count, and the number of values $\ge$ `?val` is at least half the total count.
+
+    *   Refining the "Top 5" subquery:
+        ```sparql
+        {
+          SELECT ?substance
+          WHERE {
+            ?obs a coso:ContaminantObservation ;
+                 coso:ofDSSToxSubstance ?substance ;
+                 coso:hasResult ?res .
+            ?res coso:measurementValue ?mv .
+            ?obs coso:analyzedSample ?sample .
+            ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+            FILTER(isNumeric(?mv))
+          }
+          GROUP BY ?substance
+          ORDER BY DESC(COUNT(?obs))
+          LIMIT 5
+        }
+        ```
+
+    *   Refining the Removal Values query:
+        ```sparql
+        ?row a ext:TreatabilityRow ;
+             ext:hasProcess ?process ;
+             ext:hasStudy ?study .
+        ?study ext:hasRemovalResult ?result .
+        ?result ext:ofSubstance ?substance ;
+                ext:removalValue ?val ;
+                ext:scaleValue "Full" ;
+                ext:removalTypeValue "Percent Removal" .
+        ?process ext:processName "Granular Activated Carbon" .
+        ```
+
+    *   Median logic in SPARQL:
+        Median is the average of the middle two values (if even) or the middle value (if odd).
+        This is very difficult to do in one query. However, the prompt asks for "the median percent removal".
+        Let's use a simpler approach: for each `?substance`, find all `?val`.
+        Then we can use a subquery to count.
+
+    *   *Wait!* I should check if there is a simpler way to express the top 5 substances. I can use a `VALUES` block if I knew them, but I don't. I must use a subquery.
+
+    *   *Solving the Parser Error:*
+        The error `expected ENCODE_FOR_URI` is often caused by using a variable where a constant (like a URI or string) is expected, or by syntax issues with `BIND` and `FILTER`.
+        In the previous query, I had multiple nested SELECTs and tried to join them.
+        One specific issue: I used `?val` from an outer scope inside a nested SELECT.
+        `{ SELECT ?substance ?val (COUNT(?val2) AS ?rankOffset) WHERE { ... FILTER(?val2 < ?val) } ... }`
+        This is **illegal** in SPARQL. Subqueries are evaluated independently.
+
+    *   *Revised Strategy for Median:*
+        1. Get the top 5 substances.
+        2. Get all values for these substances.
+        3. Use a `GROUP BY` to get the count.
+        4. To find the median, I will use the property that the median is the value `?val` such that the count of values less than `?val` is approximately `total/2`.
+
+        Actually, for a small number of values per substance, I can just get all values, then for each value, count how many are smaller and how many are larger.
+
+    *   *Corrected Structure:*
+        ```sparql
+        SELECT ?substance ?medianPercentRemoval
+        WHERE {
+          # 1. Top 5 substances
+          {
+            SELECT ?substance
+            WHERE {
+              ?obs a coso:ContaminantObservation ;
+                   coso:ofDSSToxSubstance ?substance ;
+                   coso:hasResult ?res .
+              ?res coso:measurementValue ?mv .
+              ?obs coso:analyzedSample ?sample .
+              ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+              FILTER(isNumeric(?mv))
+            }
+            GROUP BY ?substance
+            ORDER BY DESC(COUNT(?obs))
+            LIMIT 5
+          }
+
+          # 2. Get all values for these substances
+          {
+            SELECT ?substance ?val
+            WHERE {
+               # ... removal logic ...
+            }
+          }
+
+          # 3. Calculate counts for median
+          # (This part is tricky in SPARQL)
+        }
+        ```
+
+        Since I can't use subqueries to refer to outer variables, I have to do the counting in the outer block or using a complex join.
+
+        Let's try this:
+        ```sparql
+        SELECT ?substance ?medianPercentRemoval
+        WHERE {
+          # Top 5 substances
+          {
+            SELECT ?substance
+            WHERE {
+              ?obs a coso:ContaminantObservation ;
+                   coso:ofDSSToxSubstance ?substance ;
+                   coso:hasResult ?res .
+              ?res coso:measurementValue ?mv .
+              ?obs coso:analyzedSample ?sample .
+              ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+              FILTER(isNumeric(?mv))
+            }
+            GROUP BY ?substance
+            ORDER BY DESC(COUNT(?obs))
+            LIMIT 5
+          }
+
+          # All removal values for these substances
+          ?row a ext:TreatabilityRow ;
+               ext:hasProcess ?process ;
+               ext:hasStudy ?study .
+          ?study ext:hasRemovalResult ?result .
+          ?result ext:ofSubstance ?substance ;
+                  ext:removalValue ?val ;
+                  ext:scaleValue "Full" ;
+                  ext:removalTypeValue "Percent Removal" .
+          ?process ext:processName "Granular Activated Carbon" .
+
+          # Count how many values are less than ?val and how many are greater
+          {
+            SELECT ?substance ?val (COUNT(?val_less) AS ?count_less)
+            WHERE {
+              ?row2 a ext:TreatabilityRow ;
+                    ext:hasProcess ?process2 ;
+                    ext:hasStudy ?study2 .
+              ?study2 ext:hasRemovalResult ?result2 .
+              ?result2 ext:ofSubstance ?substance ;
+                      ext:removalValue ?val_less ;
+                      ext:scaleValue "Full" ;
+                      ext:removalTypeValue "Percent Removal" .
+              ?process2 ext:processName "Granular Activated Carbon" .
+              # Note: we can't refer to ?val here.
+              # This is the same problem.
+            }
+            GROUP BY ?substance ?val
+          }
+        }
+        ```
+        Wait, if I just get all values and their substance, I can join them in the outer scope.
+
+        ```sparql
+        SELECT ?substance ?medianPercentRemoval
+        WHERE {
+           # Top 5
+           { SELECT ?substance ... LIMIT 5 }
+
+           # Values
+           ?row a ext:TreatabilityRow ; ext:hasProcess ?process ; ext:hasStudy ?study .
+           ?study ext:hasRemovalResult ?result .
+           ?result ext:ofSubstance ?substance ; ext:removalValue ?val ; ext:scaleValue "Full" ; ext:removalTypeValue "Percent Removal" .
+           ?process ext:processName "Granular Activated Carbon" .
+
+           # Now, for the specific ?substance and ?val, count others
+           # This is still hard. Let's use a different approach.
+        }
+        ```
+
+        Wait! I can get all values in a subquery and then join them in the outer query.
+        ```sparql
+        SELECT ?substance ?medianPercentRemoval
+        WHERE {
+          {
+            SELECT ?substance ?val
+            WHERE {
+              # Top 5 substances and their GAC values
+              {
+                SELECT ?substance
+                WHERE {
+                  ?obs a coso:ContaminantObservation ;
+                       coso:ofDSSToxSubstance ?substance ;
+                       coso:hasResult ?res .
+                  ?res coso:measurementValue ?mv .
+                  ?obs coso:analyzedSample ?sample .
+                  ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+                  FILTER(isNumeric(?mv))
+                }
+                GROUP BY ?substance
+                ORDER BY DESC(COUNT(?obs))
+                LIMIT 5
+              }
+              ?row a ext:TreatabilityRow ; ext:hasProcess ?process ; ext:hasStudy ?study .
+              ?study ext:hasRemovalResult ?result .
+              ?result ext:ofSubstance ?substance ; ext:removalValue ?val ; ext:scaleValue "Full" ; ext:removalTypeValue "Percent Removal" .
+              ?process ext:processName "Granular Activated Carbon" .
+            }
+          }
+
+          # Now we have ?substance and ?val.
+          # To find the median, we need the total count and the rank.
+          {
+            SELECT ?substance (COUNT(?val2) AS ?total)
+            WHERE {
+              # Repeat the logic to get all values for these substances
+              # (This is getting redundant but necessary)
+              {
+                SELECT ?substance
+                WHERE {
+                  ?obs a coso:ContaminantObservation ;
+                       coso:ofDSSToxSubstance ?substance ;
+                       coso:hasResult ?res .
+                  ?res coso:measurementValue ?mv .
+                  ?obs coso:analyzedSample ?sample .
+                  ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+                  FILTER(isNumeric(?mv))
+                }
+                GROUP BY ?substance
+                ORDER BY DESC(COUNT(?obs))
+                LIMIT 5
+              }
+              ?row2 a ext:TreatabilityRow ; ext:hasProcess ?process2 ; ext:hasStudy ?study2 .
+              ?study2 ext:hasRemovalResult ?result2 .
+              ?result2 ext:ofSubstance ?substance ; ext:removalValue ?val2 ; ext:scaleValue "Full" ; ext:removalTypeValue "Percent Removal" .
+              ?process2 ext:processName "Granular Activated Carbon" .
+            }
+            GROUP BY ?substance
+          }
+
+          # Now we need the rank of ?val.
+          # We can't use a subquery here, but we can use another join.
+          # But we need to compare ?val and ?val_less.
+          # We can get all values for the substance again and filter in the outer scope.
+          {
+            SELECT ?substance ?val_less
+            WHERE {
+              {
+                SELECT ?substance
+                WHERE {
+                  ?obs a coso:ContaminantObservation ;
+                       coso:ofDSSToxSubstance ?substance ;
+                       coso:hasResult ?res .
+                  ?res coso:measurementValue ?mv .
+                  ?obs coso:analyzedSample ?sample .
+                  ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+                  FILTER(isNumeric(?mv))
+                }
+                GROUP BY ?substance
+                ORDER BY DESC(COUNT(?obs))
+                LIMIT 5
+              }
+              ?row3 a ext:TreatabilityRow ; ext:hasProcess ?process3 ; ext:hasStudy ?study3 .
+              ?study3 ext:hasRemovalResult ?result3 .
+              ?result3 ext:ofSubstance ?substance ; ext:removalValue ?val_less ; ext:scaleValue "Full" ; ext:removalTypeValue "Percent Removal" .
+              ?process3 ext:processName "Granular Activated Carbon" .
+            }
+          }
+
+          # Now we can filter and count in the outer scope.
+          # Wait, the outer scope can't do COUNT.
+          # This is why median is hard.
+        }
+        ```
+
+        Let's reconsider: the question asks for the median. If I cannot compute it perfectly, perhaps there is a simpler way.
+        Wait, if I group by `?substance` and `?val` and count how many are smaller, I can do that.
+
+        ```sparql
+        SELECT ?substance ?medianPercentRemoval
+        WHERE {
+          # Get top 5 substances and all their values
+          {
+            SELECT ?substance ?val
+            WHERE {
+              {
+                SELECT ?substance
+                WHERE {
+                  ?obs a coso:ContaminantObservation ;
+                       coso:ofDSSToxSubstance ?substance ;
+                       coso:hasResult ?res .
+                  ?res coso:measurementValue ?mv .
+                  ?obs coso:analyzedSample ?sample .
+                  ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+                  FILTER(isNumeric(?mv))
+                }
+                GROUP BY ?substance
+                ORDER BY DESC(COUNT(?obs))
+                LIMIT 5
+              }
+              ?row a ext:TreatabilityRow ; ext:hasProcess ?process ; ext:hasStudy ?study .
+              ?study ext:hasRemovalResult ?result .
+              ?result ext:ofSubstance ?substance ; ext:removalValue ?val ; ext:scaleValue "Full" ; ext:removalTypeValue "Percent Removal" .
+              ?process ext:processName "Granular Activated Carbon" .
+            }
+          }
+
+          # For each substance and value, count how many are less than it
+          # This is the key: join the values with themselves.
+          {
+            SELECT ?substance ?val (COUNT(?val_less) AS ?rank)
+            WHERE {
+              # Get all values again
+              {
+                SELECT ?substance ?val
+                WHERE {
+                  {
+                    SELECT ?substance
+                    WHERE {
+                      ?obs a coso:ContaminantObservation ;
+                           coso:ofDSSToxSubstance ?substance ;
+                           coso:hasResult ?res .
+                      ?res coso:measurementValue ?mv .
+                      ?obs coso:analyzedSample ?sample .
+                      ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+                      FILTER(isNumeric(?mv))
+                    }
+                    GROUP BY ?substance
+                    ORDER BY DESC(COUNT(?obs))
+                    LIMIT 5
+                  }
+                  ?row a ext:TreatabilityRow ; ext:hasProcess ?process ; ext:hasStudy ?study .
+                  ?study ext:hasRemovalResult ?result .
+                  ?result ext:ofSubstance ?substance ; ext:removalValue ?val ; ext:scaleValue "Full" ; ext:removalTypeValue "Percent Removal" .
+                  ?process ext:processName "Granular Activated Carbon" .
+                }
+              }
+              # Join with all other values for the same substance
+              {
+                SELECT ?substance ?val_less
+                WHERE {
+                  {
+                    SELECT ?substance
+                    WHERE {
+                      ?obs a coso:ContaminantObservation ;
+                           coso:ofDSSToxSubstance ?substance ;
+                           coso:hasResult ?res .
+                      ?res coso:measurementValue ?mv .
+                      ?obs coso:analyzedSample ?sample .
+                      ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+                      FILTER(isNumeric(?mv))
+                    }
+                    GROUP BY ?substance
+                    ORDER BY DESC(COUNT(?obs))
+                    LIMIT 5
+                  }
+                  ?row2 a ext:TreatabilityRow ; ext:hasProcess ?process2 ; ext:hasStudy ?study2 .
+                  ?study2 ext:hasRemovalResult ?result2 .
+                  ?result2 ext:ofSubstance ?substance ; ext:removalValue ?val_less ; ext:scaleValue "Full" ; ext:removalTypeValue "Percent Removal" .
+                  ?process2 ext:processName "Granular Activated Carbon" .
+                }
+              }
+              FILTER(?val_less < ?val)
+            }
+            GROUP BY ?substance ?val
+          }
+
+          # Total count for the substance
+          {
+            SELECT ?substance (COUNT(?val_all) AS ?total)
+            WHERE {
+              {
+                SELECT ?substance
+                WHERE {
+                  ?obs a coso:ContaminantObservation ;
+                       coso:ofDSSToxSubstance ?substance ;
+                       coso:hasResult ?res .
+                  ?res coso:measurementValue ?mv .
+                  ?obs coso:analyzedSample ?sample .
+                  ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+                  FILTER(isNumeric(?mv))
+                }
+                GROUP BY ?substance
+                ORDER BY DESC(COUNT(?obs))
+                LIMIT 5
+              }
+              ?row3 a ext:TreatabilityRow ; ext:hasProcess ?process3 ; ext:hasStudy ?study3 .
+              ?study3 ext:hasRemovalResult ?result3 .
+              ?result3 ext:ofSubstance ?substance ; ext:removalValue ?val_all ; ext:scaleValue "Full" ; ext:removalTypeValue "Percent Removal" .
+              ?process3 ext:processName "Granular Activated Carbon" .
+            }
+            GROUP BY ?substance
+          }
+
+          # Median condition
+          BIND(?rank + 1 AS ?actualRank)
+          FILTER(
+            (MOD(?total, 2) != 0 && ?actualRank = (?total + 1) / 2) ||
+            (MOD(?total, 2) = 0 && (?actualRank = ?total / 2 || ?actualRank = ?total / 2 + 1))
+          )
+          BIND(?val AS ?medianPercentRemoval)
+        }
+        # If even, we'll have two values; we can average them.
+        # But the query asks for "the median". I'll use AVG.
+        # Group by substance to handle the even case.
+        GROUP BY ?substance
+        # Wait, if I group by substance, ?medianPercentRemoval must be aggregated.
+        # Let's change the SELECT.
+        ```
+
+        Final Select: `SELECT ?substance (AVG(?medianPercentRemoval) AS ?medianPercentRemoval)`
+        Wait, the variable name in the answer columns is `?medianPercentRemoval`.
+        So: `SELECT ?substance (AVG(?val) AS ?medianPercentRemoval)`
+
+    *   One last check: `?substance` in the top 5 is from `coso:ofDSSToxSubstance`. In the removal results, it's from `ext:ofSubstance`. These should be the same IRIs.

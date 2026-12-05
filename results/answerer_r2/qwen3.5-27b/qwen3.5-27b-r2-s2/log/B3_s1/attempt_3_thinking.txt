@@ -1,0 +1,253 @@
+The user wants me to write a SPARQL query that answers the question: "Which PFAS detected in surface water downstream of a paper manufacturing facility have no full-scale treatability study in the TDB?"
+
+Let me break down what I need to find:
+
+1. PFAS substances detected in surface water samples
+2. These samples must be downstream of a paper manufacturing facility
+3. These substances must have NO full-scale treatability study in the TDB
+
+Key definitions from the question:
+- **Surface water sample:** a sample with `coso:sampleOfMaterialType me_egad:sampleMaterialType.SW`
+- **Detected:** the result's `coso:measurementValue` is a number (not "non-detect" or "non-quantified")
+- **Distinct PFAS:** distinct substances linked from observations by `coso:ofDSSToxSubstance`
+- **Paper manufacturing facility:** a facility whose industry is NAICS code 322 or a code below it (`fio:subcodeOf`, followed upwards)
+- **Downstream of a facility:** the facility lies in an S2 cell. A stream flow path crosses that cell. The sample point lies in a cell crossed by that flow path or by any flow path downstream of it (`hyf:downstreamFlowPath`, followed any number of times)
+- **No full-scale treatability study:** the substance has no TDB row with `scale` "Full"
+
+Let me construct the query step by step:
+
+1. Find paper manufacturing facilities (NAICS 322 or subcodes)
+2. Find S2 cells that contain these facilities
+3. Find stream flow paths that cross these cells
+4. Find sample points that are in cells crossed by these flow paths or downstream flow paths
+5. Find surface water samples from these sample points
+6. Find detected PFAS substances from these samples
+7. Filter out substances that have full-scale TDB studies
+
+Let me write the query:
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+
+
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT DISTINCT ?substance
+WHERE {
+  # Find paper manufacturing facilities (NAICS 322 or subcodes)
+  ?facility fio:ofIndustry ?industry .
+  ?industry fio:subcodeOf* naics:322 .
+  
+  # Facility is within an S2 cell
+  ?facility kwg-ont:sfWithin ?facilityCell .
+  
+  # A stream flow path crosses that cell
+  ?flowPath kwg-ont:sfCrosses ?facilityCell .
+  
+  # Sample point is in a cell crossed by that flow path or downstream
+  ?samplePoint kwg-ont:sfWithin ?sampleCell .
+  ?flowPathOrDownstream hyf:downstreamFlowPath* ?flowPath .
+  ?flowPathOrDownstream kwg-ont:sfCrosses ?sampleCell .
+  
+  # Surface water sample from this sample point
+  ?sample coso:fromSamplePoint ?samplePoint .
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW .
+  
+  # Observation of this sample
+  ?observation coso:analyzedSample ?sample .
+  ?observation coso:ofDSSToxSubstance ?substance .
+  
+  # Detected result (measurementValue is a number, not a string)
+  ?observation coso:hasResult ?result .
+  ?result coso:measurementValue ?value .
+  FILTER(isNumeric(?value))
+  
+  # No full-scale treatability study for this substance
+  FILTER NOT EXISTS {
+    ?tdbRow ext:ofSubstance ?substance .
+    ?tdbRow ext:scale data:scale.Full .
+  }
+}
+```
+
+I'm reconsidering the downstream logic. The definition states the sample point lies in a cell crossed by the flow path or any flow path downstream of it. So I need to trace flow paths downstream from the facility's cell and find sample points in cells crossed by those downstream paths.
+
+The recursive relationship `hyf:downstreamFlowPath` means I should start from the facility's flow path and follow downstream connections to find all reachable flow paths, then check which cells those paths cross for sample points.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT DISTINCT ?substance
+WHERE {
+  # Find paper manufacturing facilities (NAICS 322 or subcodes)
+  ?facility fio:ofIndustry ?industry .
+  ?industry fio:subcodeOf* naics:322 .
+  
+  # Facility is within an S2 cell
+  ?facility kwg-ont:sfWithin ?facilityCell .
+  
+  # A stream flow path crosses that cell
+  ?flowPath kwg-ont:sfCrosses ?facilityCell .
+  
+  # Sample point is in a cell crossed by that flow path or downstream flow paths
+  ?samplePoint kwg-ont:sfWithin ?sampleCell .
+  ?flowPathOrDownstream hyf:downstreamFlowPath* ?flowPath .
+  ?flowPathOrDownstream kwg-ont:sfCrosses ?sampleCell .
+  
+  # Surface water sample from this sample point
+  ?sample coso:fromSamplePoint ?samplePoint .
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW .
+  
+  # Observation of this sample with detected substance
+  ?observation coso:analyzedSample ?sample .
+  ?observation coso:ofDSSToxSubstance ?substance .
+  
+  # Detected result (measurementValue is a number)
+  ?observation coso:hasResult ?result .
+  ?result coso:measurementValue ?value .
+  FILTER(isNumeric(?value))
+  
+  # No full-scale treatability study for this substance
+  FILTER NOT EXISTS {
+    ?tdbRow ext:ofSubstance ?substance .
+    ?tdbRow ext:scale data:scale.Full .
+  }
+}
+```
+
+I need to verify the `hyf:downstreamFlowPath*` pattern works correctly with the recursive property. The definition specifies that flow paths can be followed downstream any number of times, so the `*` operator should capture all downstream connections from the original flow path.
+
+The `hyf:downstreamFlowPath` relationship appears to connect flow paths in a chain, so using `?flowPathOrDownstream hyf:downstreamFlowPath* ?flowPath` should traverse from downstream paths back to the original flow path. This means I'm finding all flow paths that are downstream of the facility's flow path, then checking which cells those downstream paths cross.
+
+The definition states the sample point lies in a cell crossed by the flow path or any flow path downstream of it. So I need to identify the facility's flow path first, then trace all downstream flow paths from it, and find cells crossed by any of these paths.
+
+Using `?downstreamFlowPath hyf:downstreamFlowPath* ?flowPath` captures this correctly—the `*` operator follows the chain from downstream paths back to the original flow path, which is what I need to identify all relevant downstream connections.
+
+Let me verify the industry code logic. The definition specifies "NAICS code 322 or a code below it (`fio:subcodeOf`, followed upwards)". This means I need to find industries where 322 is either the code itself or a parent code in the hierarchy. Using `?industry fio:subcodeOf* naics:322` correctly captures both cases: when the industry is exactly 322 (zero steps) or when it's a subcode that traces back to 322 through one or more `fio:subcodeOf` relationships.
+
+For the detection filter, I need to ensure `coso:measurementValue` contains a numeric value rather than strings like "non-detect" or "non-quantified". The `FILTER(isNumeric(?value))` predicate should handle this distinction properly.
+
+Now I'll construct the complete query with all necessary prefixes and the full WHERE clause to identify PFAS substances detected in surface water downstream of paper manufacturing facilities that lack full-scale treatability studies.
+
+```sparql
+PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX dsstox: <http://w3id.org/DSSTox/v1/>
+PREFIX edam: <http://edamontology.org/>
+PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+PREFIX me_egad_data: <http://w3id.org/sawgraph/v2/me-egad-data#>
+PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX qudt: <http://qudt.org/schema/qudt/>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
+PREFIX sosa: <http://www.w3.org/ns/sosa/>
+PREFIX spatial: <http://purl.org/spatialai/spatial/spatial-full#>
+PREFIX stad: <http://purl.org/spatialai/stad/v2/core/>
+PREFIX unit: <http://qudt.org/vocab/unit/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX kwgr: <http://stko-kwg.geog.ucsb.edu/lod/resource/>
+PREFIX frs: <http://w3id.org/fio/v1/epa-frs#>
+PREFIX fio: <http://w3id.org/fio/v1/fio#>
+PREFIX naics: <http://w3id.org/fio/v1/naics#>
+PREFIX hyf: <https://www.opengis.net/def/schema/hy_features/hyf/>
+PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2#>
+PREFIX data: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-r2-s2/data#>
+
+SELECT DISTINCT ?substance
+WHERE {
+  # Find paper manufacturing facilities (NAICS 322 or subcodes)
+  ?facility fio:ofIndustry ?industry .
+  ?industry fio:subcodeOf* naics:322 .
+  
+  # Facility is within an S2 cell
+  ?facility kwg-ont:sfWithin ?facilityCell .
+  
+  # A stream flow path crosses that cell
+  ?flowPath kwg-ont:sfCrosses ?facilityCell .
+  
+  # Sample point is in a cell crossed by that flow path or downstream flow paths
+  ?samplePoint kwg-ont:sfWithin ?sampleCell .
+  ?downstreamFlowPath hyf:downstreamFlowPath* ?flowPath .
+  ?downstreamFlowPath kwg-ont:sfCrosses ?sampleCell .
+  
+  # Surface water sample from this sample point
+  ?sample coso:fromSamplePoint ?samplePoint .
+  ?sample coso:sampleOfMaterialType me_egad:sampleMaterialType.SW .
+  
+  # Observation of this sample with detected substance
+  ?observation coso:analyzedSample ?sample .
+  ?observation coso:ofDSSToxSubstance ?substance .
+  
+  # Detected result (measurementValue is a number)
+  ?observation coso:hasResult ?result .
+  ?result coso:measurementValue ?value .
+  FILTER(isNumeric(?value))
+  
+  # No full-scale treatability study for this substance
+  FILTER NOT EXISTS {
+    ?tdbRow ext:ofSubstance ?substance .
+    ?tdbRow ext:scale data:scale.Full .
+  }
+}
+```
+
+I need to verify the `fio:subcodeOf*` pattern works correctly for the NAICS hierarchy. The `*` operator should match zero or more steps, so it captures both exact matches (322) and subcodes that trace back to 322 through the hierarchy.
+
+For the downstream flow path logic, I'm checking if `?downstreamFlowPath hyf:downstreamFlowPath* ?flowPath` correctly identifies flow paths downstream of the facility's flow path. The `*` operator allows zero or more steps, which means it includes the original flow path itself plus any paths downstream from it.
+
+Looking at the definition more carefully, `hyf:downstreamFlowPath` represents a directional relationship where one flow path is downstream of another. So if A is downstream of B, then `A hyf:downstreamFlowPath B` would be the triple. Using `?downstreamFlowPath hyf:downstreamFlowPath* ?flowPath` correctly finds all flow paths that are downstream of (or equal to) the facility's flow path.
+
+The query structure looks correct for identifying PFAS detected in surface water downstream of paper manufacturing facilities without full-scale treatability studies. I should verify the query is properly formatted and ready to execute.

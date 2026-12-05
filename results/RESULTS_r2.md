@@ -71,7 +71,7 @@ Label and join columns are as in round 1:
 | TDB nodes with label | Share of the nodes in `row_nodes.json` that have an `rdfs:label` or `skos:prefLabel` anywhere in the combined graph |
 | Join | Share of TDB rows whose compound has crosswalk IRIs and whose row nodes include one of those IRIs, linked by a triple to another node of the row |
 
-_Generated 2026-12-05 07:11 MST by `slm/make_results_r2.py`. Round 2 builds evaluated: 12 of 12. Round 1 builds evaluated on twelve questions: 12 of 12. Human build (`human-build-v2`) evaluated: yes._
+_Generated 2026-12-05 08:14 MST by `slm/make_results_r2.py`. Round 2 builds evaluated: 12 of 12. Round 1 builds evaluated on twelve questions: 12 of 12. Human build (`human-build-v2`) evaluated: yes._
 
 ## Reference build (ground truth)
 
@@ -93,6 +93,7 @@ The human build (`human-build-v2`) is the ground truth of round 2. It is not ran
 | Join to SAWGraph substances | 3,558 of 3,558 rows whose compound has crosswalk IRIs are linked to them (1) |
 | Searches in which every answer is reached | 13 of the 13 searches that have answers (all edges); 13 of the 13 searches that have answers (supplementary search). B3 is searched three ways (6 hops, 12 hops, from the substance). No answers to reach: B5 |
 | Gold queries against the evaluator's expected answers | 12 of 12 agree (`results/gold_r2/README.md`; S3 and B5 through the files in `results/gold_r2/proposed/`) |
+| Positive control of the query rewriting (human build to human build) | 9 of 9 gold answers reproduced exactly (`results/vs_human_r2/human.json`) |
 
 ### Its metrics, with the same columns as the tables below
 

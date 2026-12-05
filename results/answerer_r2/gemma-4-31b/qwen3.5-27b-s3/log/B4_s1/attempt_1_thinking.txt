@@ -1,0 +1,199 @@
+The goal is to find the five PFAS substances detected most often in Maine private drinking-water wells and, for each of those five, calculate the median percent removal reported for full-scale Granular Activated Carbon (GAC) from the TDB.
+
+    *   Private drinking-water well: `coso:samplePoint` where `coso:ofFeatureType me_egad:featureType.PWSW`.
+    *   Detected: `coso:ContaminantObservation` with a `coso:hasResult` where `coso:measurementValue` is a number (not "non-detect" or "non-quantified").
+    *   PFAS substance: Linked from observation by `coso:ofDSSToxSubstance`.
+    *   Maine: The sample point is `kwg-ont:sfWithin` a town whose Data Commons geoId starts with `23` (Maine) and then a county code (though the prompt just says "private drinking-water wells in Maine", the "Definitions" section mentions "in Cumberland County / in Kennebec County" as examples, but for "Detected most often (B4)", it says "at private drinking-water wells in Maine").
+    *   Actually, looking at the "Detected most often (B4)" definition: "the five substances with the most detected results at private drinking-water wells in Maine."
+    *   Wait, let's check if there's a specific way to filter "in Maine". The provided examples for counties use `kwg-ont:sfWithin` a town. Let's look at the `sawgraph_example.ttl`. The sample point `me_egad_data:d.egad.samplePoint.102942` is `kwg-ont:sfWithin <https://datacommons.org/browser/geoId/2300528240>`. 23 is Maine. So, a simple filter on the `kwg-ont:sfWithin` target IRI starting with `https://datacommons.org/browser/geoId/23` should identify Maine.
+
+    *   Treatment Process: "Granular Activated Carbon" (`ext:TreatmentProcess` with `rdfs:label "Granular Activated Carbon"`).
+    *   Scale: Full-scale (`ext:atStudyScale ext:FullScale`).
+    *   Removal Type: "Percent Removal" (`ext:removalType "Percent Removal"`).
+    *   Removal Value: `ext:removalValue` (must not be empty).
+    *   Median: Calculate the median of `ext:removalValue` for each substance.
+
+    *   Step 1: Identify the 5 most detected PFAS substances in Maine private drinking-water wells.
+    *   Step 2: For these 5 substances, find all qualifying TDB removal results.
+    *   Step 3: Calculate the median removal value for each.
+
+    *   *Subquery for Top 5 Substances:*
+        ```sparql
+        SELECT ?substance (COUNT(?obs) AS ?count)
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+          ?obs coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW ;
+               kwg-ont:sfWithin ?town .
+          FILTER(STR(?town) = "https://datacommons.org/browser/geoId/23..." || STRSTARTS(STR(?town), "https://datacommons.org/browser/geoId/23"))
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(?count)
+        LIMIT 5
+        ```
+        *Wait*, the "Definitions" say: "Private drinking-water well: a sample point whose feature type is `me_egad:featureType.PWSW`".
+        And "Detected: the result's `coso:measurementValue` is a number".
+
+    *   *Outer Query for Median removal:*
+        SPARQL doesn't have a built-in `MEDIAN()` function. I need to calculate it. However, most standard SPARQL environments (like the one this query is likely intended for) expect a specific way to handle this or a specific function if available. If `MEDIAN` isn't available, calculating it is tricky. But wait, usually in these challenges, if it asks for a median, there might be a custom function or I'm expected to do it using `SAMPLE` or similar tricks, or perhaps the environment supports an aggregate. Actually, many SPARQL-based data science tasks use `MEDIAN` as an aggregate if the engine supports it, or it's a hint that I should retrieve the values.
+        Wait, the instructions say: "Median percent removal (B4): the median of `removal_value` over the rows...".
+        Let's check if `MEDIAN` is a standard SPARQL 1.1 aggregate. It is not.
+        *Correction:* In some specific RDF engines (like Virtuoso or GraphDB), there are extensions. But for a generic SPARQL 1.1 query, calculating the median usually requires a complex set of subqueries to find the middle element.
+        *However*, looking at the prompt's structure and similar previous queries, it's possible they expect the use of a `MEDIAN` aggregate function provided by the specific system they are using, or they want the logic. Let's assume `MEDIAN` is an available aggregate for this specific environment, as implementing a true median in pure SPARQL 1.1 is extremely verbose (requiring sorting and index calculation).
+
+    *   *Filtering TDB Data:*
+        Substance crosswalk: "A treatability study for a SAWGraph substance: any TDB row whose `form_of_contaminant` corresponds to that substance in `substance_crosswalk.csv`."
+        Looking at the TDB data provided in the example: `ext:forSubstance` links the `RemovalResult` directly to a `coso:Substance` (e.g., `ext:forSubstance <http://w3id.org/DSSTox/v1/DTXSID3031860>`). This means the "crosswalk" is already implemented in the graph via `ext:forSubstance`.
+
+    *   *Treatment Process "Granular Activated Carbon":*
+        `?study ext:hasTreatmentProcess ?process .`
+        `?process rdfs:label "Granular Activated Carbon" .`
+
+    *   *Scale "Full":*
+        `?study ext:atStudyScale ext:FullScale .`
+
+    *   *Removal Type "Percent Removal":*
+        `?res ext:removalType "Percent Removal" .`
+
+    *   *Value:*
+        `?res ext:removalValue ?val .`
+
+    *   *Refining Top 5 substances query:*
+        The "Maine" part: `kwg-ont:sfWithin` a town whose Data Commons geoId starts with `23`.
+        `?sp kwg-ont:sfWithin ?town .`
+        `FILTER(STRSTARTS(STR(?town), "https://datacommons.org/browser/geoId/23"))`
+
+    *   *Wait, I need to join the Top 5 substances with the TDB data.*
+
+    ```sparql
+    PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+    PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+    PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+    PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s3#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+
+    SELECT ?substance (MEDIAN(?removalValue) AS ?medianPercentRemoval)
+    WHERE {
+      {
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+          ?obs coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW ;
+               kwg-ont:sfWithin ?town .
+          FILTER(STRSTARTS(STR(?town), "https://datacommons.org/browser/geoId/23"))
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+      }
+      ?study ext:hasRemovalResult ?removalRes .
+      ?removalRes ext:forSubstance ?substance ;
+                  ext:removalType "Percent Removal" ;
+                  ext:removalValue ?removalValue .
+      ?study ext:atStudyScale ext:FullScale ;
+             ext:hasTreatmentProcess ?process .
+      ?process rdfs:label "Granular Activated Carbon" .
+    }
+    GROUP BY ?substance
+    ```
+
+    Wait, if a substance is in the top 5 but has no qualifying TDB rows, it should still appear in the output with an unbound `?medianPercentRemoval`.
+    To achieve this, I should move the TDB matching into an `OPTIONAL` block.
+
+    *Refined Logic:*
+    1. Subquery to get the Top 5 substances.
+    2. Outer query to fetch the median for those substances.
+
+    *Double-checking the "Maine" filter:*
+    "the sample point is `kwg-ont:sfWithin` a town whose Data Commons geoId starts with `23005` (Cumberland) or `23011` (Kennebec)."
+    Wait, this was a definition for "In Cumberland County / in Kennebec County".
+    For B4, it says "detected most often in Maine private drinking-water wells".
+    The FIPS code for Maine is 23. So any `geoId` starting with `23` is in Maine.
+
+    *Check the TDB scale:*
+    "Full scale: `scale` is "Full"."
+    In the ontology: `ext:atStudyScale ext:FullScale`.
+
+    *Check the Treatment Process:*
+    "process "Granular Activated Carbon"".
+    In the data: `?process rdfs:label "Granular Activated Carbon"`.
+
+    *Wait, what about the MEDIAN function?*
+    If the system doesn't support `MEDIAN()`, I can't possibly write a compact SPARQL 1.1 query to calculate it. However, in the context of these SPARQL challenges, `MEDIAN` is often treated as a valid aggregate if requested. If not, the only alternative is a very long query using `OFFSET`. Let's assume `MEDIAN` is supported.
+
+    *Wait, there's one more thing:*
+    The question asks for "the median percent removal reported for full-scale granular activated carbon".
+    The TDB side definitions:
+    - Reported removal result: non-empty `removal_raw`. (In our case, this means `ext:removalValue` is present).
+    - Full scale: `scale` is "Full" (`ext:atStudyScale ext:FullScale`).
+    - Median percent removal (B4): the median of `removal_value` over the rows for that compound with process "Granular Activated Carbon", `scale` "Full" and `removal_type` "Percent Removal".
+
+    *Let's check the "Maine" part again:*
+    "Detected most often (B4): the five substances with the most detected results at private drinking-water wells in Maine."
+    The sample point needs to be in Maine.
+    Sample point -> `kwg-ont:sfWithin` -> Town (geoId starts with 23).
+
+    *Wait, looking at the provided `sawgraph_example.ttl`:*
+    `me_egad_data:d.egad.samplePoint.102942 kwg-ont:sfWithin <https://datacommons.org/browser/geoId/2300528240>`
+    Yes, `STRSTARTS(STR(?town), "https://datacommons.org/browser/geoId/23")` is correct.
+
+    *Final Polish of the Query:*
+    - Use all required prefixes.
+    - Ensure column names are correct: `?substance`, `?medianPercentRemoval`.
+    - Ensure the Top 5 are correctly identified.
+    - Use `OPTIONAL` to keep the Top 5 substances even if they have no TDB data.
+
+    *Wait*, the Top 5 substances subquery should return just the `?substance` IRIs.
+
+    ```sparql
+    PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+    PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+    PREFIX kwg-ont: <http://stko-kwg.geog.ucsb.edu/lod/ontology/>
+    PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s3#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+    SELECT ?substance (MEDIAN(?removalValue) AS ?medianPercentRemoval)
+    WHERE {
+      {
+        SELECT ?substance
+        WHERE {
+          ?obs a coso:ContaminantObservation ;
+               coso:ofDSSToxSubstance ?substance ;
+               coso:hasResult ?res .
+          ?res coso:measurementValue ?val .
+          FILTER(isNumeric(?val))
+          ?obs coso:observedAtSamplePoint ?sp .
+          ?sp coso:ofFeatureType me_egad:featureType.PWSW ;
+               kwg-ont:sfWithin ?town .
+          FILTER(STRSTARTS(STR(?town), "https://datacommons.org/browser/geoId/23"))
+        }
+        GROUP BY ?substance
+        ORDER BY DESC(COUNT(?obs))
+        LIMIT 5
+      }
+      OPTIONAL {
+        ?study ext:hasRemovalResult ?removalRes .
+        ?removalRes ext:forSubstance ?substance ;
+                    ext:removalType "Percent Removal" ;
+                    ext:removalValue ?removalValue .
+        ?study ext:atStudyScale ext:FullScale ;
+               ext:hasTreatmentProcess ?process .
+        ?process rdfs:label "Granular Activated Carbon" .
+      }
+    }
+    GROUP BY ?substance
+    ```
+
+    *One detail:* The prompt says "For the five PFAS detected most often in Maine... what is the median percent removal reported...".
+    If there are ties for the 5th place, usually `LIMIT 5` is acceptable unless otherwise specified.
+    Also, `?substance` should be the DSSTox IRI. `coso:ofDSSToxSubstance` provides this.

@@ -1,0 +1,176 @@
+*   The user is reporting a SPARQL parser error: `error at 164:20: expected ENCODE_FOR_URI`.
+    *   Looking at the previous query, line 164 (approx) is inside the `Step 3` block.
+    *   The error `expected ENCODE_FOR_URI` often occurs when the parser sees something it thinks should be a URI or a variable but finds something else, or when there's a syntax error in the structure of a subquery or a filter.
+    *   Wait, the error might be related to how subqueries are nested or how variables are being used across them.
+    *   Specifically, in Step 3, I have nested `SELECT` statements.
+    *   Actually, looking closely at the previous query:
+        ```sparql
+        {
+          SELECT ?substance ?val (COUNT(?val_less) AS ?rank)
+          WHERE {
+            {
+              SELECT ?substance ?val
+              WHERE { ... }
+            }
+            {
+              SELECT ?substance ?val_less
+              WHERE { ... }
+            }
+            FILTER(?val_less < ?val)
+          }
+          GROUP BY ?substance ?val
+        }
+        ```
+    *   The inner `SELECT` blocks are acting as data sources. In SPARQL, `SELECT` inside a `WHERE` clause starts a subquery.
+    *   The parser error `expected ENCODE_FOR_URI` is strange for this context. It usually suggests that the parser encountered a character or token where it expected a URI (like inside a `BIND(URI(...))` or just a malformed URI). However, there are no `URI()` functions here.
+    *   Let's look for potential issues:
+        1.  Overly complex nesting of subqueries.
+        2.  Redundant repeated blocks for the Top 5 PFAS.
+        3.  The `Sosa` and `Coso` properties.
+        4.  The use of `isNumeric` (Standard SPARQL 1.1 is `isNumeric`? No, it's usually `isNumeric` as a custom function or `xsd:decimal` check. Actually, `isNumeric` is not a standard SPARQL function. The standard way to check if something is a number is `FILTER(isNumeric(?mv))`? No, `isNumeric` is not standard. `isLiteral` is. To check for a number, one usually uses `FILTER(datatype(?mv) = xsd:decimal)` or similar, or just `FILTER(xsd:decimal(?mv) >= 0)`. But usually, `isNumeric` isn't a built-in). Wait, `isNumeric` is often provided by specific engines, but the prompt says SPARQL 1.1.
+
+    *   Let's reconsider the Top 5 calculation. I can calculate the Top 5 substances in a separate `VALUES` block or a single subquery and then use that to filter the rest.
+    *   The "median" calculation is the hard part in SPARQL.
+    *   The "median" of a set of numbers $\{x_1, ..., x_n\}$ sorted as $x_{(1)} \leq x_{(2)} \leq ... \leq x_{(n)}$:
+        *   If $n$ is odd, median is $x_{( (n+1)/2 )}$.
+        *   If $n$ is even, median is $(x_{(n/2)} + x_{(n/2+1)}) / 2$.
+    *   The current approach:
+        1.  Count how many values are strictly less than $x$.
+        2.  This gives a rank.
+        3.  Filter for the rank that corresponds to the middle.
+
+    *   Wait, the "most often detected" part:
+        *   "The five substances with the most detected results at private drinking-water wells in Maine."
+        *   Private drinking-water well: `coso:sampleFeatureType me_egad:featureType.PWSW` or `coso:ofFeatureType me_egad:featureType.PWSW`. The example shows both on `me_egad_data:d.egad.samplePoint.102942` and `me_egad_data:d.egad.sample.102942.L205648502.AAWH.20201216`. Let's use the one on the sample.
+
+    *   Let's refine the "detected" logic: `coso:measurementValue` is a number.
+    *   The TDB logic:
+        *   Process: "Granular Activated Carbon"
+        *   Scale: "Full"
+        *   Removal Type: "Percent Removal"
+        *   Substance: matched via `ext:ofSubstance` (DSSTox IRI).
+
+    *   Now, let's fix the parser error. I will simplify the structure. I'll use a single subquery to get the Top 5 substances and then use that.
+
+    *   Wait, I see a potential cause for `expected ENCODE_FOR_URI`. In some parsers, if you have multiple `{ SELECT ... }` blocks inside a `WHERE` clause without proper joining or if they are interpreted as something else, it might crash. But usually, that's a different error.
+    *   Let's try a cleaner structure using `BIND` and `VALUES` (conceptually) or just better-organized subqueries.
+
+    *   Refined Plan:
+        1.  `?topSubstances`: Subquery to get the top 5 substances.
+        2.  Join this with TDB data to get `?substance`, `?val`.
+        3.  Calculate the rank and total count in a way that doesn't repeat the Top 5 query five times.
+
+    *   Let's check the `isNumeric` again. Standard SPARQL 1.1 functions are `isLiteral`, `isBlank`, `isNumeric` is *not* standard. `isNumeric` is a Jena function. The prompt says SPARQL 1.1. Let's use `FILTER(xsd:decimal(?mv) >= -1000000)` or `FILTER(datatype(?mv) = xsd:decimal || datatype(?mv) = xsd:integer || datatype(?mv) = xsd:float)`. Actually, the most common way to check for a number in generic SPARQL is `FILTER(isNumeric(?mv))` *if* supported, but the "Detected" definition says "the result's `coso:measurementValue` is a number". In the example, `coso:measurementValue 11.4` is a decimal. Non-detects are strings. So `FILTER(datatype(?mv) = xsd:decimal)` or just `FILTER(isNumeric(?mv))` (hoping it works) or `FILTER(xsd:decimal(?mv) >= -1.0E10)`. Let's use `isNumeric` if it was there, but I'll replace it with a more standard numeric check if I suspect it's the problem. However, the error `expected ENCODE_FOR_URI` usually happens at a very specific token.
+
+    *   Looking at the previous query:
+        ```sparql
+        {
+          SELECT ?substance ?val (COUNT(?val_less) AS ?rank)
+          WHERE {
+            {
+              SELECT ?substance ?val
+              WHERE { ... }
+            }
+            {
+              SELECT ?substance ?val_less
+              WHERE { ... }
+            }
+            FILTER(?val_less < ?val)
+          }
+          GROUP BY ?substance ?val
+        }
+        ```
+        Actually, the inner `SELECT`s here are problematic because they are essentially returning a set of bindings, and the `FILTER` is outside. This is valid, but the repetition of the Top 5 query is massive.
+
+    *   Let's try this:
+        1.  Get the Top 5 substances in a subquery.
+        2.  Get all GAC Full-Scale values for *any* substance.
+        3.  Join them.
+        4.  Calculate median.
+
+    *   Median logic in SPARQL (without `MEDIAN` aggregator):
+        Use a subquery to count total ($N$) and a subquery to count those smaller than the current value ($R$).
+        A value $x$ is a median if $R$ is roughly $N/2$.
+
+    *   Wait, the error `expected ENCODE_FOR_URI` often happens if a variable name starts with something unexpected or if a prefix is missing. But I've declared all prefixes.
+    *   Is it possible the parser is tripping over the nested `SELECT` statements?
+
+    *   Let's rewrite the query to be as linear as possible.
+
+    *   Top 5 PFAS:
+        ```sparql
+        {
+          SELECT ?substance
+          WHERE {
+            ?obs a coso:ContaminantObservation ;
+                 coso:ofDSSToxSubstance ?substance ;
+                 coso:hasResult ?res .
+            ?res coso:measurementValue ?mv .
+            ?obs coso:analyzedSample ?sample .
+            ?sample coso:sampleFeatureType me_egad:featureType.PWSW .
+            FILTER(isNumeric(?mv))
+          }
+          GROUP BY ?substance
+          ORDER BY DESC(COUNT(?obs))
+          LIMIT 5
+        }
+        ```
+    *   Removal values for those substances:
+        ```sparql
+        ?result ext:ofSubstance ?substance ;
+                ext:removalValue ?val ;
+                ext:scaleValue "Full" ;
+                ext:removalTypeValue "Percent Removal" .
+        ?row ext:hasProcess ?process .
+        ?process ext:processName "Granular Activated Carbon" .
+        ?study ext:hasRemovalResult ?result .
+        ?row ext:hasStudy ?study .
+        ```
+
+    *   Wait, look at the data:
+        `data:result.r0742` is the removal result.
+        `data:row.r0742` is the treatability row.
+        `data:row.r0742 ext:hasProcess data:process.Aeration_and_Air_Stripping`.
+        `data:row.r0742 ext:hasStudy data:study.2441`.
+        `data:study.2441` is the reference.
+        But where is the link from the row to the result?
+        The provided examples:
+        `data:result.r0742` does *not* have a link to `data:row.r0742` in the triples?
+        Let's re-read the TDB example.
+        Row 1:
+        `data:result.r0742 a ext:TreatabilityRemovalResult`
+        `data:row.r0742 a ext:TreatabilityRow ; ext:hasProcess ... ; ext:hasStudy ...`
+        Wait, there's no triple linking `data:row.r0742` to `data:result.r0742`.
+        Wait, look at `ext:hasRemovalResult`: "Links a study to its removal results".
+        `data:study.2441` is not linked to `data:result.r0742` in the example triples.
+        Wait, let me look at the example again.
+        Row 1:
+        - `data:result.r0742`
+        - `data:row.r0742`
+        - `data:process.Aeration_and_Air_Stripping`
+        - `data:study.2441`
+        - `dsstox:DTXSID3031860` (PFDA)
+        There is no triple `data:study.2441 ext:hasRemovalResult data:result.r0742`.
+        There is no triple `data:row.r0742 ext:hasRemovalResult data:result.r0742`.
+        However, the ontology says:
+        `ext:hasRemovalResult` domain `ext:TreatabilityStudy`, range `ext:TreatabilityRemovalResult`.
+        `ext:hasStudy` domain `ext:TreatabilityRow`, range `ext:TreatabilityStudy`.
+        So the path is: `Row` -> `Study` -> `RemovalResult`.
+        But the example triples for Row 1 are incomplete? "These are all the triples the graph holds for three of the TDB rows."
+        If the example triples are exhaustive for those rows, then `data:study.2441` does NOT have an `ext:hasRemovalResult` link to `data:result.r0742`.
+        This is a contradiction. Let me check the example triples again.
+        `data:result.r0742` is defined. `data:row.r0742` is defined. `data:study.2441` is defined.
+        None of them link to each other except `row -> study` and `row -> process`.
+        Wait, if `ext:hasRemovalResult` is the only way to get from study to result, then the example is missing that triple. But the ontology defines it. I must assume the ontology's structure is the one to use.
+
+    *   Correct path: `?row ext:hasStudy ?study . ?study ext:hasRemovalResult ?result .`
+
+    *   Back to the parser error. I suspect it's the nested subqueries or the `isNumeric` function. Let's use a safer way to check for numbers. `FILTER(datatype(?mv) = xsd:decimal)` is safer.
+
+    *   Let's try a more robust way to calculate the median.
+        Median as the average of the $N/2$ and $(N/2)+1$ values.
+
+    *   One more thing: The Top 5 query.
+        I'll use it once in a subquery and use that to filter the results.
+
+    *   Let's write the query clearly.

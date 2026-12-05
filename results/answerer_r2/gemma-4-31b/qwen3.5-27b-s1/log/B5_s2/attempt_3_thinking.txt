@@ -1,0 +1,242 @@
+*   Question B5: For the private drinking-water well with the most distinct PFAS detected, which treatment processes have a full-scale study reporting at least 90% removal for each of those PFAS?
+    *   `Private drinking-water well`: `coso:ofFeatureType me_egad:featureType.PWSW`.
+    *   `Detected`: `coso:measurementValue` is a number.
+    *   `Distinct PFAS`: substances linked by `coso:ofDSSToxSubstance`.
+    *   `Full-scale study`: `ext:hasScale` with label "Full".
+    *   `At least 90% removal`: `ext:removalValue` >= 90 and `ext:hasRemovalType` with label "Percent Removal".
+    *   Goal: Find the well(s) with the max count of distinct detected PFAS, then find processes that satisfy the ">= 90% full-scale" rule for *all* PFAS detected in that well.
+
+    *   The previous errors "expected ENCODE_FOR_URI" at lines 24:34 and 22:32 usually happen in SPARQL when a prefix is used incorrectly or a URI is malformed, but specifically, it often points to the use of the pipe operator `|` in a property path in some strict parsers, or more likely, an issue with how the subqueries are structured or a specific token it doesn't like.
+    *   Looking at the property path: `(coso:observedAtSamplePoint|coso:observedAtPoint)`. This is standard SPARQL 1.1.
+    *   However, let's look at the subquery nesting.
+    *   Wait, look at the subqueries:
+        ```sparql
+        {
+          SELECT ?w (COUNT(DISTINCT ?s) AS ?cnt)
+          WHERE { ... }
+          GROUP BY ?w
+        }
+        {
+          SELECT (MAX(?cntMax) AS ?maxCount)
+          WHERE { ... }
+        }
+        ```
+        These are two separate blocks inside the `WHERE` clause. In SPARQL, multiple blocks like this are treated as a JOIN. The variable `?cnt` from the first block and `?maxCount` from the second block should be available to the outer filter `FILTER(?cnt = ?maxCount)`. This is syntactically correct.
+
+    *   Is it possible the parser is struggling with the property path `(coso:observedAtSamplePoint|coso:observedAtPoint)`? Let's try expanding it into a `UNION` or simply avoiding the property path if the parser is old/non-standard.
+    *   Wait, looking at the error message "expected ENCODE_FOR_URI". This usually suggests the parser encountered a character it didn't expect where it expected a URI or a prefixed name.
+    *   Let's check the property path again. Some parsers have issues with parentheses or pipes in certain contexts.
+    *   Let's check the prefixes. All prefixes seem standard.
+    *   Wait, could the issue be the `?wMax` or `?sMax` names? Unlikely.
+    *   Could it be the `FILTER NOT EXISTS` nesting?
+    *   Let's try a more robust way to find the well with the max count.
+
+    1.  Find all PWSW wells.
+    2.  For each well, count distinct detected substances.
+    3.  Find the max of these counts.
+    4.  Select wells that have this max count.
+    5.  For these wells, identify the set of detected substances.
+    6.  Find processes where for every substance in that set, there's a TDB row: (process, substance, scale=Full, removalType=Percent Removal, removalValue >= 90).
+
+    *   Avoid the `|` in property paths just in case.
+    *   Use a simpler subquery structure for the "max count" logic.
+
+    *   Well: `?well coso:ofFeatureType me_egad:featureType.PWSW`.
+    *   Observation: `?obs coso:observedAtSamplePoint ?well` OR `?obs coso:observedAtPoint ?well`.
+    *   Detected Substance: `?obs coso:ofDSSToxSubstance ?s` AND `?obs coso:hasResult ?res` AND `?res coso:measurementValue ?val` AND `isNumber(?val)`.
+    *   Process: `?process a ext:TreatmentProcess`.
+    *   Removal: `?tdb_res ext:hasTreatmentProcess ?process`, `?tdb_res coso:ofDSSToxSubstance ?s`, `?tdb_res ext:hasScale ?scale`, `?scale rdfs:label "Full"`, `?tdb_res ext:hasRemovalType ?remType`, `?remType rdfs:label "Percent Removal"`, `?tdb_res ext:removalValue ?remVal`, `?remVal >= 90`.
+
+    Let's try a different approach to find the "well with most distinct PFAS".
+
+    ```sparql
+    {
+      SELECT ?well
+      WHERE {
+        {
+          SELECT ?w (COUNT(DISTINCT ?s) AS ?cnt)
+          WHERE {
+             ?w coso:ofFeatureType me_egad:featureType.PWSW .
+             { ?obs coso:observedAtSamplePoint ?w . } UNION { ?obs coso:observedAtPoint ?w . }
+             ?obs coso:ofDSSToxSubstance ?s ;
+                  coso:hasResult ?res .
+             ?res coso:measurementValue ?val .
+             FILTER(isNumber(?val))
+          }
+          GROUP BY ?w
+        }
+        {
+          SELECT (MAX(?cntMax) AS ?maxCount)
+          WHERE {
+            {
+              SELECT (COUNT(DISTINCT ?sMax) AS ?cntMax)
+              WHERE {
+                ?wMax coso:ofFeatureType me_egad:featureType.PWSW .
+                { ?obsMax coso:observedAtSamplePoint ?wMax . } UNION { ?obsMax coso:observedAtPoint ?wMax . }
+                ?obsMax coso:ofDSSToxSubstance ?sMax ;
+                       coso:hasResult ?resMax .
+                ?resMax coso:measurementValue ?valMax .
+                FILTER(isNumber(?valMax))
+              }
+              GROUP BY ?wMax
+            }
+          }
+        }
+        FILTER(?cnt = ?maxCount)
+        BIND(?w AS ?well)
+      }
+    }
+    ```
+
+    Wait, the "expected ENCODE_FOR_URI" error is very specific. In some SPARQL implementations, using the pipe `|` inside a property path without appropriate surrounding context or using it in a way that the parser interprets as something else can cause this. Even though it's standard SPARQL 1.1, I'll replace it with `UNION`.
+
+    Also, let's make sure there are no other suspicious characters.
+
+    Let's refine the "all substances" logic.
+    The requirement is: "treatment processes [that] have a full-scale study reporting at least 90% removal for each of those PFAS".
+    This is a universal quantification ($\forall s \in \text{SubstancesInWell}, \exists \text{ StudyResult}(p, s, \text{Full}, \ge 90\%)$).
+    In SPARQL, $\forall x P(x)$ is equivalent to $\neg \exists x \neg P(x)$.
+
+    So:
+    `FILTER NOT EXISTS {`
+    `  ?obs ... (well, substance) ...`
+    `  FILTER NOT EXISTS {`
+    `    ?tdb_res ... (process, substance, Full, >=90) ...`
+    `  }`
+    `}`
+
+    Is there any other possible cause for "ENCODE_FOR_URI"?
+    Maybe the prefix `me_egad:featureType.PWSW`?
+    The prefix is `me_egad: <http://w3id.org/sawgraph/v1/me-egad#>`.
+    The resource is `me_egad:featureType.PWSW`.
+    Is `featureType.PWSW` a valid prefixed name?
+    According to the SPARQL spec, a prefixed name is `prefix:localName`. `localName` must be an `NCName`.
+    An `NCName` (Non-Colonized Name) cannot contain certain characters.
+    Looking at the W3C NCName definition: `NCName ::= (Letter | '_') (NCNameChar)*`. `NCNameChar ::= Letter | Digit | '.' | '-' | '_'`.
+    `featureType.PWSW` is a valid NCName. It starts with a letter and contains only letters and a dot.
+    So `me_egad:featureType.PWSW` should be fine.
+
+    Wait, look at the `me_egad` prefix: `<http://w3id.org/sawgraph/v1/me-egad#>`.
+    If the resource is `me_egad:featureType.PWSW`, the resulting URI is `http://w3id.org/sawgraph/v1/me-egad#featureType.PWSW`.
+    This is perfectly valid.
+
+    What about the `ext` prefix? `<http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#>`.
+    Again, looks fine.
+
+    Let's double-check the property path again.
+    `(coso:observedAtSamplePoint|coso:observedAtPoint)`.
+    Is it possible the parser expects a URI instead of a prefixed name inside the path? Unlikely.
+    Is it possible the pipe is causing issues?
+    Let's use `UNION` instead of the property path `|`.
+
+    Another thing: `MAX(?cntMax)`. Some parsers are picky about subqueries and aggregations. Let's try to keep the subqueries as flat as possible.
+
+    Wait, let's look at the provided `sawgraph_example.ttl`.
+    `me_egad_data:d.egad.samplePoint.102942 a coso:Point, coso:SamplePoint ...`
+    `coso:ofFeatureType me_egad:featureType.PWSW ;`
+    This confirms `me_egad:featureType.PWSW` is the intended way to refer to it.
+
+    Let's rewrite the query using `UNION` instead of the property path and check if that solves it.
+
+    ```sparql
+    PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>
+    PREFIX me_egad: <http://w3id.org/sawgraph/v1/me-egad#>
+    PREFIX ext: <http://w3id.org/sawgraph-tdb/qwen3.5-27b-s1#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+    SELECT DISTINCT ?processName
+    WHERE {
+      {
+        SELECT ?well
+        WHERE {
+          {
+            SELECT ?w (COUNT(DISTINCT ?s) AS ?cnt)
+            WHERE {
+              ?w coso:ofFeatureType me_egad:featureType.PWSW .
+              {
+                ?obs coso:observedAtSamplePoint ?w .
+              } UNION {
+                ?obs coso:observedAtPoint ?w .
+              }
+              ?obs coso:ofDSSToxSubstance ?s ;
+                   coso:hasResult ?res .
+              ?res coso:measurementValue ?val .
+              FILTER(isNumber(?val))
+            }
+            GROUP BY ?w
+          }
+          {
+            SELECT (MAX(?cntMax) AS ?maxCount)
+            WHERE {
+              SELECT ?wMax (COUNT(DISTINCT ?sMax) AS ?cntMax)
+              WHERE {
+                ?wMax coso:ofFeatureType me_egad:featureType.PWSW .
+                {
+                  ?obsMax coso:observedAtSamplePoint ?wMax .
+                } UNION {
+                  ?obsMax coso:observedAtPoint ?wMax .
+                }
+                ?obsMax coso:ofDSSToxSubstance ?sMax ;
+                       coso:hasResult ?resMax .
+                ?resMax coso:measurementValue ?valMax .
+                FILTER(isNumber(?valMax))
+              }
+              GROUP BY ?wMax
+            }
+          }
+          FILTER(?cnt = ?maxCount)
+          BIND(?w AS ?well)
+        }
+      }
+
+      ?process a ext:TreatmentProcess ;
+               rdfs:label ?processName .
+
+      FILTER NOT EXISTS {
+        {
+          ?obs_well coso:observedAtSamplePoint ?well .
+        } UNION {
+          ?obs_well coso:observedAtPoint ?well .
+        }
+        ?obs_well coso:ofDSSToxSubstance ?s_in_well ;
+                  coso:hasResult ?res_well .
+        ?res_well coso:measurementValue ?val_well .
+        FILTER(isNumber(?val_well))
+        
+        FILTER NOT EXISTS {
+          ?tdb_res ext:hasTreatmentProcess ?process ;
+                   coso:ofDSSToxSubstance ?s_in_well ;
+                   ext:hasScale ?scale ;
+                   ext:hasRemovalType ?remType ;
+                   ext:removalValue ?remVal .
+          ?scale rdfs:label "Full" .
+          ?remType rdfs:label "Percent Removal" .
+          FILTER(?remVal >= 90)
+        }
+      }
+    }
+    ```
+
+    One more thing to check: the error "expected ENCODE_FOR_URI".
+    Could it be related to the way the subqueries are nested?
+    `SELECT (MAX(?cntMax) AS ?maxCount) WHERE { SELECT ?wMax (COUNT(DISTINCT ?sMax) AS ?cntMax) ... }`
+    Wait, the inner `SELECT` in the `MAX` subquery should probably be a plain `SELECT` or the `MAX` should be in the same block.
+    Let's try:
+    ```sparql
+    {
+      SELECT (MAX(?cntMax) AS ?maxCount)
+      WHERE {
+        SELECT ?wMax (COUNT(DISTINCT ?sMax) AS ?cntMax)
+        WHERE { ... }
+        GROUP BY ?wMax
+      }
+    }
+    ```
+    This is a valid nested aggregation.
+
+    Wait, look at the `UNION` inside the `FILTER NOT EXISTS`.
+    `FILTER NOT EXISTS { { ?obs_well coso:observedAtSamplePoint ?well . } UNION { ?obs_well coso:observedAtPoint ?well . } ... }`
+    Actually, `UNION` is a graph pattern. `FILTER NOT EXISTS { ... }` takes a graph pattern. So this is correct.
+
+    Let's try to make it even safer by replacing all `|` and ensuring subqueries are very clean.

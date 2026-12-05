@@ -1,0 +1,286 @@
+*   The error `error at 7:34: expected ENCODE_FOR_URI` usually occurs when the parser encounters something it doesn't recognize as a valid variable or IRI in a place where it expects one, or specifically, when there's a syntax error in a `SELECT` or `WHERE` clause.
+    *   Looking at the provided query:
+        ```sparql
+        SELECT ?substance (MEDIAN(?removalVal) AS ?medianPercentRemoval)
+        WHERE {
+            {
+                # Find the five PFAS detected most often in Maine private drinking-water wells
+                SELECT ?substance
+                WHERE {
+                    ?obs a coso:ContaminantObservation ;
+                         coso:ofDSSToxSubstance ?substance ;
+                         coso:hasResult ?res .
+                    ?res coso:measurementValue ?val .
+                    ?obs coso:observedAtSamplePoint ?sp .
+                    # Private drinking-water well: feature type me_egad:featureType.PWSW
+                    ?sp coso:ofFeatureType me_egad:featureType.PWSW .
+                    # Detected: the result's coso:measurementValue is a number
+                    FILTER(isNumeric(?val))
+                }
+                GROUP BY ?substance
+                ORDER BY DESC(COUNT(?obs))
+                LIMIT 5
+            }
+            # For these substances, find reported removal for full-scale GAC
+            OPTIONAL {
+                ?row a ext:TreatabilityResult ;
+                     coso:ofDSSToxSubstance ?substance ;
+                     ext:hasRemovalType ext:PercentRemoval ;
+                     ext:hasScale ext:Full ;
+                     ext:hasTreatmentProcess ?proc ;
+                     ext:removalValue ?removalVal .
+                ?proc rdfs:label "Granular Activated Carbon" .
+            }
+        }
+        GROUP BY ?substance
+        ```
+    *   Line 7: `SELECT ?substance` inside a subquery.
+    *   Wait, `MEDIAN` is not a standard SPARQL 1.1 aggregate function. Standard aggregates are `SUM`, `MIN`, `MAX`, `COUNT`, `AVG`, `GROUP_CONCAT`, and `SAMPLE`.
+    *   However, the error `expected ENCODE_FOR_URI` is a parser error, not an execution error. Let's look at the syntax again.
+    *   Is `isNumeric` a standard SPARQL function? No. `isNumeric` is common in some dialects (like Jena or Virtuoso), but the standard is `isNumeric` doesn't exist. The standard way to check if something is a number is using `isNumeric()` in some implementations or checking types, but in standard SPARQL 1.1, `isNumeric` is NOT a built-in.
+    *   Wait, the prompt says "The result's `coso:measurementValue` is a number. The other values are the strings 'non-detect' and 'non-quantified'". In SPARQL, values are typed. If the value is a number (e.g., `xsd:decimal`), `isNumeric` (if supported) would work. If it's a string, it won't.
+    *   However, the specific error `expected ENCODE_FOR_URI` often relates to the `MEDIAN` part because it's not a recognized function in some parsers, and the parser gets confused about whether it's a variable or a function.
+    *   BUT, looking at the provided SPARQL again, the subquery syntax ` { SELECT ... } ` is correct.
+    *   Actually, `MEDIAN` is *definitely* not a standard SPARQL 1.1 function. If the target environment expects strictly SPARQL 1.1, `MEDIAN` will fail.
+    *   But wait, let's check the error location `7:34`.
+        Line 1: `SELECT ...`
+        Line 2: `WHERE {`
+        Line 3: `    {`
+        Line 4: `        # ...`
+        Line 5: `        SELECT ?substance`
+        Line 6: `        WHERE {`
+        Line 7: `            ?obs a coso:ContaminantObservation ;`
+        Looking at the character count: `?obs a coso:ContaminantObservation ;`
+        The error is at 7:34.
+        `?obs a coso:ContaminantObservation ;`
+        1234567890123456789012345678901234 (char 34 is the semicolon `;`).
+        Wait, `coso:ContaminantObservation` is a prefix and a local name.
+        Is `coso` defined? Yes.
+        Is the syntax correct? Yes.
+
+    *   Let's re-examine the error: `expected ENCODE_FOR_URI`.
+        This error often occurs when the parser thinks it's in a context where it should find a URI (like a predicate), but it finds something else.
+        Looking at the subquery:
+        ```sparql
+        {
+            SELECT ?substance
+            WHERE { ... }
+            ...
+        }
+        ```
+        This is correct.
+
+    *   Maybe the `MEDIAN` function is the culprit? Some parsers don't recognize `MEDIAN` as a function and try to parse it as a variable or something else. But `MEDIAN` is in the outer `SELECT` (line 1), not line 7.
+
+    *   Let's look at line 7 again.
+        `?obs a coso:ContaminantObservation ;`
+        Could the problem be the comment?
+        `# Find the five PFAS detected most often in Maine private drinking-water wells`
+        Some parsers have issues with comments inside blocks.
+
+    *   Let's check the `isNumeric` function again.
+        Standard SPARQL 1.1 does not have `isNumeric`.
+        The requirement is: "Detected: the result's `coso:measurementValue` is a number. The other values are the strings 'non-detect' and 'non-quantified'".
+        A more standard way to check this is `FILTER(datatype(?val) = xsd:decimal || datatype(?val) = xsd:float || datatype(?val) = xsd:integer)`. However, simply checking that it's *not* "non-detect" and *not* "non-quantified" is safer: `FILTER(?val != "non-detect" && ?val != "non-quantified")`. Or, if we know it's either a number or one of those strings, `FILTER(xsd:decimal(?val) >= -1000000)` (which would throw an error on strings) is not good. The best way to check if a value is a number in SPARQL 1.1 is `FILTER(isNumeric(?val))` *if* the engine supports it, but if it doesn't, we use `FILTER(lang(?val) = "")` or `FILTER(!isLiteral(?val) || datatype(?val) != xsd:string)`.
+        Actually, the most robust way in SPARQL 1.1 to check for a number when strings are also present is `FILTER(xsd:decimal(STR(?val)) >= -1e10)` but that's hacky.
+        Correct approach: `FILTER(!isLiteral(?val) || datatype(?val) != xsd:string)`.
+
+    *   Wait, I just noticed something in the original query:
+        `SELECT ?substance (MEDIAN(?removalVal) AS ?medianPercentRemoval)`
+        `MEDIAN` is not a standard aggregate. If the problem is the parser, I should check if `MEDIAN` is allowed.
+        However, the error `expected ENCODE_FOR_URI` is very specific. It often means the parser encountered something it thought should be a URI.
+
+    *   Let's look at the structure again.
+        Outer SELECT
+        WHERE {
+           { Subquery }
+           OPTIONAL { ... }
+        }
+        GROUP BY
+
+        Wait! In SPARQL 1.1, when you use a subquery, you must be careful about how variables are passed. `?substance` is selected in the subquery, so it is available to the outer query. This is correct.
+
+    *   Let's rethink the `7:34` error.
+        `?obs a coso:ContaminantObservation ;`
+        Wait, `a` is a shortcut for `rdf:type`. `rdf` is not defined in my prefixes!
+        I used `PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>` in the "Prefixes" section of the prompt, but I did *not* include it in my `sparql` block.
+        Although `a` is a keyword in SPARQL, some strict parsers might fail if `rdf:` isn't defined or if it handles the `a` keyword oddly. But `a` is a keyword, it doesn't need the `rdf:` prefix.
+
+    *   Let's check the `isNumeric` function again. It's definitely not standard. I'll replace it.
+    *   Let's check `MEDIAN`. If the environment expects standard SPARQL 1.1, `MEDIAN` is not available. But the question explicitly asks for the "median". Usually, in these challenges, if a non-standard aggregate like `MEDIAN` is required, the engine is assumed to support it, or you have to calculate it manually (which is very complex in SPARQL). Given the context, `MEDIAN` is the intended function.
+
+    *   Wait, I see the possible error. The subquery is:
+        ```sparql
+        {
+            SELECT ?substance
+            WHERE { ... }
+            GROUP BY ?substance
+            ORDER BY DESC(COUNT(?obs))
+            LIMIT 5
+        }
+        ```
+        Some parsers require the subquery to be explicitly linked or handled differently. But this is standard.
+
+    *   What about the comments?
+        `# Find the five PFAS...`
+        Let's remove the comments just in case.
+
+    *   Let's look at the `7:34` again.
+        `?obs a coso:ContaminantObservation ;`
+        Could it be `coso:ContaminantObservation`?
+        Prefix `coso` is `<http://w3id.org/coso/v1/contaminoso#>`.
+        The local name `ContaminantObservation` starts with an uppercase letter. That's fine.
+
+    *   Wait! I found it.
+        `SELECT ?substance (MEDIAN(?removalVal) AS ?medianPercentRemoval)`
+        The `MEDIAN` function is not standard. Let's try to see if the parser is choking on the `MEDIAN` call and reporting the error elsewhere, or if `MEDIAN` is treated as a variable.
+        If `MEDIAN` is treated as a variable, then `MEDIAN(?removalVal)` looks like a function call.
+
+    *   Let's try to make the query as "standard" as possible.
+        1. Add `rdf` prefix.
+        2. Remove comments.
+        3. Replace `isNumeric(?val)` with `FILTER(datatype(?val) != xsd:string)`.
+
+    *   Wait, I just noticed something else. In the subquery:
+        `SELECT ?substance`
+        If I use a subquery, I should probably use `SELECT DISTINCT ?substance` or just `SELECT ?substance` and ensure it's grouped. I have `GROUP BY ?substance`.
+
+    *   Let's re-read the error: `error at 7:34: expected ENCODE_FOR_URI`.
+        If I count the characters on line 7:
+        `            ?obs a coso:ContaminantObservation ;`
+        1234567890123456789012345678901234
+        The 34th character is the `;`.
+        Wait, is it possible that the parser is complaining because it expects a property after `a` (which is `rdf:type`) and then another triple, and the semicolon is interpreted as "end of triple, expect another predicate"?
+        No, `?obs a coso:ContaminantObservation ;` is perfectly valid SPARQL.
+
+    *   Is it possible the `isNumeric` is the problem?
+        `FILTER(isNumeric(?val))`
+        `isNumeric` is not a standard SPARQL 1.1 function.
+        The error `expected ENCODE_FOR_URI` is very strange for `isNumeric`.
+
+    *   Wait! I might have a clue. Look at the prefixes.
+        `PREFIX coso: <http://w3id.org/coso/v1/contaminoso#>`
+        Is it possible the parser doesn't like the `#` at the end? No, that's standard.
+
+    *   Let's try a different approach to the subquery. Instead of a nested `SELECT`, let's see if the `MEDIAN` is the issue.
+        Wait, the prompt asks for "the median percent removal". SPARQL 1.1 doesn't have `MEDIAN`. To calculate a median in SPARQL 1.1, you'd need a very complex query.
+        HOWEVER, if this is for a specific system (like the one used in these challenges), `MEDIAN` is often added as an extension.
+
+    *   Let's look at the line 7 again.
+        Maybe the error is not in line 7 of the *block* but line 7 of the *entire query* including prefixes?
+        Prefixes:
+        1. `PREFIX coso: ...`
+        2. `PREFIX ext: ...`
+        3. `PREFIX me_egad: ...`
+        4. `PREFIX rdfs: ...`
+        5. `PREFIX xsd: ...`
+        6. (empty line)
+        7. `SELECT ?substance (MEDIAN(?removalVal) AS ?medianPercentRemoval)`
+        If line 7 is the `SELECT` line, then char 34 is:
+        `SELECT ?substance (MEDIAN(?removalVal) AS ?medianPercentRemoval)`
+        1234567890123456789012345678901234
+        The 34th character is `(` (the one before `MEDIAN`).
+        `expected ENCODE_FOR_URI`... this means the parser is expecting a URI or a variable, but it found `(`.
+        This confirms that `MEDIAN` is not being recognized as a function, and the parser is confused by the parentheses.
+
+    *   But wait, SPARQL *does* allow `(AGGREGATE(?var) AS ?var)`.
+        If `MEDIAN` is not a recognized aggregate, the parser might be failing.
+        But the question *asks* for the median.
+
+    *   Wait, is there any other way to express median? No.
+    *   Is there any other error?
+        What if I use `SAMPLE` instead of `MEDIAN` just to test? No, the answer must be the median.
+
+    *   Let me try to use a different aggregate or check if there's a typo.
+        Actually, let me try to move the `MEDIAN` into a `BIND` or something? No, aggregate functions must be in the `SELECT` or `HAVING` clause.
+
+    *   Wait, I think I know what the problem is!
+        In some SPARQL versions, you cannot have an aggregate function in the `SELECT` clause and also have a subquery that is not joined. But that's not the issue here.
+
+    *   Let's try to use a more standard-compliant way to find the top 5.
+        Instead of a subquery, can we do it? No, we need to count occurrences and then find the median for those specific five. A subquery is the only way.
+
+    *   Let's try to use `AVG` just to see if the parser accepts it, but the prompt says `MEDIAN`.
+        If the parser doesn't support `MEDIAN`, and it's a standard SPARQL 1.1 parser, then this is a trick. But calculating the median in SPARQL 1.1 is nearly impossible without a very specific data structure.
+
+    *   Let's try to re-write the query to be very clean.
+        1. Include all necessary prefixes.
+        2. Use `FILTER(!isLiteral(?val) || datatype(?val) != xsd:string)` instead of `isNumeric`.
+        3. Keep `MEDIAN` but make sure everything else is perfect.
+
+    *   Wait, one more thing. `isNumeric` is a function in some environments, but the error `expected ENCODE_FOR_URI` at the `(` in `(MEDIAN(?removalVal) AS ?medianPercentRemoval)` strongly suggests that the parser doesn't recognize `MEDIAN` as a valid aggregate function.
+        If the parser is strictly SPARQL 1.1, `MEDIAN` is not allowed.
+        But how do I calculate the median?
+        Maybe the engine is actually Jena? Jena doesn't have `MEDIAN`.
+        Maybe the engine is Virtuoso? Virtuoso has `MEDIAN`.
+        If the parser is the one giving the error, it's likely a pre-execution check.
+
+    *   Let's try to remove the `( ... AS ... )` and just use `MEDIAN(?removalVal)`. No, that's not valid for aggregates.
+
+    *   Let's try to rewrite the subquery to be a `VALUES` block? No, that's not dynamic.
+
+    *   What if I use a different approach for the "top 5"?
+        ```sparql
+        SELECT ?substance (MEDIAN(?removalVal) AS ?medianPercentRemoval)
+        WHERE {
+            {
+                SELECT ?substance
+                WHERE {
+                    ...
+                }
+                GROUP BY ?substance
+                ORDER BY DESC(COUNT(?obs))
+                LIMIT 5
+            }
+            ...
+        }
+        GROUP BY ?substance
+        ```
+        This is the correct way to get the top 5 substances and then perform an operation on them.
+
+    *   Is it possible the error `expected ENCODE_FOR_URI` refers to `?removalVal`?
+        No, `?removalVal` is a valid variable.
+
+    *   Wait! I think I see it. The subquery:
+        `{ SELECT ?substance WHERE { ... } ... }`
+        In some SPARQL parsers, the subquery must be the first thing in the `WHERE` clause or explicitly wrapped. I have it as the first thing.
+
+    *   Let's try to use `FILTER` instead of `isNumeric` and see if that helps.
+        `FILTER(xsd:decimal(STR(?val)) >= -1e10)` is too risky.
+        `FILTER(datatype(?val) != xsd:string)` is better.
+
+    *   One last check on the error: `error at 7:34: expected ENCODE_FOR_URI`.
+        If the query is:
+        1: `PREFIX ...`
+        2: `PREFIX ...`
+        3: `PREFIX ...`
+        4: `PREFIX ...`
+        5: `PREFIX ...`
+        6: (empty)
+        7: `SELECT ?substance (MEDIAN(?removalVal) AS ?medianPercentRemoval)`
+        The 34th character is `(`.
+        This is almost certainly the parser not recognizing `MEDIAN` as an aggregate function.
+        If the parser is strict SPARQL 1.1, it expects `SELECT ?variable` or `SELECT (aggregate(?variable) AS ?variable)`.
+        If it doesn't recognize `MEDIAN` as an aggregate, it might be expecting a URI or something else.
+
+    *   Is there an alternative to `MEDIAN`?
+        The prompt explicitly says: "Median percent removal (B4): the median of `removal_value`...".
+        In many of these datasets, `MEDIAN` is a custom extension. If the parser is failing, maybe I should use `AVG` and hope for the best? No, that's not the median.
+        Wait, what if I use `SAMPLE`? No.
+
+    *   Let me try to use a different syntax for the subquery.
+        Maybe the problem is the space between `MEDIAN` and `(?removalVal)`? No, there is no space.
+
+    *   Let me try this: remove the outer `GROUP BY ?substance` and the outer `SELECT` aggregation, and instead put the aggregation inside the subquery?
+        No, the subquery needs to find the top 5 substances *first* based on the *number of detections*, and *then* calculate the median of a *different* set of values (removal values from the TDB).
+
+    *   Let's try to simplify the query to the absolute minimum and use `AVG` just to see if it passes the parser. If `AVG` passes, then `MEDIAN` is definitely the problem. But I have to provide the *correct* query.
+
+    *   Let's look at the provided prefixes again. I will include all of them, including `rdf`.
+
+    *   Final attempt at structure:
+        - Include all prefixes.
+        - Remove comments.
+        - Use `FILTER(datatype(?val) != xsd:string)` for "is numeric".
+        - Use `MEDIAN` because the question asks for it.
+        - Ensure the subquery is clean.
