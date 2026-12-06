@@ -105,6 +105,15 @@ Three of the human team's files have a corrected form in `results/gold_r2/propos
 - **`B3.rq`** is correct but needs about 80 minutes in pyoxigraph. The corrected file has the same conditions in subqueries and returns the same rows.
 - **`B5.rq`** lists the qualifying processes compound by compound. The corrected file returns a process only if it qualifies for every compound, which is the reading the report uses.
 
+## Look at the graphs and query them in a browser
+
+After step 3, two more commands start a local web page for all sixteen graphs (the human graph and the fifteen Qwen graphs that load). You choose a graph, inspect its ontology and its data as nodes and links, and run SPARQL on it, with a second graph next to it if you want to compare. [app/README.md](app/README.md) describes it.
+
+```
+python app/build_store.py     # once: about 1 minute, writes app/store/ (2.5 GB)
+python app/server.py          # then open http://127.0.0.1:8531
+```
+
 ## The rest of the experiment
 
 The 24 Qwen builds, the evaluation of every build and the two answering models ran on GPU nodes of ASU's Sol cluster and are not part of the steps above. The job scripts are in `slm/jobs/`, the log of every step in [PROGRESS.md](PROGRESS.md), and the result tables in `results/` ([results/COMPARISON_r2.md](results/COMPARISON_r2.md) is the main one). The ontology files are in `submission/owl/`. The checks made on 6 December 2026 with the steps above are recorded in `results/gold_r2/checks_2026-12-06/`.
