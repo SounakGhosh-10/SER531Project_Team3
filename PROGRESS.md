@@ -290,6 +290,8 @@ Prompt: `prompts/sol_round2_vs_human.md` (pasted by the user on 5 Dec 2026, abou
 
 Updated 5 Dec 2026, 12:42 MST (VS Code job 3199057 on `sc001`, started 09:09, eight hours). Earlier sessions of the day: 3191881 (ended about 06:03), 3194689 (ended about 09:04).
 
+**Check of 6 December, 02:05 MST: the human branch moved, and nothing has to change.** `origin/human-build-v2` went from `39a55ce` to `2d3dcf5` (Sairaj Dalvi, 5 Dec 20:52, "Add loader output: tdb_data.ttl and load_report.json"). The commit adds two files and changes none: `extension.ttl`, `mapping.json` and the twelve query files are as at `39a55ce`. The added `builds/human/tdb_data.ttl` is byte for byte the file the ground truth was built on (`results/work_r2/human/human/tdb_data.ttl` and `submission/owl/human/human-build-v2_data.ttl`; SHA-256 `d88597e6…99e9a`, 40,792 triples). The added `load_report.json` equals ours apart from the order of the six warnings. So the ground truth, the tables and the citations of commit `39a55ce` stand. Nothing was written to the human branch.
+
 **Final state, 12:40 MST: round 2 part 2 is complete and pushed.** Finisher 2 (job 3198432) ran at 12:36: `python slm/make_comparison.py` prints `complete: True` (method A 15 of 15 builds, method B 15 of 15, method C 576 of 576 runs scored for each answerer, no second run pending), commit `1e5bb7c` pushed, `HEAD` = `origin/slm-builds-r2`. No job is running or pending. Nothing is left to run for Steps 0 to 8.
 
 - Second runs in method C over all 16 graphs: Gemma 30 runs hit the 900 s limit, 1 finished in its second run (B5 on 27b-r2-s1); Qwen answerer 25 hit it, none finished in the second run. No cell of the eleven-question tables changed through a second run. In method B one cell changed (B3 of 27b-r2-s1).
