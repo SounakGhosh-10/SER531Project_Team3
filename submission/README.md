@@ -65,7 +65,7 @@ Scores for every round 2 build are in `results/RESULTS_r2.md`.
 
 ## Paper
 
-The revised paper is not in the repo yet. The only paper file is the two-page proposal at the repo root (`Human_Engineered_versus_LLM_Generated_Ontologies_as_LLM_Context_over_the_Open_Knowledge_Network (2).pdf`). `prompts/paper_writing.md` is the Claude Code prompt for writing the revision; it asks for the compiled PDF and its source to be placed in `submission/paper/`.
+The final report is handed in with the deliverable and is not in the repo. The only paper file in the repo is the two-page proposal at the repo root (`Human_Engineered_versus_LLM_Generated_Ontologies_as_LLM_Context_over_the_Open_Knowledge_Network (2).pdf`).
 
 ## Figures
 

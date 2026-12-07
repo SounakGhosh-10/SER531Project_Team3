@@ -99,6 +99,6 @@ Never loaded, so there is no graph to compare: the six 2B builds, `4b-s2`, `4b-r
 
 ## Open
 
-- The report PDF, user-interface screenshots, demonstration video, roles table, conclusions and references are not in the repo (`docs/deliverable3_checklist.md`).
-- The proposed `S3.rq` and `B5.rq` wait for their owners in the human team to check.
+- The final report and the document with the user-interface screenshots are handed in with the deliverable and are not in the repo. The user interface itself, the graph browser, is in `app/` (added on 6 December 2026).
+- The proposed `S3.rq`, `B3.rq` and `B5.rq` were checked on 6 December 2026 against the stored results, the public endpoint and the source tables (`results/gold_r2/checks_2026-12-06/`). A check by their owners in the human team is still open.
 - This work is on `slm-builds-r2` only; nothing was merged into `main`.

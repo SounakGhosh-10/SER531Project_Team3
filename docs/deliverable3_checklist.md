@@ -1,5 +1,7 @@
 # Deliverable 3 checklist
 
+**Update of 6 December 2026.** This checklist describes the repo as it was on 5 December. Since then the setup section of the top-level `README.md` was written and a user interface was built: the graph browser in `app/` (see `app/README.md`). The statements below that there is no front end and no user interface are no longer true.
+
 Each requirement of `docs/deliverable3_requirements.md` (due Sunday 6 December 2026), whether the repo covers it on the `slm-builds-r2` branch, and the file that covers it or what is missing. Written on 5 December 2026 by Claude (AI) from the files in the repo; the two human branches (`human-build-v2`, `d3-round2`) were read, not changed.
 
 Status words: **covered** = the material is in the repo; **material only** = the numbers or files exist, the report text does not; **open** = nothing in the repo yet.
@@ -31,7 +33,7 @@ Status words: **covered** = the material is in the repo; **material only** = the
 | Data collection and processing, updated | material only | `README.md` (the two pulls), `KNOWLEDGE_GRAPHS.md`, `base/README_r2.md`, `loader/load_tdb.py`. |
 | Ontology design with a clear visual | **open for round 2** | Diagrams of the round 1 human builds: `figures_new/human_build/`, `figures_new/human_build_sairaj/`. There is no diagram of the round 2 ontology (`human-build-v2`) in this branch. `kg_diagrams_tbox.py` drew the round 1 diagrams and can be run on the new `extension.ttl`. |
 | Link to an upper-level ontology (Schema.org, Wikidata or Google Data Commons) | covered | The human ontology of round 2 ties five of its terms to Schema.org (`ext:Study` under `schema:CreativeWork`, `ext:RemovalResult` under `schema:Observation`, `ext:removalValue`, `ext:author`, `ext:year` under `schema:value`, `schema:author`, `schema:datePublished`); reasons in `builds/human/alignment.md` on `human-build-v2`. None of the 15 Qwen ontologies that load does this (`results/COMPARISON_r2.md`, table A). |
-| Implementation section (algorithms, data generation and mapping, front-end) | material only | As "Implementation details" above. There is no front-end. |
+| Implementation section (algorithms, data generation and mapping, front-end) | material only | As "Implementation details" above. On 5 December there was no front end; the graph browser in `app/` was added on 6 December. |
 | Querying section; at least five substantive queries that need several data sources, each with its sources and how integration enables it | material only | B1 to B5 are the five questions that need both sources (SAWGraph observations and the TDB removal data): queries `B1.rq` to `B5.rq`, results `results/gold_r2/B1.csv` to `B4.csv` and `results/gold_r2/proposed/B5.csv`. S3 and B3 also join SAWGraph's facility, industry and flow-path data. The sentences naming the sources of each query and what the join adds have to be written; `build_pack/competency_questions.md` has the definitions to start from. |
 | UI design with screenshots; use cases for testing; examples of queries with outputs; screenshots of a user querying the KG | **open** | See below. Query examples with outputs exist as files. |
 | How the application is evaluated, and results | material only | As "LLM experiment" and "Overall application evaluation" above. |
@@ -43,7 +45,7 @@ Status words: **covered** = the material is in the repo; **material only** = the
 
 ## User interface and demonstration (open)
 
-The team has decided not to build a separate user interface. The assignment asks for a UI design with screenshots of a user querying the KG, and for a demonstration video. Nothing in the repo covers these two items. What exists and could stand in:
+On 5 December the team had decided not to build a separate user interface. On 6 December it built one after all, the graph browser in `app/`. The assignment asks for a UI design with screenshots of a user querying the KG, and for a demonstration video. Nothing in the repo covers these two items. What exists and could stand in:
 
 | What exists | File | How it could stand in |
 |---|---|---|

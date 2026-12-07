@@ -1,7 +1,7 @@
 """
 Build the on-disk store that the graph browser (app/server.py) reads.
 
-    python app/build_store.py                 # writes app/store/ (about 2 minutes, about 2 GB)
+    python app/build_store.py                 # writes app/store/ (about 1 minute, about 2.5 GB)
 
 One Oxigraph store holds every graph of the comparison, each part in its own named graph:
 

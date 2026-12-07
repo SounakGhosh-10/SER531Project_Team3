@@ -565,6 +565,9 @@ def graphs():
                             "total": n["extension"] + n["tdb_data"] + INFO["shared"]["base"] + INFO["shared"]["contaminoso"]}
             sch = schema(gid)
             g["stats"], g["substance_links"] = sch["stats"], sch["substance_links"]
+            join = ((read_json(RESULTS, "metrics_r2", gid + ".json") or {}).get("C_traversable") or {}).get("join") or {}
+            # the join as the evaluation recorded it: rows linked to the SAWGraph substance node of their compound
+            g["join"] = {"linked": join.get("rows_linked_to_them"), "of": join.get("rows_whose_compound_has_crosswalk_iris")}
             scored = read_json(RESULTS, "vs_human_r2", gid + ".json") or {}
             a = scored.get("A_alignment")
             g["alignment"] = {k: a[k] for k in ("recall", "precision", "f1", "human_terms", "build_terms")} if a else None

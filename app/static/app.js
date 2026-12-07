@@ -80,11 +80,22 @@ function showError(e) { console.error(e); alert(e.message || e); }
 function cellFor(q) {
   const n = QNUM[q.q];
   let cls = 'zero', glyph = '✕', what = 'no gold row returned';
-  if (q.exact) { cls = 'exact'; glyph = '✓'; what = 'exact answer'; }
+  if (q.status === 'timeout') what = 'stopped at the time limit, no answer';      // before the score: an empty gold answer scores a timeout as exact
+  else if (q.exact) { cls = 'exact'; glyph = '✓'; what = 'exact answer'; }
   else if (q.f1 > 0) { cls = 'partial'; glyph = '≈'; what = 'partly right, F1 ' + q.f1.toFixed(2); }
   else if (q.label === 'not expressible') what = 'not expressible with this ontology';
-  else if (q.status === 'timeout') what = 'stopped at the time limit';
   return `<span class="cell ${cls}${q.q === 'B5' ? ' gap' : ''}" title="Question ${n}: ${what}">${glyph}</span>`;
+}
+function joinText(g) {
+  const j = g.join || {};
+  return j.of ? `${j.linked ? fmt(j.linked) : 'none'} of ${fmt(j.of)}` : 'not recorded';
+}
+function joinNote(g, sch) {
+  const j = g.join || {};
+  if (!j.of) return '';
+  if (j.linked) return `<b>${fmt(j.linked)} of the ${fmt(j.of)}</b> TDB rows whose compound is in SAWGraph are linked to its substance node there, so a query can go from a well to a treatment study.`;
+  return `<b>No TDB row is linked to the SAWGraph substance node of its compound</b>, so a query cannot go from a well to a treatment study.`
+    + (sch.substance_links ? ` The ${fmt(sch.substance_links)} links to substance nodes in the diagram do not reach the SAWGraph node of the row's compound.` : '');
 }
 function card(g) {
   const s = g.stats, human = g.kind === 'human';
@@ -99,7 +110,7 @@ function card(g) {
     <div class="card-body">
       <div class="row"><span class="k">Ontology terms</span><span class="v">${s.classes_declared} classes · ${s.object_properties} object · ${s.datatype_properties} datatype</span></div>
       <div class="row"><span class="k">TDB rows as triples</span><span class="v">${fmt(g.triples.tdb)}</span></div>
-      <div class="row"><span class="k">Links to substance nodes</span><span class="v">${g.substance_links ? fmt(g.substance_links) : 'none'}</span></div>
+      <div class="row"><span class="k">TDB rows joined to SAWGraph</span><span class="v">${joinText(g)}</span></div>
       ${align}
       <div><div class="row"><span class="k">Gold queries with the exact answer</span><span class="v">${g.exact} of ${S.data.scored.length}</span></div>
         <div class="strip-row"><span class="strip">${strip}</span></div></div>
@@ -178,7 +189,7 @@ function renderSide() {
       this ontology ${fmt(g.triples.ontology)}, TDB rows ${fmt(g.triples.tdb)}</p>
     <div class="note"><b>${st.classes_declared}</b> classes, <b>${st.object_properties}</b> object properties and <b>${st.datatype_properties}</b> datatype
       properties are declared. <b>${st.classes_with_instances}</b> of the classes have instances.
-      ${sch.substance_links ? `<b>${fmt(sch.substance_links)}</b> links go from the TDB rows to substance nodes, the node type SAWGraph observations point at.` : '<b>No link goes from the TDB rows to a substance node</b>, the node type SAWGraph observations point at.'}</div>
+      ${joinNote(g, sch)}</div>
     <h3>Find a node</h3>
     <input type="search" id="search" placeholder="Label or IRI, for example PFOA">
     <ul class="list" id="search-results"></ul>
@@ -527,10 +538,10 @@ async function loadQuestions(gid) {
 function mark(q) {
   if (q.source === 'SAWGraph') return `<span class="status none"><i>=</i>same on all graphs</span>`;
   const s = q.score || {};
+  if (q.recorded.status === 'timeout') return `<span class="status zero"><i>✕</i>timed out</span>`;
   if (s.exact) return `<span class="status exact"><i>✓</i>exact</span>`;
   if (s.f1 > 0) return `<span class="status partial"><i>≈</i>F1 ${s.f1.toFixed(2)}</span>`;
   if (q.label === 'not expressible') return `<span class="status zero"><i>✕</i>not expressible</span>`;
-  if (q.recorded.status === 'timeout') return `<span class="status zero"><i>✕</i>timed out</span>`;
   return `<span class="status zero"><i>✕</i>no gold row</span>`;
 }
 async function enterQuery(gid, params) {

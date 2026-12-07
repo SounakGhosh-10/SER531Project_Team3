@@ -23,7 +23,7 @@ They were run on 6 December 2026 from a clean copy of this branch, in a new Pyth
 
 ## Steps
 
-**1. Get the code and the reference build.** The code is on the `slm-builds-r2` branch. The human-engineered reference build (ontology, mapping, loaded data and the twelve query files) is on the `human-build-v2` branch, and the second command checks it out into a folder next to the repo.
+**1. Get the code and the reference build.** The code is on the `slm-builds-r2` branch. The human-engineered reference build (ontology, mapping, loaded data and the twelve query files) is on the `human-build-v2` branch, and the last command checks it out into a folder next to the repo.
 
 ```
 git clone https://github.com/SounakGhosh-10/SER531Project_Team3.git
@@ -62,7 +62,7 @@ A different checksum means the data at the endpoints has changed since then, and
 python loader/load_tdb.py ../human-build-v2/builds/human
 ```
 
-It ends with `Loaded 3783 rows -> 40792 triples`. The six warnings about Schema.org terms outside the namespace are expected: they are the links to the upper-level ontology.
+It ends with `Loaded 3783 rows -> 40792 triples`. The six warnings about terms outside the namespace are expected: five are Schema.org terms and one is `skos:closeMatch`, the links to the upper-level ontology.
 
 **5. Run the queries.** The first command builds the query store on disk from the four parts of the graph and then runs the twelve query files of the human team. The second runs the three corrected query files (see the table below).
 
@@ -103,7 +103,7 @@ Three of the human team's files have a corrected form in `results/gold_r2/propos
 
 - **`S3.rq`** is valid SPARQL, but pyoxigraph 0.5.13 does not parse a prefixed name with two dots in it. The corrected file writes that one identifier in full.
 - **`B3.rq`** is correct but needs about 80 minutes in pyoxigraph. The corrected file has the same conditions in subqueries and returns the same rows.
-- **`B5.rq`** lists the qualifying processes compound by compound. The corrected file returns a process only if it qualifies for every compound, which is the reading the report uses.
+- **`B5.rq`** lists the qualifying processes compound by compound. The corrected file returns a process only if it qualifies for every compound of the well that has TDB rows, which is the reading the report uses.
 
 ## Look at the graphs and query them in a browser
 
