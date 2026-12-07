@@ -538,7 +538,8 @@ async function loadQuestions(gid) {
 function mark(q) {
   if (q.source === 'SAWGraph') return `<span class="status none"><i>=</i>same on all graphs</span>`;
   const s = q.score || {};
-  if (q.recorded.status === 'timeout') return `<span class="status zero"><i>✕</i>timed out</span>`;
+  const secondRunCounts = q.second_run && q.second_run.counts && q.second_run.status === 'ok';   // the comparison uses the second run then
+  if (q.recorded.status === 'timeout' && !secondRunCounts) return `<span class="status zero"><i>✕</i>timed out</span>`;
   if (s.exact) return `<span class="status exact"><i>✓</i>exact</span>`;
   if (s.f1 > 0) return `<span class="status partial"><i>≈</i>F1 ${s.f1.toFixed(2)}</span>`;
   if (q.label === 'not expressible') return `<span class="status zero"><i>✕</i>not expressible</span>`;
